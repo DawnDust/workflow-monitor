@@ -200,7 +200,7 @@ class WebDashboardBridge:
             previous, previous_token, previous_time = self._views.get(view, ({}, None, None))
             try:
                 loaded = self.provider.load_view(view, force=force)
-                if view in {"workflow", "settings"}:
+                if view in {"workflow", "workspaces", "settings"}:
                     matrix = self._action_matrix()
                     if matrix is not None:
                         loaded["action_matrix"] = matrix
@@ -346,35 +346,51 @@ class WebDashboardBridge:
         except OSError as exc:
             return self._error(exc, code="open_failed")
 
-    def reveal_resource_file(self, item_id: str) -> dict:
-        from ...infrastructure.system.external_navigation import open_directory, reveal_file
+    def _resolve_resource_item(self, item_id: str) -> tuple[Path | None, Path | None, dict | None]:
         if not isinstance(item_id, str) or not item_id.strip():
-            return self._error("item_id is required", code="invalid_parameters")
+            return None, None, self._error("item_id is required", code="invalid_parameters")
         snapshot = self._resource_snapshot()
         item = next((value for value in snapshot.get("catalog_items") or []
                      if value.get("item_id") == item_id), None)
         if item is None:
-            return self._error("catalog item is not registered", code="not_found")
+            return None, None, self._error("catalog item is not registered", code="not_found")
         relative = item.get("path")
-        if not isinstance(relative, str):
-            return self._error("catalog item has no file path", code="missing_path")
+        if not isinstance(relative, str) or not relative.strip():
+            return None, None, self._error("catalog item has no file path", code="missing_path")
+        resources_root = (self.project_root / "resources").resolve()
         candidate = (self.project_root / relative).resolve()
         try:
             rel = candidate.relative_to(self.project_root)
+            candidate.relative_to(resources_root)
         except ValueError:
-            return self._error("path is outside the project", code="invalid_path")
-        if not rel.parts or rel.parts[0] != "resources":
-            return self._error("catalog file is outside resources", code="invalid_path")
+            return None, None, self._error("path is outside the project", code="invalid_path")
+        if len(rel.parts) < 2 or rel.parts[0] != "resources":
+            return None, None, self._error("catalog file is outside resources", code="invalid_path")
         if not candidate.is_file() and not candidate.is_dir():
-            return self._error("catalog path does not exist", code="missing_path")
+            return None, None, self._error("catalog path does not exist", code="missing_path")
+        return candidate, rel, None
+
+    def _execute_resource_item(self, item_id: str, dir_action, file_action) -> dict:
+        candidate, rel, error = self._resolve_resource_item(item_id)
+        if error is not None:
+            return error
         try:
             if candidate.is_dir():
-                open_directory(candidate)
+                dir_action(candidate)
             else:
-                reveal_file(candidate)
+                file_action(candidate)
             return self._ok({"item_id": item_id, "path": rel.as_posix()})
         except OSError as exc:
             return self._error(exc, code="open_failed")
+
+    def reveal_resource_file(self, item_id: str) -> dict:
+        from ...infrastructure.system.external_navigation import open_directory, reveal_file
+        return self._execute_resource_item(item_id, open_directory, reveal_file)
+
+    def open_resource_file(self, item_id: str) -> dict:
+        """Open one registered resource file or bundle directory with the OS default handler."""
+        from ...infrastructure.system.external_navigation import open_directory, open_file_default
+        return self._execute_resource_item(item_id, open_directory, open_file_default)
 
     def copy_context(self, item_ids: list[str] | None = None) -> dict:
         from ...core.catalog import render_context_markdown

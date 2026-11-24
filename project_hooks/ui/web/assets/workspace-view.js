@@ -43,6 +43,47 @@ function statusBadge(status, l) {
   return '<span class="badge '+style+'">'+esc(statusText(status,l))+'</span>';
 }
 
+function lifecyclePanel(actionMatrix, monitor, branch, l, lang) {
+  const d = actionMatrix?.state || {};
+  const active = d.active_task || {};
+  const writer = d.writer_lock || {};
+  const step = d.lifecycle_step || {};
+  const attempt = d.attempt || {};
+  const stepLabels = lang === "en"
+    ? ["Not started","Cycle started","Working","Progress recorded","Verification or review required","Gates passed","Finishing","Completed"]
+    : ["未开始","周期已建立","工作中","进展已记录","待验证或审阅","门禁已通过","正在收尾","已完成"];
+  const activeIndex = typeof step.index === "number" ? step.index : (active.task_id ? -1 : 0);
+  const steps = stepLabels.map((label, i) => '<span class="'+(i===activeIndex ? 'current' : '')+'">'+esc(label)+'</span>').join("<i>→</i>");
+  const warning = step.warning
+    ? '<div class="notice warn lifecycle-warning"><b>'+esc(l("进展记录需要更新","Progress checkpoint needs updating"))+
+      '</b><br>'+esc(l("Checkpoint 已过期，请重新记录进展。","Checkpoint is stale. Record progress again."))+
+      ' <code>'+esc(step.warning.next_action || "state update")+'</code></div>'
+    : "";
+  const currentBranch = branch || d.branch || d.git?.branch || (monitor?.workflows || []).find(w => w.status !== "archived")?.branch || "—";
+  const lockText = writer.status === "active"
+    ? esc(writer.command || "write")+' / PID '+esc(writer.pid || "—")
+    : esc(l("空闲", "Idle"));
+  const detail = active.task_id
+    ? '<dl class="details lifecycle-compact-meta">'+
+        '<dt>'+esc(l("任务","Task"))+'</dt><dd><code>'+esc(active.task_id)+'</code></dd>'+
+        '<dt>'+esc(l("轨道","Track"))+'</dt><dd>'+esc(active.track || attempt.track || "stable")+'</dd>'+
+        '<dt>'+esc(l("分支","Branch"))+'</dt><dd><code>'+esc(currentBranch)+'</code></dd>'+
+        '<dt>'+esc(l("变化","Changes"))+'</dt><dd>'+(d.changed_paths || []).length+' '+esc(l("个文件","files"))+'</dd>'+
+        '<dt>'+esc(l("写锁","Write lock"))+'</dt><dd>'+lockText+'</dd>'+
+        '<dt>'+esc(l("工作树稳定","Worktree quiet"))+'</dt><dd>'+esc(d.worktree_quiet_seconds || 0)+' '+esc(l("秒","seconds"))+'</dd>'+
+      '</dl>'
+    : '<p class="lifecycle-idle-summary muted">'+(
+        writer.status === "active"
+          ? esc(l("实时周期：当前空闲（无活动任务） · 写锁占用（","Live cycle: Idle (no active task) · Write lock active ("))+
+            esc(writer.command || "write")+' / PID '+esc(writer.pid || "—")+
+            esc(l("） · 分支 ",") · Branch "))
+          : esc(l("实时周期：当前空闲（无活动任务） · 写锁空闲 · 分支 ","Live cycle: Idle (no active task) · Write lock idle · Branch "))
+      )+'<code>'+esc(currentBranch)+'</code></p>';
+  return '<section class="lifecycle-compact panel" aria-label="'+esc(l("实时任务周期","Live task cycle"))+'">'+
+    '<header><div><small>LIVE LIFECYCLE</small><h2>'+esc(l("实时任务周期","Live task cycle"))+'</h2></div></header>'+
+    '<div class="lifecycle-steps">'+steps+'</div>'+warning+detail+'</section>';
+}
+
 function workspaceRow(item, open, body, l, language) {
   const status = item.status === "open" ? item.current_status || "idle" : item.status;
   const title = item.track === "stable" ? l("主线维护", "Main maintenance") : item.topic || item.branch;
@@ -78,7 +119,12 @@ function projectAlerts(monitor, open, l) {
   const migration = monitor.migration_conflicts || [];
   const failures = monitor.sync_failures || [];
   const total = conflicts.length + migration.length + failures.length;
-  if (!total) return "";
+  if (!total) {
+    return '<div class="attention-status clear workspace-alerts"><span>'+
+      l("冲突与同步","Conflicts & sync")+'</span><b>'+
+      l("无异常（0 待处理冲突 · 0 迁移冲突 · 0 同步失败）","Clear (0 conflicts · 0 migration issues · 0 sync failures)")+
+      '</b></div>';
+  }
   const notes = [
     ...migration.map(item => [l("迁移冲突", "Migration conflict"), item]),
     ...failures.map(item => [l("同步失败", "Sync failure"), item]),
@@ -105,6 +151,8 @@ function workspaceDetail(item, monitor, l) {
 
 export function createWorkspacePage({container, onSearch, l, language}) {
   let monitor = {};
+  let actionMatrix = null;
+  let currentBranch = null;
   let scope = "current";
   let query = "";
   let draft = "";
@@ -124,7 +172,8 @@ export function createWorkspacePage({container, onSearch, l, language}) {
     const results = paginate(rows,page,12);
     page = results.page;
     if (!results.items.some(item=>item.workflow_id===openId)) openId = null;
-    const html = '<section class="panel workspace-monitor" aria-label="'+l("工作区列表","Workspace list")+'">'+
+    const html = lifecyclePanel(actionMatrix, monitor, currentBranch, l, language()) +
+      '<section class="panel workspace-monitor" aria-label="'+l("工作区列表","Workspace list")+'">'+
       '<form class="workspace-filters"><label class="workspace-field"><span>'+l("范围","Scope")+'</span>'+
       '<select data-workspace-focus="scope"><option value="current">'+l("当前工作流","Current workflows")+' · '+current.length+
       '</option><option value="archived"'+(scope==="archived" ? ' selected' : '')+'>'+l("已归档","Archived")+' · '+archived.length+
@@ -196,12 +245,16 @@ export function createWorkspacePage({container, onSearch, l, language}) {
       onSearch(workspaceId,archived==="true");
     });
     const alerts = root.querySelector(".workspace-alerts");
-    alerts?.addEventListener("toggle",()=>{if (alerts.isConnected) alertsOpen = alerts.open;});
+    if (alerts && alerts.tagName === "DETAILS") {
+      alerts.addEventListener("toggle",()=>{if (alerts.isConnected) alertsOpen = alerts.open;});
+    }
   }
 
   return {
-    show(snapshot) {
+    show(snapshot, matrix, branch) {
       monitor = snapshot || {};
+      actionMatrix = matrix ?? null;
+      currentBranch = branch ?? null;
       render();
     },
     leave() {

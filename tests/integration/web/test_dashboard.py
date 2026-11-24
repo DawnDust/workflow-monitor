@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 from project_hooks import __version__
 from project_hooks.cli import build_parser
+from project_hooks.infrastructure.system.dashboard_views import DashboardViews
 from project_hooks.ui.web.bridge import (
     WEBVIEW2_DOWNLOAD_URL,
     WebDashboardBridge,
@@ -118,9 +119,9 @@ class WebProjectionTests(unittest.TestCase):
         script = (Path(__file__).parents[3] / "project_hooks" / "ui" / "web" / "assets" / "app.js").read_text(encoding="utf-8")
         styles = (Path(__file__).parents[3] / "project_hooks" / "ui" / "web" / "assets" / "dashboard-components.css").read_text(encoding="utf-8")
         self.assertIn('function attentionStatus(c)', script)
-        self.assertIn('class="attention-status ${count?"needs-attention":"clear"}"', script)
-        self.assertIn('l("需关注","Needs attention")', script)
-        self.assertIn('l("无需关注","Clear")', script)
+        self.assertIn('class="attention-status ${count ? "needs-attention" : "clear"}"', script)
+        self.assertIn('l("需关注", "Needs attention")', script)
+        self.assertIn('l("无需关注", "Clear")', script)
         self.assertIn('这不表示研究已完成，也不排除未知风险', script)
         self.assertIn('.attention-status.needs-attention>summary b', styles)
         self.assertIn('function attentionCard(c)', script)
@@ -128,12 +129,19 @@ class WebProjectionTests(unittest.TestCase):
         self.assertIn('研究注意事项', script)
         self.assertIn('Research attention', script)
         self.assertIn('MAX 3 · READ ONLY', script)
+        self.assertIn('function overviewSignalsCard(s)', script)
+        self.assertIn('硬异常：无问题（文件完整性 · 目录登记 · 工作区冲突 · 任务状态）', script)
+        self.assertIn('待拍板：无待决策项（待合入探索 · 显式判断修订）', script)
 
     def test_dashboard_assets_show_optional_physics_roadmap_entry(self) -> None:
         script = (Path(__file__).parents[3] / "project_hooks" / "ui" / "web" / "assets" / "app.js").read_text(encoding="utf-8")
-        self.assertIn('state.runtime.physics_roadmap_available?panel', script)
+        self.assertIn('function guidesSettings()', script)
+        self.assertIn('state.runtime.physics_roadmap_available', script)
+        self.assertIn('state.runtime.research_understanding_guide_available', script)
         self.assertIn('id="open-physics-research-roadmap"', script)
+        self.assertIn('id="open-understanding-guide"', script)
         self.assertIn('invoke("open_physics_research_roadmap")', script)
+        self.assertIn('invoke("open_research_understanding_guide")', script)
         self.assertIn("不构成必经阶段或完成门禁", script)
 
     def test_research_stages_preserve_revision_and_pause_projection(self) -> None:
@@ -406,6 +414,152 @@ class WebDashboardBridgeTests(unittest.TestCase):
         opener.assert_called_once()
         self.assertTrue(opener.call_args.args[0].samefile(bundle))
 
+    def test_open_resource_file_enforces_allowlist_and_dispatches_openers(self) -> None:
+        target_file = (self.root / "resources" / "theory" / "theory.md").resolve()
+        bundle = (self.root / "resources" / "analysis" / "simulation-project").resolve()
+        bundle.mkdir(parents=True)
+        (self.root / "secret.txt").write_text("secret", encoding="utf-8")
+        (self.root / "maintenance").mkdir(exist_ok=True)
+        (self.root / "maintenance" / "note.md").write_text("note", encoding="utf-8")
+
+        source = sample_snapshot()
+        source["catalog_items"].extend([
+            {"item_id": "bundle-1", "kind": "simulation", "title": "Bundle", "status": "active",
+             "path": "resources/analysis/simulation-project", "metadata": {"entry_type": "bundle"}},
+            {"item_id": "escape-1", "kind": "other", "title": "Escape", "status": "active",
+             "path": "resources/../secret.txt", "metadata": {}},
+            {"item_id": "outside-1", "kind": "other", "title": "Outside", "status": "active",
+             "path": "maintenance/note.md", "metadata": {}},
+            {"item_id": "root-1", "kind": "other", "title": "Root", "status": "active",
+             "path": "resources", "metadata": {}},
+            {"item_id": "missing-1", "kind": "theory", "title": "Missing", "status": "active",
+             "path": "resources/theory/does-not-exist.md", "metadata": {}},
+        ])
+        provider = FakeProvider(self.root)
+        with patch.object(provider, "load", return_value=source):
+            bridge = WebDashboardBridge(provider)
+            bridge.bootstrap()
+
+            self.assertEqual(bridge.open_resource_file("")["error"]["code"], "invalid_parameters")
+            self.assertEqual(bridge.open_resource_file(None)["error"]["code"], "invalid_parameters")
+            self.assertEqual(bridge.open_resource_file("unregistered")["error"]["code"], "not_found")
+            self.assertEqual(bridge.open_resource_file("escape-1")["error"]["code"], "invalid_path")
+            self.assertEqual(bridge.open_resource_file("outside-1")["error"]["code"], "invalid_path")
+            self.assertEqual(bridge.open_resource_file("root-1")["error"]["code"], "invalid_path")
+            self.assertEqual(bridge.open_resource_file("missing-1")["error"]["code"], "missing_path")
+
+            with patch("project_hooks.infrastructure.system.external_navigation.open_file_default") as file_opener:
+                res = bridge.open_resource_file("t1")
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["data"], {"item_id": "t1", "path": "resources/theory/theory.md"})
+                file_opener.assert_called_once()
+                self.assertTrue(file_opener.call_args.args[0].samefile(target_file))
+
+            with patch("project_hooks.infrastructure.system.external_navigation.open_directory") as dir_opener:
+                res_dir = bridge.open_resource_file("bundle-1")
+                self.assertTrue(res_dir["ok"])
+                self.assertEqual(res_dir["data"], {"item_id": "bundle-1", "path": "resources/analysis/simulation-project"})
+                dir_opener.assert_called_once()
+                self.assertTrue(dir_opener.call_args.args[0].samefile(bundle))
+
+            with patch("project_hooks.infrastructure.system.external_navigation.open_file_default", side_effect=OSError("no app")):
+                failed = bridge.open_resource_file("t1")
+                self.assertFalse(failed["ok"])
+                self.assertEqual(failed["error"]["code"], "open_failed")
+
+    def test_dashboard_views_overview_signals_and_workspaces_action_matrix(self) -> None:
+        class StubModel:
+            def __init__(self, root: Path):
+                self.journal_path = root / "maintenance" / "events.jsonl"
+
+            def branch_provider(self) -> str:
+                return "main"
+
+            def dashboard_overview(self, branch: str) -> dict:
+                overview = sample_snapshot()
+                overview["branch"] = branch
+                overview["context"]["reviews"] = [{
+                    "object": "resource:p1",
+                    "title": "Paper",
+                    "reason_codes": ["integrity_issue"],
+                    "issues": ["missing_file"],
+                }]
+                overview["context"]["stages"][1]["revisions"] = [{
+                    "revision": "Model adjusted",
+                    "summary": "Updated assumptions",
+                    "occurred_at": "2026-02-05 00:00:00",
+                }]
+                overview["attempts"] = [
+                    {"attempt_id": "att-val", "goal": "Validated approach", "state": "validated",
+                     "branch": "experiment/validated-1"},
+                    {"attempt_id": "att-arch", "goal": "Archived validated", "state": "validated",
+                     "branch": "archive/validated-2", "archive_branch": "archive/validated-2"},
+                ]
+                return overview
+
+            def dashboard_snapshot(self, *, view: str) -> dict:
+                return {"branch": "main", "view": view}
+
+        class StubSearch:
+            def load(self, *, force: bool = False) -> dict:
+                return {"search_index": []}
+
+        class StubActionService:
+            def availability_matrix(self):
+                class Matrix:
+                    state_token = "tok-1"
+                    state = {"branch": "main", "lifecycle_step": {"index": 2, "label": "工作中"}}
+                    actions = []
+                return Matrix()
+
+        views = DashboardViews(self.root, StubModel(self.root), StubSearch(), lambda: {})
+        monitor_payload = {
+            "enabled": True,
+            "conflicts": [{"conflict_id": "c1", "object": "path:notes.md", "status": "pending",
+                           "sources": [{"branch": "experiment/a"}]}],
+            "migration_conflicts": [{"path": "resources/old.md", "reason": "hash_mismatch"}],
+            "sync_failures": [{"path": "worktree-x", "error": "git error"}],
+            "workflows": [{"workflow_id": "wf-1", "topic": "blocked-exp", "branch": "experiment/blocked",
+                           "status": "open", "current_status": "blocked", "issues": ["missing worktree"]}],
+        }
+        with patch.object(views, "workspaces", return_value=monitor_payload):
+            overview = views.load("overview", force=True)
+        signals = overview["overview_signals"]
+        self.assertEqual([item["kind"] for item in signals["hard_issues"]],
+                         ["integrity", "conflict", "migration_conflict", "sync_failure", "workspace"])
+        self.assertEqual(signals["hard_issues"][0]["target"], "resources")
+        self.assertEqual([item["kind"] for item in signals["pending_decisions"]],
+                         ["merge_candidate", "revision"])
+        self.assertEqual(signals["pending_decisions"][0]["branch"], "experiment/validated-1")
+        self.assertEqual(signals["pending_decisions"][1]["revision"], "Model adjusted")
+
+        # Disabled/unavailable workspace registry is skipped gracefully without crashing overview.
+        with patch.object(views, "workspaces", side_effect=RuntimeError("registry disabled")):
+            degraded = views.load("overview", force=True)
+        self.assertEqual([item["kind"] for item in degraded["overview_signals"]["hard_issues"]], ["integrity"])
+
+        # Workspaces view attaches branch, project_monitor, and action_matrix via bridge.refresh_view.
+        class ViewsProvider:
+            def __init__(self, root: Path):
+                self.project_root = root
+                self.action_service = StubActionService()
+
+            def load_view(self, view: str, *, force: bool = False) -> dict:
+                with patch.object(views, "workspaces", return_value=monitor_payload):
+                    return views.load(view, force=force)
+
+        bridge = WebDashboardBridge(ViewsProvider(self.root))
+        ws_reply = bridge.refresh_view("workspaces", force=True)
+        self.assertTrue(ws_reply["ok"])
+        ws_snapshot = ws_reply["data"]["snapshot"]
+        self.assertEqual(ws_snapshot["branch"], "main")
+        self.assertEqual(ws_snapshot["project_monitor"], monitor_payload)
+        self.assertEqual(ws_snapshot["action_matrix"]["state_token"], "tok-1")
+
+        ov_reply = bridge.refresh_view("overview", force=True)
+        self.assertTrue(ov_reply["ok"])
+        self.assertIn("overview_signals", ov_reply["data"]["snapshot"])
+
     def test_diagnostic_export_rejects_path_components(self) -> None:
         bridge = WebDashboardBridge(FakeProvider(self.root))
         result = bridge.export_diagnostics("../diagnostics.zip")
@@ -435,16 +589,16 @@ class WebDashboardIntegrationTests(unittest.TestCase):
             (async()=>{
               connected=true;render=()=>renders.push(state.page);
               state.page='search';const searchRequest=refresh();
-              state.page='workflow';const workflowRequest=refresh();
-              assert.equal(calls.join(','),'search,workflow');
-              pending.get('workflow')({ok:true,data:{snapshot:{branch:'main'},state_token:'workflow-token',changed_sections:['branch']}});
-              await workflowRequest;
+              state.page='workspaces';const workspacesRequest=refresh();
+              assert.equal(calls.join(','),'search,workspaces');
+              pending.get('workspaces')({ok:true,data:{snapshot:{branch:'main'},state_token:'workspaces-token',changed_sections:['branch']}});
+              await workspacesRequest;
               assert.equal(button.disabled,false);
-              assert.equal(state.snapshotToken,'workflow-token');
+              assert.equal(state.snapshotToken,'workspaces-token');
               pending.get('search')({ok:true,data:{snapshot:{branch:'old-search'},state_token:'search-token',changed_sections:['branch']}});
               await searchRequest;
-              assert.equal(state.snapshotToken,'workflow-token');
-              assert.equal(renders.join(','),'workflow');
+              assert.equal(state.snapshotToken,'workspaces-token');
+              assert.equal(renders.join(','),'workspaces');
               assert.equal(snapshots.get('search').snapshot.branch,'old-search');
               state.page='search';const one=refresh();const two=refresh();
               assert.equal(calls.filter(x=>x==='search').length,2);
@@ -471,21 +625,27 @@ class WebDashboardIntegrationTests(unittest.TestCase):
 
     def test_static_assets_are_local_es_modules_and_packaged(self) -> None:
         root = asset_root()
-        for name in ("index.html", "styles.css", "settings.css", "app.js", "state.js", "i18n.js", "workspace-view.js"):
+        for name in ("index.html", "styles.css", "settings.css", "app.js", "state.js", "i18n.js", "workspace-view.js", "resource-view.js"):
             self.assertTrue((root / name).is_file(), name)
         html = (root / "index.html").read_text(encoding="utf-8")
         script = (root / "app.js").read_text(encoding="utf-8")
         styles = (root / "styles.css").read_text(encoding="utf-8")
         settings_styles = (root / "settings.css").read_text(encoding="utf-8")
+        workspace = (root / "workspace-view.js").read_text(encoding="utf-8")
+        resource = (root / "resource-view.js").read_text(encoding="utf-8")
         self.assertIn('type="module"', html)
         self.assertNotIn("https://", html)
+        self.assertIn('<h1 id="page-title">总览</h1>', html)
         self.assertIn("prefers-color-scheme", script)
         self.assertIn("location.hash.slice(1)", script)
-        self.assertIn('"Working","Progress recorded"', script)
-        self.assertIn('"工作中","进展已记录"', script)
-        self.assertIn("Checkpoint is stale. Record progress again.", script)
-        self.assertIn("Checkpoint 已过期，请重新记录进展。", script)
-        self.assertIn("门禁已通过", script)
+        self.assertIn('"Working","Progress recorded"', workspace)
+        self.assertIn('"工作中","进展已记录"', workspace)
+        self.assertIn("Checkpoint is stale. Record progress again.", workspace)
+        self.assertIn("Checkpoint 已过期，请重新记录进展。", workspace)
+        self.assertIn("门禁已通过", workspace)
+        self.assertIn("lifecycle-compact", workspace)
+        self.assertIn("lifecycle-idle-summary", workspace)
+        self.assertIn("attention-status clear workspace-alerts", workspace)
         self.assertIn('id="settings-button"', html)
         self.assertIn('href="settings.css"', html)
         self.assertIn('href="workflow-monitor-mark.svg"', html)
@@ -493,12 +653,24 @@ class WebDashboardIntegrationTests(unittest.TestCase):
         self.assertNotIn('brand-mark"><i', html)
         self.assertIn('from "./i18n.js"', script)
         self.assertIn('from "./workspace-view.js"', script)
-        self.assertIn('["workflow","⌁","工作流","Workflow"],["workspaces"', script)
-        workspace = (root / "workspace-view.js").read_text(encoding="utf-8")
+        for nav_item in (
+            '["overview", "◫", "总览", "Overview"]',
+            '["workspaces", "⑂", "工作区", "Workspaces"]',
+            '["resources", "◇", "资料", "Resources"]',
+            '["search", "⌕", "检索与历史", "History & Search"]',
+        ):
+            self.assertIn(nav_item, script)
+        self.assertNotIn('["workflow",', script)
+        self.assertNotIn('["research-stages",', script)
         self.assertIn("Search this workspace", workspace)
         self.assertNotIn("get_workflow_snapshot", workspace)
         self.assertIn("refresh_view", script)
         self.assertIn('data-workspace-row', workspace)
+        self.assertIn("resource-health-bar", resource)
+        self.assertIn('id="resource-search-input"', resource)
+        self.assertIn('id="resource-issues-toggle"', resource)
+        self.assertIn("data-open-resource-file", resource)
+        self.assertIn("data-reveal-resource-file", resource)
         self.assertNotIn('workflow-back', script)
         self.assertNotIn("copy_workbench_items", script)
         self.assertNotIn("data-workbench-kind", script)
@@ -525,20 +697,28 @@ class WebDashboardIntegrationTests(unittest.TestCase):
         script = (asset_root() / "app.js").read_text(encoding="utf-8")
         self.assertNotIn('["diagnostics","', script)
         self.assertIn('disclosure("diagnostics"', script)
+        self.assertIn('page: "overview"', script)
+        self.assertIn('selectedKind: "exploration"', script)
         self.assertIn("draftQuery", script)
         self.assertIn("committedQuery", script)
-        self.assertIn('["search_statuses","合并与归档状态","Merge and archive status"]', script)
+        self.assertIn('["search_statuses", "合并与归档状态", "Merge and archive status"]', script)
+        self.assertIn('["catalog_status", "资料状态", "Resource status"]', script)
+        self.assertIn('["catalog_meta", "路径与摘要", "Path & summary"]', script)
         self.assertIn('id="search-archive-status"', script)
         self.assertIn('id="search-merge-status"', script)
-        self.assertIn('badge("合并：","Merge: "', script)
-        self.assertIn('["occurred_at","记录时间","Recorded at"]', script)
+        self.assertIn('id="search-clear-scope"', script)
+        self.assertNotIn('id="search-branch"', script)
+        self.assertIn('statusBadge("合并：", "Merge: "', script)
+        self.assertIn('["occurred_at", "记录时间", "Recorded at"]', script)
         self.assertNotIn('["explain","?"', script)
         self.assertNotIn('["advanced","⋯"', script)
-        self.assertIn('settingsSection:"language"', script)
+        self.assertIn('settingsSection: "language"', script)
+        self.assertIn('["guides", l("参考指南", "Reference guides")]', script)
         self.assertIn('data-settings-section', script)
         self.assertIn('name="language"', script)
 
-        self.assertIn('["about",l("关于","About")]', script)
+        self.assertIn('["about", l("关于", "About")]', script)
+        self.assertIn("只读安全边界", script)
         self.assertIn("DawnDust", script)
         self.assertIn("https://github.com/DawnDust/workflow-monitor", script)
         self.assertIn("https://dawndust.github.io/workflow-monitor/", script)
@@ -548,20 +728,19 @@ class WebDashboardIntegrationTests(unittest.TestCase):
         self.assertIn("build_identity", script)
         self.assertIn("display_version", script)
         self.assertIn("saveLanguage", script)
-        self.assertIn('["summary","摘要","Summary"]', script)
+        self.assertIn('["summary", "摘要", "Summary"]', script)
         self.assertNotIn("knownStatus", script)
         self.assertIn("selectedKind", script)
         self.assertIn("compositionstart", script)
         self.assertIn("changed_sections", script)
         self.assertNotIn('i===0?"open"', script)
         self.assertIn("research?.stages", script)
-        self.assertIn('"research-stages"', script)
         self.assertIn("Research Chapters", script)
         self.assertIn("stageOpen", script)
         self.assertIn("stageExpansionInitialized", script)
         self.assertIn("details[data-stage-id]", script)
         self.assertIn("No active Research Chapter", script)
-        self.assertIn("No Research Chapters have been created", script)
+        self.assertIn("No past Research Chapters", script)
         self.assertNotIn("research-map", script)
         self.assertNotIn("data-timeline-node", script)
         self.assertNotIn("<svg", script)
@@ -569,18 +748,26 @@ class WebDashboardIntegrationTests(unittest.TestCase):
         self.assertNotIn("function comparison", script)
         self.assertIn("advancedOpen", script)
         self.assertIn("updateAdvanced", script)
-        overview_source = script.split("function overview(s)", 1)[1].split("function workflow(s)", 1)[0]
+        overview_source = script.split("function overview(s)", 1)[1].split("function dispositionLabel", 1)[0]
         advanced_source = script.split("function advanced(s)", 1)[1].split("function fillDisclosure", 1)[0]
-        self.assertNotIn('l("验收门禁","Verification gate")', overview_source)
-        self.assertNotIn('l("字段来源","Field sources")', overview_source)
-        self.assertIn('l("项目描述","Project description")', overview_source)
-        self.assertIn('l("长期方向","Long-term direction")', overview_source)
-        self.assertIn('disclosure("verification",l("验收门禁","Verification gate")', advanced_source)
-        self.assertIn('disclosure("field-sources",l("字段来源","Field sources")', advanced_source)
-        self.assertIn('verification:new Set(["context"])', script)
-        self.assertIn('"field-sources":new Set(["context"])', script)
+        self.assertNotIn('l("验收门禁", "Verification gate")', overview_source)
+        self.assertNotIn('l("字段来源", "Field sources")', overview_source)
+        self.assertNotIn("reviewCard", script)
+        self.assertIn('l("项目描述", "Project description")', overview_source)
+        self.assertIn('l("长期方向", "Long-term direction")', overview_source)
+        self.assertIn("overviewSignalsCard(s)", overview_source)
+        self.assertIn("overviewChapters(s)", overview_source)
+        self.assertIn('disclosure("verification", l("验收门禁", "Verification gate")', advanced_source)
+        self.assertIn('disclosure("field-sources", l("字段来源", "Field sources")', advanced_source)
+        self.assertIn('verification: new Set(["context"])', script)
+        self.assertIn('"field-sources": new Set(["context"])', script)
         self.assertIn('state.settingsSection !== "advanced"', script)
         self.assertIn("selectedResourcePath", script)
+        self.assertIn("resourceQuery", script)
+        self.assertIn("resourceIssuesOnly", script)
+        self.assertNotIn('id="search-catalog"', script)
+        self.assertIn('invoke("open_resource_file"', script)
+        self.assertIn('invoke("reveal_resource_file"', script)
         resource_script = (asset_root() / "resource-view.js").read_text(encoding="utf-8")
         self.assertIn("folder-list", resource_script)
         self.assertIn("resource-breadcrumbs", resource_script)
@@ -601,6 +788,9 @@ class WebDashboardIntegrationTests(unittest.TestCase):
         for selector in (
             ".lifecycle-steps", ".resource-grid", ".search-controls",
             ".type-chips", ".disclosure", ".glossary", ".current-stage", ".stage-card",
+            ".signal-grid", ".signal-strip", ".signal-clear", ".signal-alert",
+            ".lifecycle-compact", ".resource-health-bar", ".resource-search-bar",
+            ".scope-pill", ".search-tabs",
         ):
             self.assertIn(selector, styles)
         self.assertNotIn(".workbench-browser", styles)
@@ -651,7 +841,9 @@ class WebDashboardIntegrationTests(unittest.TestCase):
             {{kind:'exploration',title:'Alpha merged archived',archive_status_code:'archived',merge_status_code:'merged'}},
             {{kind:'exploration',title:'Beta merged active',archive_status_code:'unarchived',merge_status_code:'merged'}},
             {{kind:'exploration',title:'Beta pending archived',archive_status_code:'archived',merge_status_code:'pending_merge'}}];
-          assert.equal(searchRecords(rows).hasCriteria,false);
+          assert.equal(searchRecords(rows).hasCriteria,true);
+          assert.equal(searchRecords(rows).items.length,1);
+          assert.equal(searchRecords(rows).items[0].title,'Beta merged active');
           let result=searchRecords(rows,{{kind:'catalog'}});
           assert.equal(result.items.length,2);assert.equal(result.scoped.length,4);
           result=searchRecords(rows,{{kind:'catalog',archive:'archived'}});
@@ -660,16 +852,61 @@ class WebDashboardIntegrationTests(unittest.TestCase):
           assert.equal(result.items.length,2);assert.equal(result.items.some(x=>x.title==='Alpha merged archived'),true);
           result=searchRecords(rows,{{archive:'archived',merge:'merged'}});
           assert.equal(result.items.length,1);assert.equal(result.items[0].title,'Alpha merged archived');
-          result=searchRecords(rows,{{archive:'all',merge:'all',query:'alpha'}});
+          result=searchRecords(rows,{{kind:'all',archive:'all',merge:'all',query:'alpha'}});
           assert.equal(result.items.length,4);assert.equal(result.scoped.length,4);
           assert.equal(searchRecords(rows,{{kind:'task',archive:'missing'}}).archive,'unarchived');
           assert.equal(searchRecords(rows,{{kind:'catalog',merge:'merged'}}).merge,'all');
+          assert.equal(searchRecords(rows,{{kind:'stage',merge:'merged'}}).merge,'all');
+          assert.equal(searchRecords(rows,{{kind:'task',merge:'merged'}}).merge,'all');
           assert.equal(searchRecords(rows,{{archive:'archived',merge:'merged',query:'不存在'}}).items.length,0);
           assert.equal(dispositionCode({{status:'archived'}}),'archived');
           assert.equal(archiveStatusCode({{status_code:'archived'}}),'archived');
           assert.equal(mergeStatusCode({{status_code:'pending_merge'}}),'pending_merge');
           assert.equal(paginate(result.items,9,10).page,1);
           assert.equal(searchRecords(rows,{{kind:'catalog',archive:'unarchived',query:'beta'}}).items[0].title,'Beta');
+        """
+        subprocess.run(["node", "--input-type=module", "-e", script], check=True)
+
+    @unittest.skipUnless(shutil.which("node"), "Node is a development-only optional test runtime")
+    def test_resource_issue_collection_excludes_spark_and_filters_entries(self):
+        source = (asset_root() / "state.js").read_bytes()
+        url = "data:text/javascript;base64," + base64.b64encode(source).decode("ascii")
+        script = f"""
+          import assert from 'node:assert/strict';
+          import {{collectResourceIssues, filterResourceEntries}} from {json.dumps(url)};
+          const sparkFile = {{name:'idea.md',path:'resources/sparks/idea.md',entry_type:'file',registration:'unregistered',kind:'spark',exists:true}};
+          const looseNote = {{name:'loose.md',title:'Loose Note',path:'resources/theory/loose.md',entry_type:'file',registration:'unregistered',kind:'theory',exists:true,tags:['draft']}};
+          const missingFile = {{name:'lost.pdf',title:'Lost Paper',path:'resources/source/lost.pdf',entry_type:'file',registration:'registered',kind:'literature',exists:false,status:'missing'}};
+          const validFile = {{name:'ok.md',title:'Valid Note',path:'resources/theory/ok.md',entry_type:'file',registration:'registered',kind:'theory',exists:true,summary:'Hamiltonian derivation'}};
+          const badFolder = {{path:'resources/custom-unreg',name:'custom-unreg',label:'Custom',registration:'unregistered',exists:true,description:'Unregistered folder'}};
+          const index = {{
+            folders: [
+              {{path:'resources',label:'资料',registration:'preset',exists:true}},
+              {{path:'resources/sparks',label:'灵感',registration:'preset',kind:'spark',exists:true}},
+              {{path:'resources/theory',label:'理论',registration:'preset',kind:'theory',exists:true}},
+              badFolder,
+            ],
+            entries: {{
+              'resources/sparks': [sparkFile],
+              'resources/theory': [looseNote, validFile],
+              'resources/source': [missingFile, looseNote],
+            }},
+          }};
+          const issues = collectResourceIssues(index);
+          assert.equal(issues.unregisteredFiles.length, 1);
+          assert.equal(issues.unregisteredFiles[0].path, 'resources/theory/loose.md');
+          assert.equal(issues.missingFiles.length, 1);
+          assert.equal(issues.missingFiles[0].path, 'resources/source/lost.pdf');
+          assert.equal(issues.unregisteredFolders.length, 1);
+          assert.equal(issues.unregisteredFolders[0].path, 'resources/custom-unreg');
+          assert.equal(issues.total, 3);
+
+          const onlyIssues = filterResourceEntries(index, {{issuesOnly: true}});
+          assert.equal(onlyIssues.length, 3);
+          assert.equal(onlyIssues.some(x => x.kind === 'spark'), false);
+          assert.equal(filterResourceEntries(index, {{query: 'hamiltonian'}}).map(x => x.path).join(','), 'resources/theory/ok.md');
+          assert.equal(filterResourceEntries(index, {{query: 'draft', issuesOnly: true}}).map(x => x.path).join(','), 'resources/theory/loose.md');
+          assert.equal(filterResourceEntries(index, {{query: 'idea.md'}}).map(x => x.path).join(','), 'resources/sparks/idea.md');
         """
         subprocess.run(["node", "--input-type=module", "-e", script], check=True)
 

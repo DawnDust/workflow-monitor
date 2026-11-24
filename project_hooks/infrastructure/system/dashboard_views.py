@@ -1,10 +1,12 @@
 """Read only the data used by the selected Dashboard page."""
 
 from pathlib import Path
+import subprocess
 
 from ..config_paths import resolve_config_path
 from ..git import client as git
 from ..git.worktrees import repository_context
+from ..persistence.project_registry import registry_for
 from .workflow_views import project_snapshot
 
 
@@ -27,6 +29,7 @@ class DashboardViews:
         self.diagnostics = diagnostics
         self.overview_revision = None
         self.overview = None
+        self._building_overview = None
 
     def revision(self):
         paths = [self.model.journal_path, resolve_config_path(self.root)]
@@ -51,13 +54,19 @@ class DashboardViews:
         if view == "overview":
             revision = self.revision()
             if force or self.overview is None or revision != self.overview_revision:
-                self.overview = self.model.dashboard_overview(self.overview_branch())
+                overview = self.model.dashboard_overview(self.overview_branch())
+                self._building_overview = overview
+                try:
+                    overview["overview_signals"] = self._overview_signals(overview)
+                finally:
+                    self._building_overview = None
+                self.overview = overview
                 self.overview_revision = self.revision()
             return dict(self.overview)
         if view == "workflow":
             return {"branch": self.overview_branch()}
         if view == "workspaces":
-            return {"project_monitor": self.workspaces()}
+            return {"branch": self.overview_branch(), "project_monitor": self.workspaces()}
         if view == "search":
             return self.search.load(force=force)
         result = self.model.dashboard_snapshot(view=view)
@@ -65,10 +74,199 @@ class DashboardViews:
             result["diagnostics"] = self.diagnostics()
         return result
 
+    def _safe_workspaces(self):
+        try:
+            return self.workspaces()
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            return None
+
+    def _registry_attempt_states(self):
+        if not (self.root / ".git").exists():
+            return {}
+        try:
+            registry = registry_for(self.root)
+            if not registry:
+                return {}
+            states = {}
+            for event in registry.events():
+                payload = event.get("payload") or {}
+                attempt_id = payload.get("attempt_id")
+                if not attempt_id:
+                    continue
+                entry = states.setdefault(attempt_id, {"branch": event.get("branch") or ""})
+                kind = event.get("event_type")
+                if kind == "attempt.started":
+                    entry["branch"] = event.get("branch") or entry["branch"]
+                    entry["goal"] = payload.get("goal") or entry.get("goal")
+                    entry["state"] = "active"
+                elif kind == "attempt.state_changed":
+                    entry["state"] = payload.get("state", entry.get("state"))
+                    if payload.get("archive_branch"):
+                        entry["archive_branch"] = payload["archive_branch"]
+                elif kind == "attempt.archived":
+                    entry["archive_branch"] = payload.get("archive_branch") or "archived"
+            return states
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            return {}
+
+    def _integrity_signals(self, context):
+        issues = []
+        for review in context.get("reviews") or []:
+            if "integrity_issue" not in (review.get("reason_codes") or []):
+                continue
+            reasons = list(review.get("issues") or review.get("reasons") or [])
+            issues.append({
+                "kind": "integrity",
+                "title": review.get("title") or review.get("path") or review.get("object") or "",
+                "reasons": reasons,
+                "target": "resources",
+                "object": review.get("object"),
+            })
+        return issues
+
+    @staticmethod
+    def _conflict_reasons(conflict):
+        reasons = list(conflict.get("reasons") or [])
+        if reasons:
+            return reasons
+        if conflict.get("kind"):
+            reasons.append(str(conflict["kind"]))
+        branches = [str(src["branch"]) for src in (conflict.get("sources") or []) if src.get("branch")]
+        if branches:
+            reasons.append(" · ".join(branches))
+        return reasons or ["pending"]
+
+    def _workspace_hard_issues(self, monitor):
+        hard_issues = []
+        for conflict in monitor.get("conflicts") or []:
+            if conflict.get("status") != "pending":
+                continue
+            hard_issues.append({
+                "kind": "conflict",
+                "title": conflict.get("object") or conflict.get("title") or conflict.get("conflict_id") or "",
+                "reasons": self._conflict_reasons(conflict),
+                "target": "workspaces",
+            })
+        for item in monitor.get("migration_conflicts") or []:
+            reasons = [str(v) for v in (item.get("reason"), item.get("error"), item.get("kind")) if v]
+            title = (item.get("path") or " · ".join(item.get("paths") or [])
+                     or item.get("task_id") or item.get("event_id") or item.get("kind") or "migration_conflict")
+            hard_issues.append({
+                "kind": "migration_conflict",
+                "title": title,
+                "reasons": list(dict.fromkeys(reasons)) or ["migration_conflict"],
+                "target": "workspaces",
+            })
+        for item in monitor.get("sync_failures") or []:
+            reasons = [str(v) for v in (item.get("error"), item.get("reason")) if v]
+            hard_issues.append({
+                "kind": "sync_failure",
+                "title": item.get("path") or "sync_failure",
+                "reasons": reasons or ["sync_failed"],
+                "target": "workspaces",
+            })
+        for wf in monitor.get("workflows") or []:
+            if wf.get("status") == "archived":
+                continue
+            issues = list(wf.get("issues") or [])
+            current_status = wf.get("current_status")
+            if current_status in {"blocked", "paused"} or issues:
+                hard_issues.append({
+                    "kind": "workspace",
+                    "title": wf.get("topic") or wf.get("branch") or wf.get("workflow_id") or "",
+                    "reasons": issues if issues else [str(current_status)],
+                    "target": "workspaces",
+                })
+        return hard_issues
+
+    def _pending_decisions(self, overview, workflows, monitor_active):
+        context = overview.get("context") or {}
+        archived_branches = {wf.get("branch") for wf in workflows if wf.get("status") == "archived" and wf.get("branch")}
+        archived_ids = {wf.get("workflow_id") for wf in workflows if wf.get("status") == "archived" and wf.get("workflow_id")}
+        pending = []
+        seen_branches = set()
+        attempts = overview.get("attempts") if overview.get("attempts") is not None else (context.get("attempts") or [])
+        for attempt in attempts or []:
+            if attempt.get("state") != "validated":
+                continue
+            branch = str(attempt.get("branch") or "")
+            attempt_id = attempt.get("attempt_id")
+            if (attempt.get("archive_branch") or branch.startswith("archive/")
+                    or branch in archived_branches or (attempt_id and attempt_id in archived_ids)):
+                continue
+            if branch:
+                seen_branches.add(branch)
+            pending.append({
+                "kind": "merge_candidate",
+                "title": attempt.get("goal") or attempt.get("topic") or branch or str(attempt_id or ""),
+                "branch": branch,
+                "target": "workspaces",
+            })
+
+        attempt_states = self._registry_attempt_states() if monitor_active else {}
+        for wf in workflows:
+            if wf.get("status") != "open" or wf.get("track") == "stable":
+                continue
+            branch = str(wf.get("branch") or "")
+            if not branch or branch.startswith("archive/") or branch in seen_branches:
+                continue
+            reg_attempt = attempt_states.get(wf.get("workflow_id") or "")
+            is_validated = (
+                bool(reg_attempt and reg_attempt.get("state") == "validated" and not reg_attempt.get("archive_branch"))
+                or wf.get("state") == "validated"
+                or wf.get("verdict") == "validated"
+            )
+            if not is_validated:
+                continue
+            seen_branches.add(branch)
+            pending.append({
+                "kind": "merge_candidate",
+                "title": (reg_attempt or {}).get("goal") or wf.get("goal") or wf.get("topic") or branch,
+                "branch": branch,
+                "target": "workspaces",
+            })
+
+        current_stage_id = (context.get("current_stage") or {}).get("stage_id")
+        for stage in context.get("stages") or []:
+            is_active = (
+                stage.get("status") == "active"
+                or bool(stage.get("is_current"))
+                or (current_stage_id is not None and stage.get("stage_id") == current_stage_id
+                    and stage.get("status") not in {"completed", "paused", "archived"})
+            )
+            if not is_active:
+                continue
+            for rev in reversed(stage.get("revisions") or []):
+                if isinstance(rev, dict):
+                    pending.append({
+                        "kind": "revision",
+                        "title": stage.get("title") or stage.get("stage_id") or "",
+                        "revision": rev.get("revision") or "",
+                        "summary": rev.get("summary") or "",
+                        "occurred_at": rev.get("occurred_at") or "",
+                        "target": "overview",
+                    })
+        return pending
+
+    def _overview_signals(self, overview):
+        """Build fast overview hard-issue and pending-decision signals without git log scans."""
+        context = overview.get("context") or {}
+        hard_issues = self._integrity_signals(context)
+        monitor = self._safe_workspaces()
+        monitor_active = bool(monitor and monitor.get("enabled") is not False)
+        workflows = (monitor.get("workflows") or []) if monitor_active else []
+        if monitor_active:
+            hard_issues.extend(self._workspace_hard_issues(monitor))
+        return {
+            "hard_issues": hard_issues,
+            "pending_decisions": self._pending_decisions(overview, workflows, monitor_active),
+        }
+
     def workspaces(self):
         monitor = project_snapshot(self.root, known_primary=True)
         if not monitor["enabled"]:
-            context = self.load("overview")["context"]
+            overview = self._building_overview if self._building_overview is not None else self.load("overview")
+            context = overview["context"]
             active = context["active_task"]
             main = monitor["workflows"][0]
             main["branch"] = context["branch"]
