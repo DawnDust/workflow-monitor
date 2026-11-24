@@ -176,10 +176,25 @@ class WorkflowActionTests(unittest.TestCase):
         self.assertEqual(blocked["status"], "blocked")
         self.assertEqual(
             {item["code"] for item in blocked["blockers"]},
-            {"CHECKPOINT_STALE", "VERIFICATION_MISSING", "STAGE_REVIEW_REQUIRED"},
+            {"CHECKPOINT_STALE", "VERIFICATION_MISSING"},
         )
         self.assertNotIn("route", blocked["inferred"])
         self.assertEqual(blocked["inferred"]["main_goal"], "changed")
+        self.assertEqual(blocked["inferred"]["stage_review"], "reviewed-no-change")
+
+        false_update = finish_preflight({
+            "checkpoint_status": "fresh", "verification": {"problems": []},
+            "linked_stage_id": "stage", "stage_changed": False, "stage_review": "updated",
+        })
+        self.assertEqual(false_update["status"], "blocked")
+        self.assertEqual({item["code"] for item in false_update["blockers"]}, {"STAGE_REVIEW_INVALID"})
+
+        conflict = finish_preflight({
+            "checkpoint_status": "fresh", "verification": {"problems": []},
+            "linked_stage_id": "stage", "stage_changed": True, "stage_review": "reviewed-no-change",
+        })
+        self.assertEqual(conflict["status"], "blocked")
+        self.assertEqual({item["code"] for item in conflict["blockers"]}, {"STAGE_REVIEW_CONFLICT"})
 
         ready = finish_preflight({
             "checkpoint_status": "fresh", "verification": {"problems": []},

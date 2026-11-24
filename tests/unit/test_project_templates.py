@@ -4,7 +4,10 @@ from pathlib import Path
 
 from project_hooks.infrastructure.system.project_manager import (
     AGENTS_BLOCK,
+    MAINTENANCE_AUTOMATION,
+    MAINTENANCE_CORE,
     MAINTENANCE_RESEARCH,
+    TEMPLATE_VERSION,
     default_config,
     template_files,
 )
@@ -71,6 +74,20 @@ class ProjectTemplateTests(unittest.TestCase):
         self.assertIn("按需阅读 `maintenance/PHYSICS_RESEARCH_ROADMAP.md`", AGENTS_BLOCK)
         self.assertIn("不是强制阶段、验收项或门禁", AGENTS_BLOCK)
         self.assertEqual(default_config()["core_read_order"], ["maintenance/CORE.md"])
+
+    def test_phase2_review_streamlining_defaults_and_templates(self):
+        files = template_files()
+        self.assertEqual(TEMPLATE_VERSION, 22)
+        self.assertEqual(default_config()["review_interval_days"], 0)
+        self.assertIn("`review_interval_days` 默认 `0`", AGENTS_BLOCK)
+        self.assertIn("自动记为 `reviewed-no-change`", AGENTS_BLOCK)
+        self.assertIn("`review_interval_days` 默认 `0`", MAINTENANCE_CORE)
+        self.assertIn("自动将 `--stage-review` 设为 `reviewed-no-change`", MAINTENANCE_CORE)
+        self.assertIn("`review_interval_days` 默认 `0`", MAINTENANCE_RESEARCH)
+        self.assertIn("`review_interval_days` 默认 `0`", MAINTENANCE_AUTOMATION)
+        self.assertIn("自动将 `stage_review` 设为 `reviewed-no-change`", MAINTENANCE_AUTOMATION)
+        lifecycle_skill = files[".agents/plugins/workflow-monitor/skills/workflow-lifecycle/SKILL.md"]
+        self.assertIn("自动默认 `reviewed-no-change`", lifecycle_skill)
 
 
 if __name__ == "__main__":

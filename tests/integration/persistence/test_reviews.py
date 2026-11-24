@@ -32,7 +32,9 @@ class ReviewIntegrationTests(unittest.TestCase):
         subprocess.run(["git", "init", "-b", "main"], cwd=fresh, check=True, capture_output=True)
         result = self.hooks("init", str(fresh), check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue((fresh / ".workflow-monitor/workflow.json").is_file())
+        workflow_cfg = fresh / ".workflow-monitor/workflow.json"
+        self.assertTrue(workflow_cfg.is_file())
+        self.assertEqual(json.loads(workflow_cfg.read_text(encoding="utf-8"))["review_interval_days"], 0)
         self.assertTrue((fresh / ".agents/plugins/workflow-monitor/plugin.json").is_file())
 
     def show_review(self):
@@ -178,15 +180,50 @@ class ReviewIntegrationTests(unittest.TestCase):
                                 reviews=[dict(token=token, result="reviewed-no-change")]))
         self.assertEqual(self.events()[-1]["event_type"], "task.finished")
 
-    def test_deferred_cannot_replace_required_stage_review(self):
+    def test_deferred_cannot_replace_stage_review_and_interval_is_opt_in(self):
         self.create_stage()
         self.submit("end", dict(result="completed", note="created"))
         self.begin(track="stable", stage="chapter")
         token = self.show_review()["token"]
-        result = self.submit("end", dict(result="completed", note="later",
-                            reviews=[dict(token=token, result="deferred", reason="later")]), check=False)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("stage-review", result.stderr)
+        deferred_item = dict(result="deferred", reason="later")
+        deferred_item["token"] = token
+        finished = self.submit("end", dict(result="completed", note="later", reviews=[deferred_item]))
+        self.assertEqual(json.loads(finished.stdout)["stage_review"]["result"], "reviewed-no-change")
+        stage_reviews = [
+            e for e in self.events()
+            if e["event_type"] == "review.recorded" and e["payload"].get("object") == "stage:chapter"
+        ]
+        self.assertEqual(stage_reviews[-1]["payload"]["result"], "reviewed-no-change")
+        self.assertFalse(self.show_review()["pending"])
+
+        # Contradictory explicit --stage-review reviewed-no-change after stage edits is still rejected,
+        # and deferred in reviews cannot replace updated when stage was edited.
+        self.begin(track="stable", stage="chapter")
+        self.hooks("stage", "update", "chapter", "--summary", "Edited summary")
+        updated_token = self.show_review()["token"]
+        conflict = self.submit("end", dict(result="completed", note="conflict", stage_review="reviewed-no-change"), check=False)
+        self.assertNotEqual(conflict.returncode, 0)
+        self.assertIn("updated", conflict.stderr)
+        deferred_updated = dict(result="deferred", reason="later")
+        deferred_updated["token"] = updated_token
+        auto_updated = self.submit("end", dict(result="completed", note="auto updated", reviews=[deferred_updated]))
+        self.assertEqual(json.loads(auto_updated.stdout)["stage_review"]["result"], "updated")
+        self.assertFalse(self.show_review()["pending"])
+
+        # Opt-in positive review_interval_days enables periodic reminders, while 0 disables them.
+        config_path = self.root / ".workflow-monitor/workflow.json"
+        if not config_path.is_file():
+            config_path = self.root / ".codex/project-maintenance-workflow.json"
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        config["review_interval_days"] = 0
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        self.assertEqual(self.hooks("review", "list").returncode, 0)
+        config["review_interval_days"] = -1
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        self.assertNotEqual(self.hooks("review", "list", check=False).returncode, 0)
+        config["review_interval_days"] = 14
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        self.assertEqual(self.hooks("review", "list").returncode, 0)
 
     def test_stage_edit_and_review_share_one_batch(self):
         self.create_stage()

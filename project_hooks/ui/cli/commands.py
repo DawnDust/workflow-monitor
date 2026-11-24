@@ -1631,7 +1631,7 @@ def stage_review(record: dict, requested: str | None) -> dict:
         if completed and completed[-1]["payload"].get("result") in {"updated", "reviewed-no-change"}:
             requested = completed[-1]["payload"]["result"]
     if requested is None:
-        raise WorkflowError("有关联研究篇章时必须使用 --stage-review updated|reviewed-no-change")
+        requested = "reviewed-no-change"
     if requested == "updated" and not stage_events:
         raise WorkflowError("--stage-review updated 无效：找不到本任务产生的研究篇章事件")
     if requested == "reviewed-no-change" and stage_events:
@@ -1790,7 +1790,8 @@ def finish_task(args: argparse.Namespace) -> dict:
         from ...core.reviews import digest
         key = "stage:" + review["stage_id"]
         explicit = [e for e in load_events(journal_path()) if e["event_type"] == "review.recorded"
-                    and e.get("task_id") == record["task_id"] and e["payload"].get("object") == key]
+                    and e.get("task_id") == record["task_id"] and e["payload"].get("object") == key
+                    and e["payload"].get("result") in {"updated", "reviewed-no-change"}]
         if not explicit or getattr(args, "stage_review", None):
             item = next((i for i in context_data().get("reviews", []) if i["object"] == key), None)
             if item:

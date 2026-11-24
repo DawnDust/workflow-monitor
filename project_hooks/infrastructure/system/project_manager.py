@@ -37,7 +37,7 @@ from ..persistence.database import integrity_check, latest_active_task_id
 from .runtime import write_pointer, cached_executable, legacy_runtime_root
 
 
-TEMPLATE_VERSION = 21
+TEMPLATE_VERSION = 22
 INSTALLATION_PATH = PRIMARY_INSTALLATION_PATH
 CONFIG_PATH = PRIMARY_CONFIG_PATH
 AGENTS_BEGIN = "<!-- project-maintenance-hooks:begin -->"
@@ -69,7 +69,7 @@ AGENTS_BLOCK = """<!-- project-maintenance-hooks:begin -->
 - 一个探索分支只对应一条探索记录；同一分支的后续任务复用该记录，任务回执和 Git 提交仅作为探索内部的过程证据。
 - 已启动的任务使用 `state update --current-step ...` 和 `attempt update` 保存进展，完成时运行 `end`。
 - 完成一批相关代码修改后运行 fast；结束时程序按实际门禁自动补齐同一软件输入指纹的回执：软件改动要求 fast/full，release profile 要求 fast/release；纯文档和治理改动由 `end` 内置检查验证。
-- 探索启动前必须有关联研究篇章或记录明确的无篇章理由；有关联篇章的任务结束时必须显式审阅篇章。
+- 探索启动前必须有关联研究篇章或记录明确的无篇章理由；有关联篇章且无篇章改动时 `end` 自动记为 `reviewed-no-change`，有篇章改动时自动记为 `updated`（无需例行手工 `--stage-review`）。
 - 项目资料和研究篇章只通过 `project update` 与内部 `stage` 指令记录；新证据改变判断时用 `stage update --revision ... --summary ... --evidence ...` 追加修订；探索进度使用 `attempt update` 的结构化步骤字段。
 - 科研资料放在 `resources/` 预设或已登记的自定义文件夹；文件夹通过 `catalog folder add/update/list/archive/restore` 登记（教程、翻译用于文献加工，plans 用于 Sparks 的下一步；登记文件夹不替代内部文件登记），模拟资料包除外。`resources/sparks/` 可自由保存 Markdown。
 - 理论物理任务涉及研究方向与问题收窄、模型分析、理论推导、数值验证、反例压力测试或文献查新时，按需阅读 `maintenance/PHYSICS_RESEARCH_ROADMAP.md`。它只提供研究思路，不是强制阶段、验收项或门禁。
@@ -146,7 +146,7 @@ MAINTENANCE_CORE = """# Workflow Monitor 核心契约
 3. 动态事实只记录一次：任务目标和验收来自 `task.started`，项目资料来自 `project.profile_updated`，任务进度来自 `task.checkpointed`，结束结果来自 `task.finished`。
 4. 使用 `report` 一次填报进度和科研证据，程序自动保存 checkpoint；短任务可直接在 `end` 填报最终进展。
 5. 完成一批相关代码修改后运行 `report --current-step ... --verify fast`；已通过的检查仅在新改动、失败或未解决问题影响其结果时重跑。结束时程序按实际门禁自动补齐同一软件输入指纹的回执：软件改动要求 fast/full，release profile 要求 fast/release；纯文档和治理改动由 `end` 内置检查验证。
-6. 有关联研究篇章的任务必须在 `end --stage-review updated|reviewed-no-change` 明确审阅。`updated` 必须有本任务产生的篇章事件；新证据改变判断时以 `stage update --revision ... --summary ... --evidence ...` 追加修订。
+6. 有关联研究篇章的任务结束时，若无篇章改动 `end` 自动将 `--stage-review` 设为 `reviewed-no-change`（无需例行手工打卡），有篇章事件时自动记为 `updated`；仍可显式传入 `--stage-review` 校验，但 `updated` 必须有本任务产生的篇章事件。新证据改变判断时以 `stage update --revision ... --summary ... --evidence ...` 追加修订。
 7. 已启动的任务完成时运行 `end`。禁止改写既有事件、直接编辑 SQLite、删除活动 sidecar、在 main 试改、自动合并。
 8. 推送、PR、合并、数据库重建、软件升级和正式发布必须取得用户授权。
 """
@@ -265,7 +265,7 @@ def default_config() -> dict:
         "state_dir": ".project_hooks",
         "backend": "project_hooks",
         "verification_commands": {},
-        "review_interval_days": 14,
+        "review_interval_days": 0,
         "core_read_order": ["maintenance/CORE.md"],
         "context_command": ".\\workflow-monitor.exe context --view brief --format markdown",
         "maintenance_store": {
@@ -295,12 +295,12 @@ MAINTENANCE_CORE += """\n
 
 自动填报、组合篇章启动及本地执行器配置见 [AUTOMATION.md](AUTOMATION.md)，使用这些功能或排查失败时按需读取。\n"""
 
-MAINTENANCE_CORE += '\n9. 科研审阅按篇章、探索、资料分类；review show 默认返回精简变化，--full 按需展开。正式研究使用变化触发和 14 天提醒，稳定参考不作周期提醒，示例只提示完整性问题。\n'
+MAINTENANCE_CORE += '\n9. 科研审阅按篇章、探索、资料分类；review show 默认返回精简变化，--full 按需展开。审阅与提醒优先聚焦硬完整性问题和显式判断修订，正式研究默认关闭周期提醒（`review_interval_days` 默认 `0`，按需设正整数开启），稳定参考不作周期提醒，示例只提示完整性问题。\n'
 MAINTENANCE_CORE += '10. 审阅状态与完整覆盖由程序自动判定和记录；延期与完整性问题不算完成，新变化不清除旧整体审阅记录。\n'
-MAINTENANCE_RESEARCH += '\n审阅按篇章、探索、资料分类；正式研究按变化和 14 天提醒，稳定参考不作周期提醒，示例只检查完整性；详见 AUTOMATION.md。\n'
-AGENTS_BLOCK = AGENTS_BLOCK.replace("<!-- project-maintenance-hooks:end -->", '- 科研审阅按篇章、探索、资料分类；review list --kind 可筛选，review show 默认精简、--full 展开。正式研究使用变化和 14 天提醒，稳定参考不作周期提醒，示例只提示完整性问题。\n<!-- project-maintenance-hooks:end -->')
+MAINTENANCE_RESEARCH += '\n审阅按篇章、探索、资料分类，优先聚焦硬完整性问题、显式判断修订及未审阅变化；周期提醒默认关闭（`review_interval_days` 默认 `0`，按需设正整数开启），稳定参考不作周期提醒，示例只检查完整性；详见 AUTOMATION.md。\n'
+AGENTS_BLOCK = AGENTS_BLOCK.replace("<!-- project-maintenance-hooks:end -->", '- 科研审阅按篇章、探索、资料分类；review list --kind 可筛选，review show 默认精简、--full 展开。周期提醒默认关闭（`review_interval_days` 默认 `0`，按需设正整数开启），审阅与提醒优先聚焦硬完整性问题、显式判断修订及未审阅变化，稳定参考不作周期提醒，示例只提示完整性问题。\n<!-- project-maintenance-hooks:end -->')
 AGENTS_BLOCK = AGENTS_BLOCK.replace("<!-- project-maintenance-hooks:end -->", '- 审阅状态与完整覆盖由程序自动判定和记录；AI 只选择必要的审阅结果，完整性问题不能靠延期清除。\n<!-- project-maintenance-hooks:end -->')
-MAINTENANCE_AUTOMATION = '# 自动填报与验证\n\n日常使用 `start → report（按需）→ end`。短任务只需开始和结束两次写调用。旧 `state update`、`attempt update` 继续兼容，不要求重复调用。\n\n三个入口支持 `--input-json <文件或 ->`；`-` 从标准输入读取 JSON 对象。键使用参数名称的下划线形式，例如 `current_step`、`stage_update`。同名字段不得同时从 JSON 和命令行提供。省略表示保持原值；`clear` 可列出要清空的进展、判断、阻塞、假设或结论字段。证据追加去重，不通过清空删除历史。\n\n`start` 提供 `kind`、`scope`、`acceptance`，按需选择 `track` 和 `topic`。`stage` 默认为 `auto`：维护不关联篇章，探索关联当前分支活动篇章。`new` 同时提供 `new_stage` 对象，包含 `title`、`goal`、`acceptance`，可选 `stage_id`（默认 topic）。已有活动篇章时，必须以 `previous_stage` 提供 `status: paused` 和 `reason`；不自动结束其他篇章。`none` 用于不关联，探索必须填写 `without_stage_reason`。\n\n`report` 接收 `current_step`、`judgment`、`blocker`、`breakpoint`、`next`，探索可同时填 `hypothesis`、`progress`、`evidence`、`conclusion`。程序将科研记录关联到 checkpoint，避免重复输入。`stage_update` 接收关联篇章的 `summary`、`revision`、`evidence`、状态等现有篇章字段。改变判断必须同时提交修订说明、概况和证据。\n\n完成代码批次使用 `report --current-step ... --verify fast`。`end` 填写 `result`、`note`，可同时提交汇报字段；程序复用已有进展，并在尚无进展时使用结束说明。关联篇章且没有修订时必须提供 `stage_review: reviewed-no-change`。科研结果 `negative`、`inconclusive` 需要结论和证据；暂停需要 `progress` 说明原因和 `next` 给出恢复条件。\n\n`end` 自动补齐所需的本地测试；`--check-only` 只检查，不保存填报或运行测试。项目配置 `verification_commands` 按套件设置 `argv` 参数数组、`cwd`（项目内，默认 `.`）、`timeout_seconds`（默认 1800）。未配置时明确报缺项，不猜测 Python 环境。新项目默认不配置执行器；配置受项目维护权限控制。执行器必须是本地验证命令，不包含发布操作。\n\n有效回执不重跑；失败或超时停止，保留任务和汇报。日志保存到 `.project_hooks/verification-logs/`，命令返回日志位置；修复后再次结束即可。运行期间任务、HEAD 或软件输入改变，结果不可作为通过凭据。恢复使用 `task recover`，不要删除活动状态。\n\n`stage list --all-branches` 查看本地已知分支的篇章版本；`stage show <ID> --source <完整ref或working-tree>` 明确查看来源。当前分支是本任务的权威版本；其他分支未合并的判断不会覆盖它。分叉判断由 AI 比较证据后在当前关联篇章追加修订，不自动合并或按时间选择。\n\n操作后更新记录和监控视图，不增加常驻监控服务。完整输出继续可用，日常加 `--compact`。提交、推送、PR、合并及对外发布仍遵循原有授权边界。\n\n## 按变化审阅\n\nAI 自主处理当前任务有关的登记与审阅，无关事项留待相关任务处理。程序根据明确关联生成变化摘要，不按关键词猜测研究关系。审阅分为篇章、探索和资料；资料用途由 `metadata.review_usage` 明确为 `formal`、`reference` 或 `example`。正式研究按变化和 `review_interval_days` 提醒，稳定参考只在初次或变化时提醒，示例只提示完整性问题。内容更新、关联活动、审阅和验证时间分别记录。\n\n`review list` 查看当前相关的待审阅对象，`review list --all` 查看全项目对象，`--kind stage|attempt|resource` 按类别筛选。`review show <object>` 返回有界的变化摘要和短范围令牌，`--full` 才展开完整来源；没有变化时不会回退输出全部历史。读取不产生已读记录。\n\n`report` 或 `end` 可提交 `reviews` 数组，成员包含 `token`、`result`，按需填写 `reason`、`until`、`evidence`。结果选择 `updated`（程序关联本任务对应修改事件，可用 evidence 指定事件 ID）、`reviewed-no-change` 或 `deferred`。延后必须说明原因，`until` 使用项目时区的 ISO 日期时间，或暂停对象使用 `resume`；省略时默认延后 14 天。延期内出现新变化时重新提示。短令牌提交时重新构建并校验完整范围；旧令牌继续兼容。\n\n关联篇章的 `end --stage-review` 自动形成同一套审阅记录；已通过 `reviews` 填报的篇章不要求再填同义确认。延后不等于完成审阅，也不能替代既有篇章、资料一致性或测试门禁。无变化的重复填报不新增记录；允许审阅后不修改内容，禁止为刷新时间而改写科学结论。\n\n`end --check-only` 无需结果和说明，只读返回阻塞及审阅摘要。正常结束仍需 `result` 和 `note`。精简失败回执在标准错误流输出 JSON，说明本次已保存事件、最近 checkpoint、日志位置及重试方式；执行测试时该流还可能包含进度文字。保存状态为未知时先检查，不假设操作成功或重复提交。恢复仍使用 `task recover`。\n'
+MAINTENANCE_AUTOMATION = '# 自动填报与验证\n\n日常使用 `start → report（按需）→ end`。短任务只需开始和结束两次写调用。旧 `state update`、`attempt update` 继续兼容，不要求重复调用。\n\n三个入口支持 `--input-json <文件或 ->`；`-` 从标准输入读取 JSON 对象。键使用参数名称的下划线形式，例如 `current_step`、`stage_update`。同名字段不得同时从 JSON 和命令行提供。省略表示保持原值；`clear` 可列出要清空的进展、判断、阻塞、假设或结论字段。证据追加去重，不通过清空删除历史。\n\n`start` 提供 `kind`、`scope`、`acceptance`，按需选择 `track` 和 `topic`。`stage` 默认为 `auto`：维护不关联篇章，探索关联当前分支活动篇章。`new` 同时提供 `new_stage` 对象，包含 `title`、`goal`、`acceptance`，可选 `stage_id`（默认 topic）。已有活动篇章时，必须以 `previous_stage` 提供 `status: paused` 和 `reason`；不自动结束其他篇章。`none` 用于不关联，探索必须填写 `without_stage_reason`。\n\n`report` 接收 `current_step`、`judgment`、`blocker`、`breakpoint`、`next`，探索可同时填 `hypothesis`、`progress`、`evidence`、`conclusion`。程序将科研记录关联到 checkpoint，避免重复输入。`stage_update` 接收关联篇章的 `summary`、`revision`、`evidence`、状态等现有篇章字段。改变判断必须同时提交修订说明、概况和证据。\n\n完成代码批次使用 `report --current-step ... --verify fast`。`end` 填写 `result`、`note`，可同时提交汇报字段；程序复用已有进展，并在尚无进展时使用结束说明。关联篇章且没有篇章修订时，`end` 自动将 `stage_review` 设为 `reviewed-no-change`（无需例行手工填报）；显式传入 `updated` 仍要求存在本任务篇章事件。科研结果 `negative`、`inconclusive` 需要结论和证据；暂停需要 `progress` 说明原因和 `next` 给出恢复条件。\n\n`end` 自动补齐所需的本地测试；`--check-only` 只检查，不保存填报或运行测试。项目配置 `verification_commands` 按套件设置 `argv` 参数数组、`cwd`（项目内，默认 `.`）、`timeout_seconds`（默认 1800）。未配置时明确报缺项，不猜测 Python 环境。新项目默认不配置执行器；配置受项目维护权限控制。执行器必须是本地验证命令，不包含发布操作。\n\n有效回执不重跑；失败或超时停止，保留任务和汇报。日志保存到 `.project_hooks/verification-logs/`，命令返回日志位置；修复后再次结束即可。运行期间任务、HEAD 或软件输入改变，结果不可作为通过凭据。恢复使用 `task recover`，不要删除活动状态。\n\n`stage list --all-branches` 查看本地已知分支的篇章版本；`stage show <ID> --source <完整ref或working-tree>` 明确查看来源。当前分支是本任务的权威版本；其他分支未合并的判断不会覆盖它。分叉判断由 AI 比较证据后在当前关联篇章追加修订，不自动合并或按时间选择。\n\n操作后更新记录和监控视图，不增加常驻监控服务。完整输出继续可用，日常加 `--compact`。提交、推送、PR、合并及对外发布仍遵循原有授权边界。\n\n## 按变化审阅\n\nAI 自主处理当前任务有关的登记与审阅，无关事项留待相关任务处理。程序根据明确关联生成变化摘要，不按关键词猜测研究关系。审阅分为篇章、探索和资料；资料用途由 `metadata.review_usage` 明确为 `formal`、`reference` 或 `example`。正式研究按变化触发审阅，周期提醒默认关闭（`review_interval_days` 默认 `0`，按需设为正整数开启）；稳定参考只在初次或变化时提醒，示例只提示完整性问题；提醒与 brief 上下文优先聚焦硬完整性问题和显式判断修订。内容更新、关联活动、审阅和验证时间分别记录。\n\n`review list` 查看当前相关的待审阅对象，`review list --all` 查看全项目对象，`--kind stage|attempt|resource` 按类别筛选。`review show <object>` 返回有界的变化摘要和短范围令牌，`--full` 才展开完整来源；没有变化时不会回退输出全部历史。读取不产生已读记录。\n\n`report` 或 `end` 可提交 `reviews` 数组，成员包含 `token`、`result`，按需填写 `reason`、`until`、`evidence`。结果选择 `updated`（程序关联本任务对应修改事件，可用 evidence 指定事件 ID）、`reviewed-no-change` 或 `deferred`。延后必须说明原因，`until` 使用项目时区的 ISO 日期时间，或暂停对象使用 `resume`；省略时默认延后 14 天。延期内出现新变化时重新提示。短令牌提交时重新构建并校验完整范围；旧令牌继续兼容。\n\n关联篇章的 `end`（含自动或显式 `--stage-review`）自动形成同一套审阅记录；已通过 `reviews` 填报的篇章不要求再填同义确认。延后不等于完成审阅，也不能替代既有篇章、资料一致性或测试门禁。无变化的重复填报不新增记录；允许审阅后不修改内容，禁止为刷新时间而改写科学结论。\n\n`end --check-only` 无需结果和说明，只读返回阻塞及审阅摘要。正常结束仍需 `result` 和 `note`。精简失败回执在标准错误流输出 JSON，说明本次已保存事件、最近 checkpoint、日志位置及重试方式；执行测试时该流还可能包含进度文字。保存状态为未知时先检查，不假设操作成功或重复提交。恢复仍使用 `task recover`。\n'
 
 
 MAINTENANCE_AUTOMATION += ('\nDashboard 固定展示「当前正常／建议审阅／需要处理」，只高亮程序计算的状态。完整性问题不会因审阅或延期消失；待办按篇章、探索、资料展开，延期另行显示。'
@@ -542,7 +542,7 @@ description: >-
    - 无法确定轨道时必须在对话中询问用户，不得静默选择。
    - 探索启动返回 `worktree` 路径后，后续读写与 `--project <worktree>` 均在工作区内执行。
 4. 阶段完成、判断变化或代码批次后运行 `report`（可加 `--verify fast` 与 `--compact`）；复杂填报使用 `--input-json <文件或 ->`。
-5. 结束前检查门禁：`context --view verification --format markdown`，随后运行 `end --result completed --note "..." --current-step "..." --compact`（关联篇章需填 `--stage-review`）。
+5. 结束前检查门禁：`context --view verification --format markdown`，随后运行 `end --result completed --note "..." --current-step "..." --compact`（关联篇章且无改动时 `end` 自动默认 `reviewed-no-change`，无需例行手工填 `--stage-review`；有判断修订先执行 `stage update --revision ...`）。
 6. 中断恢复运行 `task recover`；受阻使用 `end --result blocked ...`；仅在用户明确确认时才运行 `task abandon`、`git push` 或合并。
 
 ## 查看独立桌面看板

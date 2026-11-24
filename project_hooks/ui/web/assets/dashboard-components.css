@@ -121,6 +121,45 @@
   border-color: color-mix(in srgb, var(--amber) 45%, var(--line));
   background: color-mix(in srgb, var(--amber) 8%, var(--panel));
 }
+details.signal-strip > summary {
+  list-style: none;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+details.signal-strip > summary::-webkit-details-marker {
+  display: none;
+}
+details.signal-strip > summary:focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+.signal-toggle-hint {
+  font: 10px ui-monospace;
+  color: var(--muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+  border: 1px solid color-mix(in srgb, var(--amber) 35%, var(--line));
+  border-radius: 999px;
+  padding: 2px 8px;
+  background: color-mix(in srgb, var(--amber) 8%, var(--panel));
+}
+details.signal-strip > summary:hover .signal-toggle-hint {
+  color: var(--amber);
+  border-color: var(--amber);
+}
+.app[data-theme="light"] .signal-toggle-hint {
+  color: var(--muted);
+  border-color: color-mix(in srgb, var(--amber) 38%, var(--line));
+  background: color-mix(in srgb, var(--amber) 10%, var(--panel));
+}
+.app[data-theme="light"] details.signal-strip > summary:hover .signal-toggle-hint {
+  color: var(--amber);
+  border-color: var(--amber);
+}
 
 /* Compact live lifecycle panel in Workspaces */
 .lifecycle-compact {

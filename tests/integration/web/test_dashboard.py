@@ -130,6 +130,12 @@ class WebProjectionTests(unittest.TestCase):
         self.assertIn('Research attention', script)
         self.assertIn('MAX 3 · READ ONLY', script)
         self.assertIn('function overviewSignalsCard(s)', script)
+        self.assertIn('signalOpen: new Set()', script)
+        self.assertIn('data-signal-key="hard_issues"', script)
+        self.assertIn('data-signal-key="pending_decisions"', script)
+        self.assertIn('details[data-signal-key]', script)
+        self.assertIn('details.signal-strip > summary', styles)
+        self.assertIn('.signal-toggle-hint', styles)
         self.assertIn('硬异常：无问题（文件完整性 · 目录登记 · 工作区冲突 · 任务状态）', script)
         self.assertIn('待拍板：无待决策项（待合入探索 · 显式判断修订）', script)
 
@@ -610,6 +616,101 @@ class WebDashboardIntegrationTests(unittest.TestCase):
         """
         subprocess.run(["node", "-e", script], check=True)
 
+    @unittest.skipUnless(shutil.which("node"), "Node is a development-only optional test runtime")
+    def test_overview_collapsible_signals_and_current_chapter_behavior(self):
+        path = str(asset_root() / "app.js")
+        script = "const sourcePath=" + json.dumps(path) + ";\n" + r"""
+          const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+          let source=fs.readFileSync(sourcePath,'utf8').replace(/^import .*;\s*$/gm,'').replace(/initialize\(\);\s*$/,'');
+          const signalEls=[], stageEls=[], targetEls=[];
+          const holder={chapterEl:null};
+          const context={
+            console,assert,Map,Set,URLSearchParams,setTimeout,clearTimeout,
+            signalEls,stageEls,targetEls,holder,
+            esc:s=>String(s??''),
+            filterRecords:x=>x,paginate:x=>({items:x}),searchRecords:x=>({items:x}),
+            dispositionCode:()=>'',archiveStatusCode:()=>'',mergeStatusCode:()=>'',
+            ARCHIVE_STATUSES:[],MERGE_STATUSES:[],DISPOSITIONS:{},
+            renderResourceView:()=>'',resourceDetails:()=>'',bindResourceActions:()=>{},
+            glossaryText:(_s,i)=>i,
+            loadLanguage:()=>'zh',saveLanguage:x=>x,
+            createWorkspacePage:()=>({render:()=>{},bind:()=>{}}),workspaceSummary:()=>'',
+            matchMedia:()=>({matches:false}),
+            document:{
+              querySelector:()=>null,
+              getElementById:id=>(id==='overview-current-chapter'?holder.chapterEl:null),
+              querySelectorAll:q=>{
+                if(q==='details[data-signal-key]') return signalEls;
+                if(q==='details[data-stage-id]') return stageEls;
+                if(q==='[data-signal-target]') return targetEls;
+                return [];
+              },
+              activeElement:{},body:{},
+            },
+            window:{pywebview:{api:{}}},
+          };
+          const checks=String.raw`
+            assert.equal(state.signalOpen.size, 0);
+            assert.equal(state.stageOpen.size, 0);
+            const calmHtml = overviewSignalsCard({overview_signals:{hard_issues:[],pending_decisions:[]}});
+            assert.ok(calmHtml.includes('signal-strip signal-clear'));
+            assert.ok(!calmHtml.includes('<details'));
+
+            const populatedSnap = {
+              overview_signals:{
+                hard_issues:[{kind:'integrity',title:'Missing',reasons:['missing_file'],target:'resources'}],
+                pending_decisions:[{kind:'revision',title:'Chapter 2',revision:'Rev',summary:'Sum',occurred_at:'2026-01-01',target:'overview'}],
+              },
+              research:{stages:{
+                current:{stage_id:'stage-2',sequence:2,title:'Web',status:'active',started_at:'2026-02-01',goal:'Goal 2',materials:[],explorations:[],revisions:[]},
+                items:[{stage_id:'stage-2',sequence:2,title:'Web',status:'active',started_at:'2026-02-01',goal:'Goal 2',materials:[],explorations:[],revisions:[]}],
+                unassigned_materials:[],unassigned_explorations:[],
+              }},
+            };
+            state.snapshot = populatedSnap;
+            const alertHtml = overviewSignalsCard(populatedSnap);
+            assert.ok(alertHtml.includes('<details class="signal-strip signal-alert" data-signal-key="hard_issues" >'));
+            assert.ok(alertHtml.includes('<details class="signal-strip signal-alert" data-signal-key="pending_decisions" >'));
+
+            const chapHtml = overviewChapters(populatedSnap);
+            assert.equal(state.stageExpansionInitialized, true);
+            assert.equal(state.stageOpen.size, 0);
+            assert.ok(chapHtml.includes('<details id="overview-current-chapter" class="stage-card current" data-stage-id="stage-2" >'));
+
+            const hardDet = {open:false, dataset:{signalKey:'hard_issues'}, listeners:new Map(), addEventListener(t,f){this.listeners.set(t,f);}};
+            const stageDet = {open:false, dataset:{stageId:'stage-2'}, listeners:new Map(), addEventListener(t,f){this.listeners.set(t,f);}};
+            const revBtn = {dataset:{signalTarget:'overview', signalKind:'revision'}};
+            signalEls.push(hardDet);
+            stageEls.push(stageDet);
+            targetEls.push(revBtn);
+            holder.chapterEl = {open:false, scrolled:null, scrollIntoView(opts){this.scrolled=opts;}};
+            bindDynamic(populatedSnap);
+
+            hardDet.open = true;
+            hardDet.listeners.get('toggle')();
+            assert.equal(state.signalOpen.has('hard_issues'), true);
+            assert.ok(overviewSignalsCard(populatedSnap).includes('data-signal-key="hard_issues" open>'));
+
+            hardDet.open = false;
+            hardDet.listeners.get('toggle')();
+            assert.equal(state.signalOpen.has('hard_issues'), false);
+
+            stageDet.open = true;
+            stageDet.listeners.get('toggle')();
+            assert.equal(state.stageOpen.has('stage-2'), true);
+            stageDet.open = false;
+            stageDet.listeners.get('toggle')();
+            assert.equal(state.stageOpen.has('stage-2'), false);
+
+            revBtn.onclick();
+            assert.equal(state.stageOpen.has('stage-2'), true);
+            assert.equal(holder.chapterEl.open, true);
+            assert.deepEqual(holder.chapterEl.scrolled, {behavior:'smooth', block:'start'});
+          `;
+          vm.runInNewContext(source+'\n'+checks,context);
+        """
+        subprocess.run(["node", "-e", script], check=True)
+
     def test_loader_hide_uses_immediate_native_visibility_call(self) -> None:
         calls = []
         _hide_loader_window(
@@ -737,8 +838,13 @@ class WebDashboardIntegrationTests(unittest.TestCase):
         self.assertIn("research?.stages", script)
         self.assertIn("Research Chapters", script)
         self.assertIn("stageOpen", script)
+        self.assertIn("signalOpen", script)
         self.assertIn("stageExpansionInitialized", script)
+        self.assertIn('<details id="overview-current-chapter" class="stage-card current" data-stage-id=', script)
+        self.assertNotIn("if (current?.stage_id) state.stageOpen.add(current.stage_id);", script)
         self.assertIn("details[data-stage-id]", script)
+        self.assertIn("details[data-signal-key]", script)
+        self.assertIn("chapterEl.open = true;", script)
         self.assertIn("No active Research Chapter", script)
         self.assertIn("No past Research Chapters", script)
         self.assertNotIn("research-map", script)

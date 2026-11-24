@@ -86,6 +86,26 @@ class AgentOutputTests(unittest.TestCase):
         self.assertEqual(result["verification"][0]["tests"], 103)
         self.assertNotIn("evidence", result)
 
+    def test_brief_context_suppresses_non_hard_reviews_and_surfaces_hard_issues(self):
+        source = context_fixture()
+        source["review_summary"] = {
+            "status": "review_suggested",
+            "pending_count": 2,
+            "hard_issue_count": 0,
+            "deferred_count": 0,
+        }
+        quiet_brief = brief_context(source)
+        self.assertNotIn("reviews", quiet_brief)
+
+        source["review_summary"] = {
+            "status": "action_required",
+            "pending_count": 1,
+            "hard_issue_count": 1,
+            "deferred_count": 0,
+        }
+        alert_brief = brief_context(source)
+        self.assertEqual(alert_brief["reviews"], source["review_summary"])
+
     def test_representative_context_size_budget(self):
         for active in (False, True):
             with self.subTest(active=active):

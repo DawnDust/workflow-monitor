@@ -68,7 +68,7 @@ def brief_context(context: dict) -> dict:
     if warnings:
         result["warnings"] = warnings
     review_summary = context.get("review_summary") or {}
-    if review_summary.get("pending_count"):
+    if review_summary.get("hard_issue_count"):
         result["reviews"] = review_summary
     return result
 

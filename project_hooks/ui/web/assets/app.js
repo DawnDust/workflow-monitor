@@ -39,6 +39,7 @@ const state = {
   glossaryOpen: new Set(),
   advancedOpen: new Set(),
   stageOpen: new Set(),
+  signalOpen: new Set(),
   stageExpansionInitialized: false,
   records: new Map(),
 };
@@ -180,20 +181,20 @@ function overviewSignalsCard(s) {
   const hardIssues = signals.hard_issues || [];
   const pendingDecisions = signals.pending_decisions || [];
   const hardBlock = hardIssues.length
-    ? `<div class="signal-strip signal-alert"><strong>${esc(l(`硬异常：${hardIssues.length} 项待处理`, `Hard issues: ${hardIssues.length} items`))}</strong><div class="attention-list">${hardIssues.map(item => {
+    ? `<details class="signal-strip signal-alert" data-signal-key="hard_issues" ${state.signalOpen.has("hard_issues") ? "open" : ""}><summary><strong>${esc(l(`硬异常：${hardIssues.length} 项待处理`, `Hard issues: ${hardIssues.length} items`))}</strong><span class="signal-toggle-hint">${esc(l("展开/收起", "Toggle"))}</span></summary><div class="attention-list">${hardIssues.map(item => {
       const target = item.target === "resources" ? "resources" : "workspaces";
       const reasons = (item.reasons || []).join(" · ") || item.kind;
       return `<button type="button" class="attention-item" data-signal-target="${esc(target)}" data-signal-kind="${esc(item.kind || "")}"><span><b>${esc(item.title || item.object || item.kind)}</b><small>${esc(item.kind)} · ${esc(reasons)}</small></span><em>→</em></button>`;
-    }).join("")}</div></div>`
+    }).join("")}</div></details>`
     : `<div class="signal-strip signal-clear"><strong>${esc(l("硬异常：无问题（文件完整性 · 目录登记 · 工作区冲突 · 任务状态）", "Hard issues: Clear (file integrity · folder registration · workspace conflicts · task status)"))}</strong></div>`;
   const decisionBlock = pendingDecisions.length
-    ? `<div class="signal-strip signal-alert"><strong>${esc(l(`待拍板：${pendingDecisions.length} 项待确认`, `Pending decisions: ${pendingDecisions.length} items`))}</strong><div class="attention-list">${pendingDecisions.map(item => {
+    ? `<details class="signal-strip signal-alert" data-signal-key="pending_decisions" ${state.signalOpen.has("pending_decisions") ? "open" : ""}><summary><strong>${esc(l(`待拍板：${pendingDecisions.length} 项待确认`, `Pending decisions: ${pendingDecisions.length} items`))}</strong><span class="signal-toggle-hint">${esc(l("展开/收起", "Toggle"))}</span></summary><div class="attention-list">${pendingDecisions.map(item => {
       const target = item.target || (item.kind === "revision" ? "overview" : "workspaces");
       const detail = item.kind === "revision"
         ? [item.revision, item.summary, item.occurred_at].filter(Boolean).join(" · ")
         : [item.branch, l("待合入探索", "Validated exploration awaiting merge")].filter(Boolean).join(" · ");
       return `<button type="button" class="attention-item" data-signal-target="${esc(target)}" data-signal-kind="${esc(item.kind || "")}"><span><b>${esc(item.title || item.branch || item.kind)}</b><small>${esc(item.kind)} · ${esc(detail)}</small></span><em>→</em></button>`;
-    }).join("")}</div></div>`
+    }).join("")}</div></details>`
     : `<div class="signal-strip signal-clear"><strong>${esc(l("待拍板：无待决策项（待合入探索 · 显式判断修订）", "Pending decisions: None (validated explorations · explicit judgment revisions)"))}</strong></div>`;
   return panel(l("异常与待拍板", "Issues & pending decisions"), `<div class="signal-grid">${hardBlock}${decisionBlock}</div>`, "SIGNALS · READ ONLY");
 }
@@ -226,11 +227,10 @@ function overviewChapters(s) {
   const projection = s.research?.stages || { items: [], current: null, unassigned_materials: [], unassigned_explorations: [] };
   const current = projection.current;
   if (!state.stageExpansionInitialized) {
-    if (current?.stage_id) state.stageOpen.add(current.stage_id);
     state.stageExpansionInitialized = true;
   }
   const currentBody = current
-    ? `<div id="overview-current-chapter" class="stage-card current"><div class="current-stage"><span class="stage-heading"><b>${l("篇章", "Chapter")} ${esc(current.sequence)} · ${esc(current.title)}</b><small>${esc(current.started_at || "")}</small></span><span class="stage-counts"><em class="badge ${esc(current.status)}">${esc(current.status)}</em><em>${current.material_count ?? (current.materials || []).length} ${l("资料", "resources")}</em><em>${current.exploration_count ?? (current.explorations || []).length} ${l("探索", "explorations")}</em></span></div>${stageDetailsBody(current)}</div>`
+    ? `<details id="overview-current-chapter" class="stage-card current" data-stage-id="${esc(current.stage_id)}" ${state.stageOpen.has(current.stage_id) ? "open" : ""}><summary><span class="stage-heading"><b>${l("篇章", "Chapter")} ${esc(current.sequence)} · ${esc(current.title)}</b><small>${esc(current.started_at || "")}${current.goal ? ` · ${esc(current.goal)}` : ""}</small></span><span class="stage-counts"><em class="badge ${esc(current.status)}">${esc(current.status)}</em><em>${current.material_count ?? (current.materials || []).length} ${l("资料", "resources")}</em><em>${current.exploration_count ?? (current.explorations || []).length} ${l("探索", "explorations")}</em></span></summary>${stageDetailsBody(current)}</details>`
     : `<div class="empty compact">${l("当前没有进行中的研究篇章", "No active Research Chapter")}</div>`;
   const currentPanel = panel(l("当前研究篇章", "Current Research Chapter"), `${currentBody}${attentionStatus(c)}`, "RESEARCH CHAPTER");
 
@@ -640,7 +640,13 @@ function bindDynamic(s) {
     const target = n.dataset.signalTarget;
     const kind = n.dataset.signalKind;
     if (target === "overview") {
-      document.getElementById("overview-current-chapter")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      const currentStageId = state.snapshot?.research?.stages?.current?.stage_id;
+      if (currentStageId) state.stageOpen.add(currentStageId);
+      const chapterEl = document.getElementById("overview-current-chapter");
+      if (chapterEl) {
+        chapterEl.open = true;
+        chapterEl.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
       return;
     }
     if (target === "resources" && kind === "integrity") {
@@ -877,6 +883,10 @@ function bindDynamic(s) {
       ? { Category: translated.section, Status: code, Meaning: translated.meaning, Impact: translated.implication, "Safe next step": translated.nextStep }
       : { 类别: section, 英文状态: code, 中文含义: item.meaning, 意味着什么: item.implication, 安全下一步: item.next_step });
   });
+  document.querySelectorAll("details[data-signal-key]").forEach(n => n.addEventListener("toggle", () => {
+    if (n.open) state.signalOpen.add(n.dataset.signalKey);
+    else state.signalOpen.delete(n.dataset.signalKey);
+  }));
   document.querySelectorAll("details[data-stage-id]").forEach(n => n.addEventListener("toggle", () => {
     if (n.open) state.stageOpen.add(n.dataset.stageId);
     else state.stageOpen.delete(n.dataset.stageId);

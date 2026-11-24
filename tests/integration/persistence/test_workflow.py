@@ -425,7 +425,7 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         )
         self.assertEqual({item["reason"] for item in stale["problems"]}, {"stale", "missing"})
 
-    def test_stage_review_is_explicit_and_cannot_claim_false_update(self) -> None:
+    def test_stage_review_auto_defaults_and_cannot_claim_false_update(self) -> None:
         setup_id = "20260811_stage_setup_v4_001"
         self.start(setup_id)
         self.update_state()
@@ -437,20 +437,25 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         task_id = "20260811_stage_review_v4_001"
         self.start(task_id, "--stage", "schema-v4")
         self.update_state()
-        missing = self.end(task_id, stage_review=None, check=False)
-        self.assertIn("--stage-review", missing.stderr)
         false_update = self.hooks(
             "end", task_id, "--result", "completed",
             "--methods-action", "reviewed-no-change", "--main-goal", "unchanged",
             "--note", "reviewed", "--stage-review", "updated", check=False,
         )
+        self.assertNotEqual(false_update.returncode, 0)
         self.assertIn("找不到本任务产生的研究篇章事件", false_update.stderr)
-        finished = self.hooks(
-            "end", task_id, "--result", "completed",
-            "--methods-action", "reviewed-no-change", "--main-goal", "unchanged",
-            "--note", "reviewed", "--stage-review", "reviewed-no-change",
-        )
+        finished = self.end(task_id, stage_review=None)
         self.assertEqual(json.loads(finished.stdout)["stage_review"]["result"], "reviewed-no-change")
+
+        edit_id = "20260811_stage_review_v4_002"
+        self.start(edit_id, "--stage", "schema-v4")
+        self.hooks("stage", "update", "schema-v4", "--summary", "updated summary")
+        self.update_state()
+        false_no_change = self.end(edit_id, stage_review="reviewed-no-change", check=False)
+        self.assertNotEqual(false_no_change.returncode, 0)
+        self.assertIn("必须选择 updated", false_no_change.stderr)
+        auto_updated = self.end(edit_id, stage_review=None)
+        self.assertEqual(json.loads(auto_updated.stdout)["stage_review"]["result"], "updated")
 
     def test_ensure_database_recreates_v3_numbered_legacy_schema_and_preserves_active_task(self) -> None:
         database = self.root / ".project_hooks/legacy.sqlite3"

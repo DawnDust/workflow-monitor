@@ -21,6 +21,7 @@ def coverage_completion(c, record, pending):
     attempt_stages = {item["object"].split(":", 1)[1]: item.get("stage_id")
                       for item in items if item.get("review_kind") == "attempt"}
     terminal = {"paused", "completed", "cancelled", "archived", "validated", "negative", "inconclusive"}
+    days = c.config().get("review_interval_days") or 0
     scope = {}
     for original in items:
         if original.get("owner_branch") and original["owner_branch"] != branch:
@@ -38,7 +39,7 @@ def coverage_completion(c, record, pending):
                     item["status"] = payload.get("status", item.get("status"))
                 elif item["review_kind"] == "attempt":
                     item["status"] = payload.get("state", item.get("status"))
-        result = project_review(item, reviews, now, c.config().get("review_interval_days", 14))
+        result = project_review(item, reviews, now, days)
         if result["pending"] or result["deferred"] or item.get("issues"):
             return None
         if item.get("usage") == "example" or item.get("status") in terminal:
@@ -168,9 +169,11 @@ def prepare(c, record, submissions, pending):
                 except (TypeError, ValueError) as exc:
                     raise c.WorkflowError("延后日期必须在将来，或暂停对象使用 resume") from exc
             payload.update(reason=submission["reason"].strip(), until=until)
+        days = c.config().get("review_interval_days") or 0
         last_time = parse_time(previous[-1]["occurred_at"]) if previous else None
-        if previous and previous[-1]["payload"] == payload and (result == "deferred" or (
-                last_time and now < last_time + timedelta(days=c.config().get("review_interval_days", 14)))):
+        if previous and previous[-1]["payload"] == payload and (
+            result == "deferred" or days <= 0 or (last_time and now < last_time + timedelta(days=days))
+        ):
             continue
         prepared.append(c.emit("review.recorded", branch=snap["branch"], task_id=record["task_id"], payload=payload))
     return prepared

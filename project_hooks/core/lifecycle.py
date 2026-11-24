@@ -51,14 +51,20 @@ def finish_preflight(state: dict) -> dict:
     linked_stage = state.get("linked_stage_id")
     stage_changed = bool(state.get("stage_changed"))
     stage_review = state.get("stage_review")
-    if linked_stage and not stage_changed and stage_review != "reviewed-no-change":
-        blockers.append(_preflight_item(
-            "STAGE_REVIEW_REQUIRED", "关联阶段未更新，需要明确审阅为无需变更",
-            "end --stage-review reviewed-no-change",
-        ))
+    if linked_stage:
+        if stage_review == "updated" and not stage_changed:
+            blockers.append(_preflight_item(
+                "STAGE_REVIEW_INVALID", "--stage-review updated 无效：找不到本任务产生的研究篇章事件",
+                "end --stage-review reviewed-no-change",
+            ))
+        elif stage_review == "reviewed-no-change" and stage_changed:
+            blockers.append(_preflight_item(
+                "STAGE_REVIEW_CONFLICT", "本任务已经更新研究篇章，--stage-review 必须选择 updated",
+                "end --stage-review updated",
+            ))
     inferred = {
         "main_goal": "changed" if state.get("project_updated") else "unchanged",
-        "stage_review": "updated" if stage_changed else stage_review,
+        "stage_review": "updated" if stage_changed else (stage_review or ("reviewed-no-change" if linked_stage else None)),
     }
     required_actions = [
         item["next_action"] for item in blockers if item.get("next_action")
