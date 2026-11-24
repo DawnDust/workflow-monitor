@@ -79,7 +79,8 @@ function panel(title, body, kicker = "LOCAL SNAPSHOT", extra = "") {
   return `<article class="panel"><header><div><small>${kicker}</small><h2>${esc(title)}</h2></div>${extra}</header>${body}</article>`;
 }
 function cards(values, clickable = false) {
-  return `<div class="metrics ${clickable ? "resource-cards" : ""}">${values.map(x => `<article ${clickable ? `class="resource-card" role="button" tabindex="0" data-resource-path="${esc(x[4])}"` : ""}><span>${esc(x[0])}</span><b class="${x[3] || ""}">${esc(x[1])}</b><small>${esc(x[2])}</small></article>`).join("")}</div>`;
+  const layoutClass = !clickable && values.length === 3 ? "metrics-three" : "";
+  return `<div class="metrics ${clickable ? "resource-cards" : layoutClass}">${values.map(x => `<article ${clickable ? `class="resource-card" role="button" tabindex="0" data-resource-path="${esc(x[4])}"` : ""}><span>${esc(x[0])}</span><b class="${x[3] || ""}">${esc(x[1])}</b><small>${esc(x[2])}</small></article>`).join("")}</div>`;
 }
 function statusBadge(prefixZh, prefixEn, code, labels) {
   return `<span class="badge disposition ${esc(code)}">${esc(l(prefixZh, prefixEn))}${esc(l(...(labels[code] || [code, code])))}</span>`;
@@ -148,15 +149,15 @@ function applyChromeLanguage() {
   $("#drawer-close").setAttribute("aria-label", l("关闭", "Close"));
 }
 function statusStrip(s) {
+  const strip = $("#status-strip");
+  if (!strip) return;
   if (state.page === "workspaces") {
-    $("#status-strip").className = "status-strip workspaces-status";
-    $("#status-strip").innerHTML = workspaceSummary(s?.project_monitor, l);
+    strip.className = "status-strip workspaces-status";
+    strip.innerHTML = workspaceSummary(s?.project_monitor, l);
     return;
   }
-  const lifecycle = s.action_matrix?.state || {}, step = lifecycle.lifecycle_step || {}, active = lifecycle.active_task || s.context?.active_task || snapshots.get("overview")?.snapshot.context?.active_task || {};
-  $("#status-strip").className = "status-strip";
-  const label = step.label || (active.task_id ? l("任务进行中", "Task in progress") : l("当前无活动任务", "No active task"));
-  $("#status-strip").innerHTML = `<span class="pulse"></span><b>${esc(label)}</b><code>${esc(s.branch)}</code><span>STATE · ${esc((state.snapshotToken || "").slice(0, 8).toUpperCase())}</span>`;
+  strip.className = "status-strip hidden";
+  strip.innerHTML = "";
 }
 
 function attentionStatus(c) {
@@ -232,23 +233,12 @@ function overviewChapters(s) {
   const currentBody = current
     ? `<details id="overview-current-chapter" class="stage-card current" data-stage-id="${esc(current.stage_id)}" ${state.stageOpen.has(current.stage_id) ? "open" : ""}><summary><span class="stage-heading"><b>${l("篇章", "Chapter")} ${esc(current.sequence)} · ${esc(current.title)}</b><small>${esc(current.started_at || "")}${current.goal ? ` · ${esc(current.goal)}` : ""}</small></span><span class="stage-counts"><em class="badge ${esc(current.status)}">${esc(current.status)}</em><em>${current.material_count ?? (current.materials || []).length} ${l("资料", "resources")}</em><em>${current.exploration_count ?? (current.explorations || []).length} ${l("探索", "explorations")}</em></span></summary>${stageDetailsBody(current)}</details>`
     : `<div class="empty compact">${l("当前没有进行中的研究篇章", "No active Research Chapter")}</div>`;
-  const currentPanel = panel(l("当前研究篇章", "Current Research Chapter"), `${currentBody}${attentionStatus(c)}`, "RESEARCH CHAPTER");
-
-  const pastItems = (projection.items || []).filter(x => x.stage_id !== current?.stage_id);
-  const pastCards = pastItems.map(x => `<details class="stage-card" data-stage-id="${esc(x.stage_id)}" ${state.stageOpen.has(x.stage_id) ? "open" : ""}><summary><span class="stage-heading"><b>${l("篇章", "Chapter")} ${esc(x.sequence)} · ${esc(x.title)}</b><small>${esc(x.started_at)}${x.finished_at ? ` → ${esc(x.finished_at)}` : ""}</small></span><span class="stage-counts"><em class="badge ${esc(x.status)}">${esc(x.status)}</em><em>${x.material_count} ${l("资料", "resources")}</em><em>${x.exploration_count} ${l("探索", "explorations")}</em></span></summary>${stageDetailsBody(x)}</details>`).join("");
-  const unassignedMaterials = projection.unassigned_materials || [];
-  const unassignedExplorations = projection.unassigned_explorations || [];
-  const unassigned = `${unassignedMaterials.length ? `<details class="stage-card unassigned"><summary><span class="stage-heading"><b>${l("未归属资料", "Unassigned resources")}</b></span><span class="stage-counts"><em>${unassignedMaterials.length}</em></span></summary><div class="stage-body">${materialRows(unassignedMaterials)}</div></details>` : ""}${unassignedExplorations.length ? `<details class="stage-card unassigned"><summary><span class="stage-heading"><b>${l("未归属探索", "Unassigned explorations")}</b></span><span class="stage-counts"><em>${unassignedExplorations.length}</em></span></summary><div class="stage-body">${explorationRows(unassignedExplorations)}</div></details>` : ""}`;
-  const pastBody = pastItems.length || unassigned
-    ? `<div class="stage-list">${pastCards || `<div class="empty compact">${l("暂无历史研究篇章", "No past Research Chapters")}</div>`}${unassigned}</div>`
-    : `<div class="empty compact">${l("暂无历史研究篇章", "No past Research Chapters")}</div>`;
-  const pastPanel = panel(l("历史篇章", "Past Research Chapters"), pastBody, "PAST CHAPTERS · REVISION · EXPLORATION · MATERIALS");
-  return currentPanel + pastPanel;
+  const allChaptersBtn = `<button id="overview-all-chapters" type="button">${esc(l("查看全部篇章 →", "View all chapters →"))}</button>`;
+  return panel(l("当前研究篇章", "Current Research Chapter"), `${currentBody}${attentionStatus(c)}`, "RESEARCH CHAPTER", allChaptersBtn);
 }
 function overview(s) {
   const c = s.context || {}, h = s.health || {}, a = s.attempt || {}, p = c.project_profile || {}, o = c.overview_state || c.state || {};
   const metrics = cards([
-    [l("当前任务", "Current task"), c.active_task ? "1" : "0", c.active_task?.scope || l("无活动任务", "No active task")],
     [l("资料索引", "Resource index"), (s.catalog_items || []).length, `${(s.catalog_relations || []).length} ${l("条显式关系", "explicit relations")}`, "accent"],
     [l("探索尝试", "Explorations"), (s.attempts || []).length, (a.state || l("无当前尝试", "No current attempt"))],
     [l("系统健康", "System health"), (h.status || l("未知", "Unknown")), `${h.events || 0} events`, h.status === "passed" ? "good" : "warn"],
@@ -521,8 +511,16 @@ function render() {
   $("#page-title").textContent = state.page === "settings" ? l("设置", "Settings") : (p ? pageLabel(p) : l("总览", "Overview"));
   if (!["workspaces", "workflow"].includes(state.page)) workspaces.leave?.();
   if (!s) {
-    $("#status-strip").className = "status-strip loading";
-    $("#status-strip").textContent = l("正在读取快照…", "Loading snapshot…");
+    const strip = $("#status-strip");
+    if (strip) {
+      if (state.page === "workspaces") {
+        strip.className = "status-strip loading";
+        strip.textContent = l("正在读取快照…", "Loading snapshot…");
+      } else {
+        strip.className = "status-strip hidden";
+        strip.innerHTML = "";
+      }
+    }
     const error = viewErrors.get(scope);
     $("#content").innerHTML = '<div class="loading-card">' + (error ? esc(error) : '<span></span>' +
       l("正在准备本地只读快照…", "Preparing the local read-only snapshot…")) + '</div>';
@@ -891,6 +889,13 @@ function bindDynamic(s) {
     if (n.open) state.stageOpen.add(n.dataset.stageId);
     else state.stageOpen.delete(n.dataset.stageId);
   }));
+  $("#overview-all-chapters")?.addEventListener("click", () => {
+    state.page = "search";
+    state.selectedKind = "stage";
+    state.searchPage = 1;
+    renderNavigation();
+    render();
+  });
   document.querySelectorAll("details[data-lazy]").forEach(n => {
     if (!n.dataset.bound) {
       n.dataset.bound = "1";

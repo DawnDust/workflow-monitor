@@ -711,6 +711,190 @@ class WebDashboardIntegrationTests(unittest.TestCase):
         """
         subprocess.run(["node", "-e", script], check=True)
 
+    @unittest.skipUnless(shutil.which("node"), "Node is a development-only optional test runtime")
+    def test_overview_hides_status_strip_shows_three_metrics_and_routes_all_chapters(self):
+        app_path = asset_root() / "app.js"
+        subprocess.run(["node", "--check", str(app_path)], check=True)
+        script = "const sourcePath=" + json.dumps(str(app_path)) + ";\n" + r"""
+          const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+          let source=fs.readFileSync(sourcePath,'utf8').replace(/^import .*;\s*$/gm,'').replace(/initialize\(\);\s*$/,'');
+          const stripEl={className:'',innerHTML:'',textContent:''};
+          const contentEl={innerHTML:'',querySelectorAll:()=>[]};
+          const navEl={dataset:{},innerHTML:'',querySelectorAll:()=>[]};
+          const settingsBtn={classList:{toggle:()=>{}},setAttribute:()=>{}};
+          const settingsLabel={textContent:''};
+          const refreshBtn={disabled:false};
+          const pageTitle={textContent:''};
+          const allChaptersBtn={listeners:new Map(),addEventListener(t,f){this.listeners.set(t,f);}};
+          const els={
+            '#status-strip':stripEl,'#content':contentEl,'#navigation':navEl,
+            '#settings-button':settingsBtn,'#settings-label':settingsLabel,
+            '#refresh-button':refreshBtn,'#page-title':pageTitle,
+            '#overview-all-chapters':allChaptersBtn,
+          };
+          const context={
+            console,assert,Map,Set,URLSearchParams,setTimeout,clearTimeout,
+            stripEl,contentEl,allChaptersBtn,
+            esc:s=>String(s??''),
+            filterRecords:x=>x,paginate:x=>({items:x,page:1,pages:1}),
+            searchRecords:rows=>({items:rows,scoped:rows,archive:'unarchived',merge:'all',archiveOptions:['unarchived','all'],mergeOptions:['all']}),
+            dispositionCode:()=>'',archiveStatusCode:()=>'unarchived',mergeStatusCode:()=>'all',
+            ARCHIVE_STATUSES:{},MERGE_STATUSES:{},DISPOSITIONS:{},
+            renderResourceView:()=>'',resourceDetails:()=>'',bindResourceActions:()=>{},
+            glossaryText:(_s,i)=>i,
+            loadLanguage:()=>'zh-CN',saveLanguage:x=>x,
+            createWorkspacePage:()=>({show:()=>{},leave:()=>{}}),
+            workspaceSummary:m=>'WS_SUMMARY:'+(m?.workflows?.length||0),
+            matchMedia:()=>({matches:false}),
+            document:{
+              querySelector:q=>els[q]||null,
+              getElementById:id=>els['#'+id]||null,
+              querySelectorAll:()=>[],
+              activeElement:{},body:{},
+            },
+            window:{pywebview:{api:{}},scrollY:0},
+            requestAnimationFrame:()=>{},
+          };
+          const checks=String.raw`
+            const snap={
+              branch:'main',
+              catalog_items:[{item_id:'1'}],
+              catalog_relations:[{relation_id:'r1'}],
+              attempts:[{attempt_id:'a1'}],
+              attempt:{state:'active'},
+              health:{status:'passed',events:5},
+              overview_signals:{hard_issues:[],pending_decisions:[]},
+              project_monitor:{workflows:[{workflow_id:'main',status:'open'}]},
+              research:{stages:{current:null,items:[{stage_id:'s1',sequence:1,title:'Past',status:'completed'}]}},
+              context:{project_profile:{description:'desc',big_goal:'goal'},overview_state:{judgment:'j',breakpoint:'b',next_steps:[]}},
+            };
+            for (const p of ['overview','resources','search','settings']) {
+              state.page = p;
+              statusStrip(snap);
+              assert.equal(stripEl.className, 'status-strip hidden');
+              assert.equal(stripEl.innerHTML, '');
+            }
+            state.page = 'workspaces';
+            statusStrip(snap);
+            assert.equal(stripEl.className, 'status-strip workspaces-status');
+            assert.equal(stripEl.innerHTML, 'WS_SUMMARY:1');
+
+            // Loading branch (!s) also keeps #status-strip hidden outside workspaces.
+            snapshots.clear();
+            state.page = 'overview';
+            render();
+            assert.equal(stripEl.className, 'status-strip hidden');
+            state.page = 'workspaces';
+            render();
+            assert.equal(stripEl.className, 'status-strip loading');
+
+            // Overview renders 3 metric cards, no 当前任务, no 历史篇章, and #overview-all-chapters.
+            state.page = 'overview';
+            const ovHtml = overview(snap);
+            assert.ok(ovHtml.includes('class="metrics metrics-three"'));
+            assert.equal((ovHtml.match(/<article >/g) || []).length, 3);
+            assert.ok(ovHtml.includes('资料索引'));
+            assert.ok(ovHtml.includes('探索尝试'));
+            assert.ok(ovHtml.includes('系统健康'));
+            assert.ok(!ovHtml.includes('当前任务'));
+            assert.ok(!ovHtml.includes('历史篇章'));
+            assert.ok(ovHtml.includes('id="overview-all-chapters"'));
+
+            // Clicking #overview-all-chapters routes to search page -> stage tab.
+            snapshots.set('overview', {snapshot:snap, snapshot_revision:'t1', time:'2026-11-24T00:00:00Z'});
+            snapshots.set('search', {snapshot:{...snap, search_index:[], search_scopes:[]}, snapshot_revision:'t2', time:'2026-11-24T00:00:00Z'});
+            state.searchPage = 3;
+            bindDynamic(snap);
+            allChaptersBtn.listeners.get('click')();
+            assert.equal(state.page, 'search');
+            assert.equal(state.selectedKind, 'stage');
+            assert.equal(state.searchPage, 1);
+          `;
+          vm.runInNewContext(source+'\n'+checks,context);
+        """
+        subprocess.run(["node", "-e", script], check=True)
+
+    @unittest.skipUnless(shutil.which("node"), "Node is a development-only optional test runtime")
+    def test_workspace_view_renders_per_workflow_lifecycle_for_main_and_explorations(self):
+        state_bytes = (asset_root() / "state.js").read_bytes()
+        state_url = "data:text/javascript;base64," + base64.b64encode(state_bytes).decode("ascii")
+        ws_path = asset_root() / "workspace-view.js"
+        subprocess.run(["node", "--check", str(ws_path)], check=True)
+        ws_source = ws_path.read_text(encoding="utf-8").replace('"./state.js"', json.dumps(state_url))
+        ws_url = "data:text/javascript;base64," + base64.b64encode(ws_source.encode("utf-8")).decode("ascii")
+        script = f"""
+          import assert from 'node:assert/strict';
+          import {{createWorkspacePage}} from {json.dumps(ws_url)};
+          const root = {{
+            innerHTML: '',
+            querySelector: () => ({{ addEventListener: () => {{}} }}),
+            querySelectorAll: () => [],
+          }};
+          globalThis.document = {{ activeElement: null }};
+          globalThis.window = {{ scrollX: 0, scrollY: 0, scrollTo: () => {{}} }};
+          const l = (zh, _en) => zh;
+          const page = createWorkspacePage({{ container: () => root, onSearch: () => {{}}, l, language: () => 'zh-CN' }});
+          const monitor = {{
+            workflows: [
+              {{
+                workflow_id: 'main', track: 'stable', branch: 'main', status: 'open',
+                current_status: null, task_id: null, current_step: null, has_completed: true,
+                dirty: false, issues: [],
+                lifecycle_step: {{ key: 'idle', label: '空闲', index: 0, needs_recovery: false }},
+              }},
+              {{
+                workflow_id: '20261124-005', track: 'experiment', topic: 'ux-refactor',
+                branch: 'experiment/20261124-005-ux-refactor', status: 'open',
+                current_status: 'active', task_id: '20261124-007', current_step: 'Implement cards',
+                has_completed: false, dirty: true, issues: [],
+                lifecycle_step: {{ key: 'progress-recorded', label: '进展已记录', index: 3, needs_recovery: false }},
+              }},
+              {{
+                workflow_id: '20261124-006', track: 'experiment', topic: 'recover-exp',
+                branch: 'experiment/20261124-006-recover', status: 'open',
+                current_status: 'starting', task_id: '20261124-008', current_step: null,
+                has_completed: false, dirty: false, issues: [],
+                lifecycle_step: {{ key: 'starting', label: '周期已建立', index: 1, needs_recovery: true }},
+              }},
+              {{
+                workflow_id: 'arch-1', track: 'experiment', topic: 'old',
+                branch: 'archive/experiment/old', status: 'archived',
+                lifecycle_step: null,
+              }},
+            ],
+            conflicts: [], migration_conflicts: [], sync_failures: [],
+          }};
+          page.show(monitor, {{ state: {{ lifecycle_step: {{ key: 'idle', index: 0 }}, writer_lock: {{ status: 'idle' }} }} }}, 'main');
+          const html = root.innerHTML;
+          assert.ok(!html.includes('lifecycle-compact'));
+          assert.ok(html.includes('workspace-lifecycle idle'));
+          assert.ok(html.includes('实时周期：空闲'));
+          assert.ok(html.includes('写锁空闲'));
+          assert.ok(html.includes('上次任务已完成'));
+          assert.ok(html.includes('20261124-007'));
+          assert.ok(html.includes('Implement cards'));
+          assert.ok(html.includes('<span class="current">进展已记录</span>'));
+          assert.ok(html.includes('待恢复'));
+          assert.ok(html.includes('<span class="current">周期已建立</span>'));
+
+          // Active main workflow renders stale checkpoint warning and changed file count.
+          page.show(
+            {{ ...monitor, workflows: [{{ ...monitor.workflows[0], current_status: 'active', task_id: '20261124-009' }}] }},
+            {{ state: {{
+              lifecycle_step: {{ key: 'working', index: 2, warning: {{ next_action: 'report' }} }},
+              active_task: {{ task_id: '20261124-009', current_step: 'Edit app' }},
+              writer_lock: {{ status: 'active', command: 'report', pid: 42 }},
+              changed_paths: ['app.js'],
+              worktree_quiet_seconds: 3,
+            }} }},
+            'main'
+          );
+          assert.ok(root.innerHTML.includes('Checkpoint 已过期，请重新记录进展。'));
+          assert.ok(root.innerHTML.includes('20261124-009'));
+          assert.ok(root.innerHTML.includes('1 个文件'));
+        """
+        subprocess.run(["node", "--input-type=module", "-"], input=script, text=True, encoding="utf-8", check=True)
+
     def test_loader_hide_uses_immediate_native_visibility_call(self) -> None:
         calls = []
         _hide_loader_window(
@@ -744,8 +928,12 @@ class WebDashboardIntegrationTests(unittest.TestCase):
         self.assertIn("Checkpoint is stale. Record progress again.", workspace)
         self.assertIn("Checkpoint 已过期，请重新记录进展。", workspace)
         self.assertIn("门禁已通过", workspace)
-        self.assertIn("lifecycle-compact", workspace)
-        self.assertIn("lifecycle-idle-summary", workspace)
+        self.assertNotIn("lifecycle-compact", workspace)
+        self.assertIn("workspace-lifecycle", workspace)
+        self.assertIn("workspace-lifecycle idle", workspace)
+        self.assertIn("实时周期：空闲", workspace)
+        self.assertIn("Live cycle: Idle", workspace)
+        self.assertIn("workspace-lifecycle-meta", workspace)
         self.assertIn("attention-status clear workspace-alerts", workspace)
         self.assertIn('id="settings-button"', html)
         self.assertIn('href="settings.css"', html)
@@ -846,7 +1034,11 @@ class WebDashboardIntegrationTests(unittest.TestCase):
         self.assertIn("details[data-signal-key]", script)
         self.assertIn("chapterEl.open = true;", script)
         self.assertIn("No active Research Chapter", script)
-        self.assertIn("No past Research Chapters", script)
+        self.assertNotIn("No past Research Chapters", script)
+        self.assertNotIn("历史篇章", script)
+        self.assertIn('id="overview-all-chapters"', script)
+        self.assertIn("查看全部篇章 →", script)
+        self.assertIn("View all chapters →", script)
         self.assertNotIn("research-map", script)
         self.assertNotIn("data-timeline-node", script)
         self.assertNotIn("<svg", script)
@@ -858,6 +1050,11 @@ class WebDashboardIntegrationTests(unittest.TestCase):
         advanced_source = script.split("function advanced(s)", 1)[1].split("function fillDisclosure", 1)[0]
         self.assertNotIn('l("验收门禁", "Verification gate")', overview_source)
         self.assertNotIn('l("字段来源", "Field sources")', overview_source)
+        self.assertNotIn('l("当前任务"', overview_source)
+        self.assertIn('l("资料索引"', overview_source)
+        self.assertIn('l("探索尝试"', overview_source)
+        self.assertIn('l("系统健康"', overview_source)
+        self.assertIn("metrics-three", script)
         self.assertNotIn("reviewCard", script)
         self.assertIn('l("项目描述", "Project description")', overview_source)
         self.assertIn('l("长期方向", "Long-term direction")', overview_source)
@@ -882,8 +1079,8 @@ class WebDashboardIntegrationTests(unittest.TestCase):
         self.assertIn("data-folder-path", script)
         self.assertIn("data-open-resource", script)
         self.assertIn("x.work_summary", script)
-        self.assertIn("x.material_count", script)
-        self.assertIn("x.exploration_count", script)
+        self.assertIn("current.material_count", script)
+        self.assertIn("current.exploration_count", script)
         self.assertNotIn('panel("最近完成"', script)
         self.assertNotIn("最近完成：", script)
 
@@ -896,7 +1093,9 @@ class WebDashboardIntegrationTests(unittest.TestCase):
             ".type-chips", ".disclosure", ".glossary", ".current-stage", ".stage-card",
             ".signal-grid", ".signal-strip", ".signal-clear", ".signal-alert",
             ".lifecycle-compact", ".resource-health-bar", ".resource-search-bar",
-            ".scope-pill", ".search-tabs",
+            ".scope-pill", ".search-tabs", ".status-strip.hidden", ".metrics.metrics-three",
+            "#overview-all-chapters", ".workspace-lifecycle", ".workspace-lifecycle.idle",
+            ".workspace-lifecycle-meta",
         ):
             self.assertIn(selector, styles)
         self.assertNotIn(".workbench-browser", styles)

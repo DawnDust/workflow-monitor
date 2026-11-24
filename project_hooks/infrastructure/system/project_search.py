@@ -188,7 +188,14 @@ class ProjectSearch:
             return load_events(journal)
         branch = workflow.get("archive_branch") or workflow["branch"]
         relative = settings(self.root)["maintenance_store"]["journal"]
-        result = git.run(self.root, ["show", f"refs/heads/{branch}:{relative}"], check=False)
-        if result.returncode:
-            raise RuntimeError("无法读取保存的分支审计记录")
-        return [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+        for ref in (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}"):
+            result = git.run(self.root, ["show", f"{ref}:{relative}"], check=False)
+            if result.returncode == 0:
+                return [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+        has_ref = any(
+            git.run(self.root, ["show-ref", "--verify", "--quiet", ref], check=False).returncode == 0
+            for ref in (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}")
+        )
+        if not has_ref and not workflow.get("path"):
+            return []
+        raise RuntimeError("无法读取保存的分支审计记录")

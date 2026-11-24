@@ -20,6 +20,7 @@ from project_hooks.infrastructure.system.project_manager import initialize_proje
 from project_hooks.infrastructure.system.multi_worktree import enable, merge_events, snapshot, process_identity
 from project_hooks.infrastructure.system.worktree_migration import plan_migration, migrate_project
 from project_hooks.infrastructure.system.workflow_views import checkout_model, workflow_snapshot
+from project_hooks.infrastructure.system.dashboard_views import DashboardViews
 from project_hooks.infrastructure.system.project_search import ProjectSearch
 from project_hooks.infrastructure.system.verification import verification_fingerprint
 from project_hooks.infrastructure.persistence.search_projection import search_records
@@ -440,6 +441,141 @@ class MultiWorktreeTests(unittest.TestCase):
         self.assertEqual(record["archive_status_code"], "archived")
         self.assertIn("durable evidence", record["detail"]["evidence"])
         self.assertIn(closed["archive_branch"], record["branches"])
+
+    def test_search_records_and_project_search_ignore_duplicate_attempt_started(self):
+        model = checkout_model(self.root, "main")
+        branch = "experiment/dup-attempt"
+        first_started = {**new_event(
+            "attempt.started", branch=branch, task_id="t-1",
+            payload={"attempt_id": "att-dup-1", "track": "experiment", "topic": "dup",
+                     "base_commit": "abc", "goal": "Initial goal", "acceptance": ["done"]},
+            timezone="UTC",
+        ), "occurred_at": "2026-01-01 00:00:01"}
+        second_started = {**new_event(
+            "attempt.started", branch=branch, task_id="t-2",
+            payload={"attempt_id": "att-dup-2", "track": "experiment", "topic": "dup",
+                     "base_commit": "abc", "goal": "Duplicate goal", "acceptance": ["done"]},
+            timezone="UTC",
+        ), "occurred_at": "2026-01-01 00:00:02"}
+        updated = {**new_event(
+            "attempt.updated", branch=branch, task_id="t-1",
+            payload={"attempt_id": "att-dup-1", "conclusion": "Updated conclusion", "evidence": ["ev-1"]},
+            timezone="UTC",
+        ), "occurred_at": "2026-01-01 00:00:03"}
+        changed = {**new_event(
+            "attempt.state_changed", branch=branch, task_id="t-1",
+            payload={"attempt_id": "att-dup-1", "state": "validated"},
+            timezone="UTC",
+        ), "occurred_at": "2026-01-01 00:00:04"}
+        records = search_records(model, [first_started, second_started, updated, changed])
+        explorations = [r for r in records if r["kind"] == "exploration"]
+        self.assertEqual(len(explorations), 1)
+        self.assertEqual(explorations[0]["title"], "Initial goal")
+        self.assertEqual(explorations[0]["summary"], "validated")
+        self.assertEqual(explorations[0]["detail"]["evidence"], ["ev-1"])
+
+        # Also verify ProjectSearch.load() handles a legacy branch journal with duplicate attempt.started.
+        registry = self.activate()
+        branch_dir = Path(self.temp.name) / "dup-wt"
+        git(self.root, ["worktree", "add", "-b", branch, str(branch_dir)])
+        journal_file = branch_dir / "maintenance/events.jsonl"
+        existing_text = journal_file.read_text(encoding="utf-8")
+        extra_lines = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in (first_started, second_started, updated, changed))
+        journal_file.write_text(existing_text + ("\n" if existing_text and not existing_text.endswith("\n") else "") + extra_lines, encoding="utf-8")
+        git(branch_dir, ["-c", "core.hooksPath=", "add", "maintenance/events.jsonl"])
+        git(branch_dir, ["-c", "core.hooksPath=", "commit", "-m", "duplicate attempt events"])
+        git(self.root, ["worktree", "remove", "--force", str(branch_dir)])
+        with registry.transaction() as conn:
+            conn.execute(
+                "INSERT INTO workflows (workflow_id, topic, track, branch, path, status, archive_branch) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("wf-dup", "dup", "experiment", branch, None, "archived", branch),
+            )
+        result = ProjectSearch(self.root, checkout_model(self.root, "main")).load(force=True)
+        self.assertEqual(result["search_warnings"], [])
+        matched = [r for r in result["search_index"] if r["kind"] == "exploration" and branch in r["branches"]]
+        self.assertTrue(matched)
+        self.assertEqual(matched[0]["title"], "Initial goal")
+        self.assertEqual(matched[0]["merge_status_code"], "pending_merge")
+
+    def test_project_search_skips_missing_historical_branch_ref_but_warns_on_live_journal_error(self):
+        registry = self.activate()
+        purged_branch = "experiment/purged-history"
+        with registry.transaction() as conn:
+            conn.execute(
+                "INSERT INTO workflows (workflow_id, topic, track, branch, path, status, archive_branch) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("wf-purged", "purged-history", "experiment", purged_branch, None, "archived", None),
+            )
+        search = ProjectSearch(self.root, checkout_model(self.root, "main"))
+        loaded = search.load(force=True)
+        self.assertEqual(loaded["search_warnings"], [])
+
+        # If a live journal exists and reading it raises OSError, ProjectSearch.load() must still warn.
+        with patch("project_hooks.infrastructure.system.project_search.load_events", side_effect=OSError("disk error")):
+            failed = search.load(force=True)
+        self.assertEqual(len(failed["search_warnings"]), 1)
+        self.assertIn("disk error", failed["search_warnings"][0]["message"])
+
+        # If a branch ref actually exists in Git without a journal file, events() must still raise.
+        empty_tree_proc = subprocess.run(
+            ["git", "hash-object", "-t", "tree", "--stdin"],
+            cwd=self.root, input=b"", capture_output=True, check=True,
+        )
+        empty_commit = git(self.root, ["commit-tree", empty_tree_proc.stdout.decode().strip(), "-m", "empty"]).stdout.strip()
+        existing_branch = "experiment/existing-without-journal"
+        git(self.root, ["update-ref", f"refs/heads/{existing_branch}", empty_commit])
+        with registry.transaction() as conn:
+            conn.execute(
+                "INSERT INTO workflows (workflow_id, topic, track, branch, path, status, archive_branch) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("wf-existing", "existing", "experiment", existing_branch, None, "archived", None),
+            )
+        ref_warning = search.load(force=True)
+        self.assertEqual([w["branch"] for w in ref_warning["search_warnings"]], [existing_branch])
+        self.assertIn("无法读取保存的分支审计记录", ref_warning["search_warnings"][0]["message"])
+
+    def test_dashboard_views_workspaces_includes_per_workflow_lifecycle_for_main_and_explorations(self):
+        migrate_project(self.root)
+        # Complete a task on main so main becomes idle with has_completed=True.
+        self.command(self.root, "start", "--kind", "docs", "--scope", "main baseline", "--acceptance", "done", "--git-commit", "never")
+        self.command(self.root, "end", "--result", "completed", "--note", "main done")
+
+        # Start an open exploration worktree and report progress on it.
+        alpha = self.start("alpha")
+        self.command(Path(alpha["worktree"]), "report", "--current-step", "alpha checkpoint")
+
+        # Start and close another exploration worktree so it is archived.
+        beta = self.start("beta")
+        beta_path = Path(beta["worktree"])
+        self.command(beta_path, "end", "--result", "completed", "--note", "beta done",
+                     "--attempt-state", "negative", "--evidence", "ev", "--conclusion", "neg")
+        git(beta_path, ["add", "."])
+        git(beta_path, ["commit", "-m", "close beta"])
+        self.command(self.root, "workflow", "close", beta["workflow_id"], "--cleanup", "--confirmed")
+
+        model = checkout_model(self.root, "main")
+        views = DashboardViews(self.root, model, ProjectSearch(self.root, model), lambda: {})
+        payload = views.load("workspaces", force=True)
+        by_id = {wf["workflow_id"]: wf for wf in payload["project_monitor"]["workflows"]}
+
+        main_wf = by_id["main"]
+        self.assertEqual(main_wf["lifecycle_step"], {"key": "idle", "label": "空闲", "index": 0, "needs_recovery": False})
+        self.assertIsNone(main_wf["task_id"])
+        self.assertTrue(main_wf["has_completed"])
+
+        alpha_wf = by_id[alpha["workflow_id"]]
+        self.assertEqual(alpha_wf["task_id"], alpha["task_id"])
+        self.assertEqual(alpha_wf["current_step"], "alpha checkpoint")
+        self.assertFalse(alpha_wf["has_completed"])
+        self.assertEqual(alpha_wf["lifecycle_step"], {"key": "progress-recorded", "label": "进展已记录", "index": 3, "needs_recovery": False})
+
+        beta_wf = by_id[beta["workflow_id"]]
+        self.assertEqual(beta_wf["status"], "archived")
+        self.assertIsNone(beta_wf["lifecycle_step"])
+        self.assertIsNone(beta_wf["task_id"])
+        self.assertIsNone(beta_wf["current_step"])
+        self.assertFalse(beta_wf["has_completed"])
 
 
 if __name__ == "__main__":

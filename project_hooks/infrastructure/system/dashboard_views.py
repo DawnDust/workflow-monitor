@@ -21,6 +21,29 @@ def file_revision(path):
         return None
 
 
+def _workflow_lifecycle_step(active, dirty, issues):
+    """Project live workflow lifecycle summary from active task and workspace health."""
+    if not active:
+        return {"key": "idle", "label": "空闲", "index": 0, "needs_recovery": False}
+    status = active.get("status")
+    if status == "starting":
+        return {"key": "starting", "label": "周期已建立", "index": 1, "needs_recovery": True}
+    if status == "finishing":
+        return {"key": "finishing", "label": "正在收尾", "index": 6, "needs_recovery": True}
+    if status == "paused":
+        return {"key": "paused", "label": "已暂停", "index": 2, "needs_recovery": False}
+    if status == "blocked":
+        return {"key": "blocked", "label": "受阻", "index": 2, "needs_recovery": False}
+    if status == "active":
+        has_step = bool((active.get("checkpoint") or {}).get("current_step") or active.get("current_step"))
+        if has_step:
+            if active.get("verification") == "normal" and not dirty and not issues:
+                return {"key": "ready", "label": "门禁已通过", "index": 5, "needs_recovery": False}
+            return {"key": "progress-recorded", "label": "进展已记录", "index": 3, "needs_recovery": False}
+        return {"key": "working", "label": "工作中", "index": 2, "needs_recovery": False}
+    return {"key": "working", "label": "工作中", "index": 2, "needs_recovery": False}
+
+
 class DashboardViews:
     def __init__(self, root, model, search, diagnostics):
         self.root = root
@@ -292,10 +315,24 @@ class DashboardViews:
                         issues.append("无法读取工作区状态")
                     else:
                         dirty = bool(changes.stdout)
+            current_step = (
+                None if archived else (
+                    (active or {}).get("current_step")
+                    or ((active or {}).get("checkpoint") or {}).get("current_step")
+                    or last.get("current_step")
+                    or None
+                )
+            )
+            has_completed = False if archived else bool(last and last.get("status") == "completed")
+            step = None if archived else _workflow_lifecycle_step(active, dirty, issues)
             summaries.append({
                 "workflow_id": item["workflow_id"], "topic": item.get("topic"), "track": item["track"],
                 "branch": branch, "path": item.get("path"),
                 "status": item["status"], "current_status": active["status"] if active else None,
+                "task_id": active["task_id"] if active else None,
+                "current_step": current_step,
+                "has_completed": has_completed,
+                "lifecycle_step": step,
                 "dirty": dirty, "issues": issues, "updated_at": last.get("updated_at"),
             })
         return {**{key: monitor.get(key) for key in ("enabled", "unified", "pending_events", "conflicts",

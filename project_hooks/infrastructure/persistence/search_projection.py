@@ -14,7 +14,19 @@ def search_records(model, events, *, integration_statuses=None, integration_read
     try:
         connection.executescript(SCHEMA)
         stages = {}
+        seen_attempt_branches = set()
+        seen_attempt_ids = set()
         for event in sorted(events, key=lambda row: row["occurred_at"]):
+            if event["event_type"] == "attempt.started":
+                payload = event.get("payload") or {}
+                branch_key = event.get("branch")
+                attempt_key = payload.get("attempt_id")
+                if (branch_key and branch_key in seen_attempt_branches) or (attempt_key and attempt_key in seen_attempt_ids):
+                    continue
+                if branch_key:
+                    seen_attempt_branches.add(branch_key)
+                if attempt_key:
+                    seen_attempt_ids.add(attempt_key)
             apply_event(connection, event)
             stage = event["payload"].get("stage_id")
             if event["event_type"].startswith("stage.") and stage:

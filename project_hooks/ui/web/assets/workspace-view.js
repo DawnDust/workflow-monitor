@@ -43,63 +43,92 @@ function statusBadge(status, l) {
   return '<span class="badge '+style+'">'+esc(statusText(status,l))+'</span>';
 }
 
-function lifecyclePanel(actionMatrix, monitor, branch, l, lang) {
-  const d = actionMatrix?.state || {};
-  const active = d.active_task || {};
-  const writer = d.writer_lock || {};
-  const step = d.lifecycle_step || {};
-  const attempt = d.attempt || {};
+function renderWorkflowLifecycle(item, actionMatrix, l, lang) {
+  if (item.status === "archived") return "";
+  const isMain = item.workflow_id === "main" || item.track === "stable";
+  const matrixState = isMain && actionMatrix?.state ? actionMatrix.state : null;
+  const step = (matrixState && matrixState.lifecycle_step) ? matrixState.lifecycle_step : (item.lifecycle_step || {});
+  const activeTaskId = (matrixState ? matrixState.active_task?.task_id : null) || item.task_id || null;
+  const currentStepText = (matrixState
+    ? (matrixState.active_task?.current_step || matrixState.active_task?.checkpoint?.current_step || matrixState.checkpoint?.current_step)
+    : null) || item.current_step || "";
+  const hasActive = Boolean(
+    activeTaskId
+    || (item.current_status && item.current_status !== "idle")
+    || (step.key && !["idle", "completed"].includes(step.key))
+    || (typeof step.index === "number" && step.index >= 1 && step.index <= 6)
+  );
+  const hasCompleted = Boolean(item.has_completed || step.key === "completed" || step.index === 7);
+
+  if (!hasActive) {
+    const parts = [esc(l("实时周期：空闲", "Live cycle: Idle"))];
+    if (isMain && matrixState) {
+      const writer = matrixState.writer_lock || {};
+      parts.push(
+        writer.status === "active"
+          ? esc(l("写锁占用（", "Write lock active (") + (writer.command || "write") + " / PID " + (writer.pid || "—") + l("）", ")"))
+          : esc(l("写锁空闲", "Write lock idle"))
+      );
+    }
+    if (item.dirty === true) parts.push(esc(l("有未提交改动", "Uncommitted changes")));
+    else if (item.dirty === false) parts.push(esc(l("工作区干净", "Clean workspace")));
+    if (hasCompleted) parts.push(esc(l("上次任务已完成", "Last task completed")));
+    return '<div class="workspace-lifecycle idle" aria-label="'+esc(l("实时任务周期","Live task cycle"))+'">'+
+      '<span class="lifecycle-dot" aria-hidden="true"></span>'+
+      '<span class="lifecycle-idle-text">'+parts.join(" · ")+'</span></div>';
+  }
+
   const stepLabels = lang === "en"
     ? ["Not started","Cycle started","Working","Progress recorded","Verification or review required","Gates passed","Finishing","Completed"]
     : ["未开始","周期已建立","工作中","进展已记录","待验证或审阅","门禁已通过","正在收尾","已完成"];
-  const activeIndex = typeof step.index === "number" ? step.index : (active.task_id ? -1 : 0);
+  const activeIndex = typeof step.index === "number" ? step.index : (activeTaskId ? -1 : 0);
   const steps = stepLabels.map((label, i) => '<span class="'+(i===activeIndex ? 'current' : '')+'">'+esc(label)+'</span>').join("<i>→</i>");
   const warning = step.warning
     ? '<div class="notice warn lifecycle-warning"><b>'+esc(l("进展记录需要更新","Progress checkpoint needs updating"))+
       '</b><br>'+esc(l("Checkpoint 已过期，请重新记录进展。","Checkpoint is stale. Record progress again."))+
       ' <code>'+esc(step.warning.next_action || "state update")+'</code></div>'
     : "";
-  const currentBranch = branch || d.branch || d.git?.branch || (monitor?.workflows || []).find(w => w.status !== "archived")?.branch || "—";
-  const lockText = writer.status === "active"
-    ? esc(writer.command || "write")+' / PID '+esc(writer.pid || "—")
-    : esc(l("空闲", "Idle"));
-  const detail = active.task_id
-    ? '<dl class="details lifecycle-compact-meta">'+
-        '<dt>'+esc(l("任务","Task"))+'</dt><dd><code>'+esc(active.task_id)+'</code></dd>'+
-        '<dt>'+esc(l("轨道","Track"))+'</dt><dd>'+esc(active.track || attempt.track || "stable")+'</dd>'+
-        '<dt>'+esc(l("分支","Branch"))+'</dt><dd><code>'+esc(currentBranch)+'</code></dd>'+
-        '<dt>'+esc(l("变化","Changes"))+'</dt><dd>'+(d.changed_paths || []).length+' '+esc(l("个文件","files"))+'</dd>'+
-        '<dt>'+esc(l("写锁","Write lock"))+'</dt><dd>'+lockText+'</dd>'+
-        '<dt>'+esc(l("工作树稳定","Worktree quiet"))+'</dt><dd>'+esc(d.worktree_quiet_seconds || 0)+' '+esc(l("秒","seconds"))+'</dd>'+
-      '</dl>'
-    : '<p class="lifecycle-idle-summary muted">'+(
-        writer.status === "active"
-          ? esc(l("实时周期：当前空闲（无活动任务） · 写锁占用（","Live cycle: Idle (no active task) · Write lock active ("))+
-            esc(writer.command || "write")+' / PID '+esc(writer.pid || "—")+
-            esc(l("） · 分支 ",") · Branch "))
-          : esc(l("实时周期：当前空闲（无活动任务） · 写锁空闲 · 分支 ","Live cycle: Idle (no active task) · Write lock idle · Branch "))
-      )+'<code>'+esc(currentBranch)+'</code></p>';
-  return '<section class="lifecycle-compact panel" aria-label="'+esc(l("实时任务周期","Live task cycle"))+'">'+
-    '<header><div><small>LIVE LIFECYCLE</small><h2>'+esc(l("实时任务周期","Live task cycle"))+'</h2></div></header>'+
-    '<div class="lifecycle-steps">'+steps+'</div>'+warning+detail+'</section>';
+  const metaParts = [];
+  if (activeTaskId) metaParts.push('<span>'+esc(l("任务","Task"))+': <code>'+esc(activeTaskId)+'</code></span>');
+  if (currentStepText) metaParts.push('<span>'+esc(l("进展","Step"))+': '+esc(currentStepText)+'</span>');
+  if (step.needs_recovery) metaParts.push('<span class="badge warn-label">'+esc(l("待恢复","Needs recovery"))+'</span>');
+  if (isMain && matrixState) {
+    const writer = matrixState.writer_lock || {};
+    const lockText = writer.status === "active"
+      ? esc(writer.command || "write")+' / PID '+esc(writer.pid || "—")
+      : esc(l("空闲", "Idle"));
+    metaParts.push('<span>'+esc(l("写锁","Write lock"))+': '+lockText+'</span>');
+    metaParts.push('<span>'+esc(l("变化","Changes"))+': '+(matrixState.changed_paths || []).length+' '+esc(l("个文件","files"))+'</span>');
+    metaParts.push('<span>'+esc(l("工作树稳定","Quiet"))+': '+esc(matrixState.worktree_quiet_seconds || 0)+'s</span>');
+  } else {
+    if (item.dirty === true) metaParts.push('<span>'+esc(l("有未提交改动","Uncommitted changes"))+'</span>');
+    else if (item.dirty === false) metaParts.push('<span>'+esc(l("工作区干净","Clean workspace"))+'</span>');
+    if (item.issues?.length) metaParts.push('<span class="badge warn-label">'+esc(l("待核实","Needs verification"))+' ('+esc(item.issues.length)+')</span>');
+  }
+  return '<div class="workspace-lifecycle" aria-label="'+esc(l("实时任务周期","Live task cycle"))+'">'+
+    '<div class="lifecycle-steps">'+steps+'</div>'+warning+
+    (metaParts.length ? '<div class="workspace-lifecycle-meta">'+metaParts.join("")+'</div>' : '')+
+    '</div>';
 }
 
-function workspaceRow(item, open, body, l, language) {
+function workspaceRow(item, open, body, actionMatrix, l, language) {
   const status = item.status === "open" ? item.current_status || "idle" : item.status;
   const title = item.track === "stable" ? l("主线维护", "Main maintenance") : item.topic || item.branch;
   const issues = item.issues || [];
   const dirty = item.dirty;
   const summaryFocus = esc("row:" + item.workflow_id);
-  return '<details class="stage-card workspace-row'+(open ? ' current" open' : '"')+'>'+
-    '<summary tabindex="0" data-workspace-row="'+esc(item.workflow_id)+'" data-workspace-focus="'+summaryFocus+'">'+
+  const lifecycle = renderWorkflowLifecycle(item, actionMatrix, l, language);
+  return '<article class="stage-card workspace-row'+(open ? ' current' : '')+'">'+
+    '<div class="workspace-row-summary" role="button" tabindex="0" aria-expanded="'+(open ? 'true' : 'false')+'" data-workspace-row="'+esc(item.workflow_id)+'" data-workspace-focus="'+summaryFocus+'">'+
       '<span class="stage-heading"><b>'+esc(title)+'</b><code>'+esc(item.branch)+'</code>'+
       '</span>'+
       '<span class="workspace-row-meta"><span class="workspace-tags">'+statusBadge(status,l)+
       (dirty === true ? '<span class="badge warn-label">'+l("有未提交改动","Uncommitted changes")+'</span>' : '')+
       (issues.length ? '<span class="badge warn-label">'+l("状态待核实","Needs verification")+'</span>' : '')+'</span>'+
       (dirty === false && !issues.length ? '<small>'+l("工作区干净","Clean workspace")+'</small>' : '')+
-      timestamp(item.updated_at,language)+'</span></summary>'+
-    (open ? '<div class="stage-body workspace-body">'+body+'</div>' : '')+'</details>';
+      timestamp(item.updated_at,language)+'</span></div>'+
+    lifecycle+
+    (open ? '<div class="stage-body workspace-body">'+body+'</div>' : '')+'</article>';
 }
 
 function section(label, content) {
@@ -172,8 +201,7 @@ export function createWorkspacePage({container, onSearch, l, language}) {
     const results = paginate(rows,page,12);
     page = results.page;
     if (!results.items.some(item=>item.workflow_id===openId)) openId = null;
-    const html = lifecyclePanel(actionMatrix, monitor, currentBranch, l, language()) +
-      '<section class="panel workspace-monitor" aria-label="'+l("工作区列表","Workspace list")+'">'+
+    const html = '<section class="panel workspace-monitor" aria-label="'+l("工作区列表","Workspace list")+'">'+
       '<form class="workspace-filters"><label class="workspace-field"><span>'+l("范围","Scope")+'</span>'+
       '<select data-workspace-focus="scope"><option value="current">'+l("当前工作流","Current workflows")+' · '+current.length+
       '</option><option value="archived"'+(scope==="archived" ? ' selected' : '')+'>'+l("已归档","Archived")+' · '+archived.length+
@@ -182,7 +210,7 @@ export function createWorkspacePage({container, onSearch, l, language}) {
       '<button type="submit" data-workspace-focus="filter">'+l("筛选","Filter")+'</button></form>'+
       '<div class="stage-list">'+(results.items.length ? results.items.map(item=>{
         const open = item.workflow_id===openId;
-        return workspaceRow(item,open,open ? workspaceDetail(item,monitor,l) : "",l,language());
+        return workspaceRow(item,open,open ? workspaceDetail(item,monitor,l) : "",actionMatrix,l,language());
       }).join("") : '<p class="empty compact">'+l("没有符合条件的工作流","No matching workflows")+'</p>')+'</div>'+
       (results.pages>1 ? '<div class="pagination">'+
         '<button type="button" data-workspace-focus="previous"'+(page===1 ? ' disabled' : '')+'>'+l("上一页","Previous")+'</button>'+
