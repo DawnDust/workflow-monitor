@@ -678,6 +678,49 @@ class MultiWorktreeTests(unittest.TestCase):
         self.assertEqual(by_id[missing_path_id]["status"], "open")
         self.assertIn("路径失效", by_id[missing_path_id]["issues"])
 
+    def test_cli_query_commands_default_compact_and_preserve_full(self):
+        migrate_project(self.root)
+        started = self.start(topic="compact-query")
+        worktree_path = Path(started["worktree"])
+        wf_id = started["workflow_id"]
+        self.command(worktree_path, "end", "--result", "completed", "--note", "done", "--attempt-state", "negative")
+        git(worktree_path, ["add", "."])
+        git(worktree_path, ["commit", "-m", "done compact-query"])
+        closed = self.command(self.root, "workflow", "close", wf_id, "--cleanup", "--confirmed")
+        self.assertEqual(closed["status"], "archived")
+
+        # Default workflow list excludes archived workflows; --full returns all.
+        compact_list = self.command(self.root, "workflow", "list")
+        self.assertFalse(any(item["workflow_id"] == wf_id for item in compact_list))
+        full_list = self.command(self.root, "workflow", "list", "--full")
+        self.assertTrue(any(item["workflow_id"] == wf_id and item["status"] == "archived" for item in full_list))
+
+        # Default status --all excludes completed/archived tasks; --full includes full tasks/conflicts.
+        compact_status = self.command(self.root, "status", "--all")
+        self.assertEqual(compact_status["tasks"], [])
+        self.assertIn("pending_conflicts", compact_status)
+        full_status = self.command(self.root, "status", "--all", "--full")
+        self.assertTrue(any(t["task_id"] == started["task_id"] for t in full_status["tasks"]))
+        self.assertIn("conflicts", full_status)
+
+        # Default workflow show returns compact summary without closure_json; --full returns full snapshot.
+        compact_show = self.command(self.root, "workflow", "show", wf_id)
+        self.assertNotIn("closure_json", compact_show["workflow"])
+        self.assertIn("recent_history", compact_show)
+        full_show = self.command(self.root, "workflow", "show", wf_id, "--full")
+        self.assertIn("history", full_show)
+        self.assertIn("context", full_show)
+
+        # Default version keeps template_hashes; version --compact omits template_hashes cleanly on one line.
+        plain_ver = self.command(self.root, "version")
+        self.assertIn("template_hashes", plain_ver)
+        compact_ver_proc = invoke_workflow(self.root, ["version", "--compact"])
+        self.assertEqual(compact_ver_proc.returncode, 0, compact_ver_proc.stderr)
+        self.assertEqual(len(compact_ver_proc.stdout.strip().splitlines()), 1)
+        compact_ver = json.loads(compact_ver_proc.stdout)
+        self.assertIn("application_version", compact_ver)
+        self.assertNotIn("template_hashes", compact_ver)
+
 
 if __name__ == "__main__":
     unittest.main()

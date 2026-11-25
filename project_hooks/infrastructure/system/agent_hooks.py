@@ -17,7 +17,7 @@ _DESTRUCTIVE_TARGET_RE = re.compile(
 )
 _DESTRUCTIVE_OP_RE = re.compile(
     r"(?:\b(?:rm|rmdir|del|erase|remove-item|ri|clear-content|set-content|out-file|"
-    r"truncate|sqlite3)\b|>>?)",
+    r"truncate)\b|(?<!\.)\bsqlite3\b|>>?)",
     re.IGNORECASE,
 )
 _WORKFLOW_MONITOR_RE = re.compile(r"\bworkflow-monitor(?:\.exe)?\b", re.IGNORECASE)

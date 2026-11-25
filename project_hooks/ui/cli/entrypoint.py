@@ -190,9 +190,12 @@ def main(argv: list[str] | None = None) -> int:
             if review_summary.get("hard_issue_count"):
                 output["review_summary"] = review_summary
         if getattr(args, "compact", False) and isinstance(output, dict) and not getattr(args, "check_only", False):
-            output = compact_result(output, task_id=receipt_task_id)
-            if getattr(args, "next", None) and "next_actions" not in output:
-                output["next_actions"] = args.next
+            if args.command == "version":
+                output = {key: value for key, value in output.items() if key != "template_hashes"}
+            else:
+                output = compact_result(output, task_id=receipt_task_id)
+                if getattr(args, "next", None) and "next_actions" not in output:
+                    output["next_actions"] = args.next
         if isinstance(output, str): print(output, end="")
         elif getattr(args, "compact", False):
             print(json.dumps(output, ensure_ascii=False, separators=(",", ":")))

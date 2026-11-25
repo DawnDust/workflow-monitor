@@ -77,10 +77,12 @@ class ProjectTemplateTests(unittest.TestCase):
 
     def test_phase2_review_streamlining_defaults_and_templates(self):
         files = template_files()
-        self.assertEqual(TEMPLATE_VERSION, 23)
+        self.assertEqual(TEMPLATE_VERSION, 24)
         self.assertEqual(default_config()["review_interval_days"], 0)
-        self.assertLessEqual(len(AGENTS_BLOCK), 1300)
+        self.assertLessEqual(len(AGENTS_BLOCK), 1060)
         self.assertLessEqual(len(MAINTENANCE_CORE), 900)
+        repo_agents = (Path(__file__).parents[2] / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertLessEqual(len(repo_agents), 1150)
         self.assertIn("默认 `reviewed-no-change`", AGENTS_BLOCK)
         self.assertIn("`review_interval_days` 默认 `0`", MAINTENANCE_CORE)
         self.assertIn("默认 `reviewed-no-change`", MAINTENANCE_CORE)

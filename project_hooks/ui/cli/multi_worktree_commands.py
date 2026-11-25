@@ -36,6 +36,68 @@ def project_markdown(data):
     return "\n".join(lines) + "\n"
 
 
+def _compact_conflict(item: dict) -> dict:
+    return {
+        "conflict_id": item.get("conflict_id"),
+        "object": item.get("object"),
+        "kind": item.get("kind"),
+        "status": item.get("status"),
+        "requires_user_decision": bool(item.get("requires_user_decision")),
+        "sources": [
+            {"task_id": src.get("task_id"), "branch": src.get("branch"), "workflow_id": src.get("workflow_id")}
+            for src in (item.get("sources") or [])
+        ],
+    }
+
+
+def _compact_workflow_item(item: dict) -> dict:
+    active = item.get("current_task")
+    entry = {
+        "workflow_id": item.get("workflow_id"),
+        "branch": item.get("archive_branch") or item.get("branch"),
+        "track": item.get("track"),
+        "status": item.get("status"),
+        "path": item.get("path"),
+        "task_count": item.get("task_count", 0),
+        "current_task": {
+            "task_id": active.get("task_id"),
+            "status": active.get("status"),
+            "current_step": active.get("current_step"),
+        } if active else None,
+    }
+    return {k: v for k, v in entry.items() if k == "current_task" or v is not None}
+
+
+def _compact_workflow_show(data: dict) -> dict:
+    wf = dict(data.get("workflow") or {})
+    wf.pop("closure_json", None)
+    task = data.get("task")
+    compact_task = {
+        k: v for k, v in (task or {}).items()
+        if k in {"task_id", "status", "result", "scope", "note", "started_at", "finished_at", "checkpoint"} and v not in (None, {}, [])
+    } if task else None
+    history = [
+        {k: v for k, v in h.items() if k in {"task_id", "status", "result", "scope", "finished_at"} and v is not None}
+        for h in (data.get("history") or [])[:5]
+    ]
+    changes = data.get("changes") or []
+    state = (data.get("action_matrix") or {}).get("state") or {}
+    pending_conflicts = [_compact_conflict(c) for c in (data.get("conflicts") or []) if c.get("status") == "pending"]
+    result = {
+        "workflow": wf,
+        "workspace_available": bool(data.get("workspace_available")),
+        "task": compact_task,
+        "history_count": len(data.get("history") or []),
+        "recent_history": history,
+        "changes_count": len(changes),
+        "changes": changes[:20],
+        "pending_conflicts": pending_conflicts,
+    }
+    if state.get("lifecycle_step"):
+        result["lifecycle_step"] = state["lifecycle_step"]
+    return result
+
+
 def dispatch(runtime, args):
     root = runtime.ROOT
     if args.command == "worktree" and args.worktree_command == "enable":
@@ -46,9 +108,13 @@ def dispatch(runtime, args):
     if args.command == "workflow":
         from ...infrastructure.system.workflow_views import project_snapshot, workflow_snapshot, close_workflow
         if args.workflow_command == "list":
-            return True, project_snapshot(root)["workflows"]
+            workflows = project_snapshot(root)["workflows"]
+            if getattr(args, "full", False):
+                return True, workflows
+            return True, [_compact_workflow_item(item) for item in workflows if item.get("status") != "archived"]
         if args.workflow_command == "show":
-            return True, workflow_snapshot(root, args.workflow_id)
+            detail = workflow_snapshot(root, args.workflow_id)
+            return True, detail if getattr(args, "full", False) else _compact_workflow_show(detail)
         return True, close_workflow(root, args.workflow_id, cleanup=args.cleanup, confirmed=args.confirmed)
     registry = registry_for(root)
     relevant = args.command in {"worktree", "events", "conflict"} or (args.command in {"status", "context"} and args.all) or (args.command == "task" and (registry or args.task_command in {"pause", "resume", "heartbeat"} or getattr(args, "task_id", None)))
@@ -101,7 +167,9 @@ def dispatch(runtime, args):
     data = service.snapshot(root)
     if args.command == "conflict":
         if args.conflict_command == "list":
-            return True, data["conflicts"]
+            if getattr(args, "full", False):
+                return True, data["conflicts"]
+            return True, [_compact_conflict(item) for item in data["conflicts"] if item.get("status") == "pending"]
         conflict = next((item for item in data["conflicts"] if item["conflict_id"] == args.conflict_id), None)
         if not conflict:
             raise RegistryError("冲突已经变化或不存在，请重新查询")
@@ -118,4 +186,27 @@ def dispatch(runtime, args):
         registry.resolve(args.conflict_id, args.fingerprint, decision)
         sync_registry_events(registry)
         return True, {"conflict_id": args.conflict_id, "status": "resolved", "decision": decision, "next": "按确认方案通过 report/stage/catalog 追加内容修订；Git 合并另行确认"}
+    if args.command == "status" and not getattr(args, "full", False):
+        occupied = [
+            {
+                k: t.get(k)
+                for k in ("task_id", "workflow_id", "branch", "status", "current_step", "workspace", "issues")
+                if k != "issues" or t.get("issues")
+            }
+            for t in (data.get("tasks") or [])
+            if t.get("status") in service.OCCUPIED
+        ]
+        pending_conflicts = [
+            _compact_conflict(item) for item in (data.get("conflicts") or [])
+            if item.get("status") == "pending"
+        ]
+        return True, {
+            "enabled": data.get("enabled"),
+            "tasks": occupied,
+            "worktree_count": len(data.get("worktrees") or []),
+            "pending_conflicts": pending_conflicts,
+            "pending_events": data.get("pending_events", 0),
+            "migration_conflicts": data.get("migration_conflicts") or [],
+            "sync_failures": data.get("sync_failures") or [],
+        }
     return True, project_markdown(data) if args.command == "context" and args.format == "markdown" else data

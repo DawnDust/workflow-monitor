@@ -48,7 +48,6 @@ def run_missing(root: Path, task_id: str, config: dict, verification: dict) -> l
                     except subprocess.TimeoutExpired:
                         if time.monotonic() - started >= spec.get("timeout_seconds", 1800):
                             raise RuntimeError(f"{suite} 验证超时；日志：{log}")
-                        print(f"{suite} 仍在运行；日志：{log}", file=sys.stderr, flush=True)
             finally:
                 if process.poll() is None:
                     if os.name == "nt":

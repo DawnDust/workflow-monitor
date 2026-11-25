@@ -1514,7 +1514,12 @@ def install_git_hook(force: bool = False) -> str:
 def auto_commit(record: dict, paths: list[str], result: str, message: str | None) -> dict:
     declaration, cfg = record["declaration"], config()["git_auto_commit"]
     mode = declaration["git_commit"]
-    eligible = cfg.get("enabled", True) and declaration["task_size"] in cfg.get("eligible_task_sizes", ["large"])
+    eligible = cfg.get("enabled", True) and (
+        declaration["task_size"] in cfg.get("eligible_task_sizes", ["large"])
+        or record["git"]["track"] != "stable"
+        or mode == "always"
+        or bool(message)
+    )
     if mode == "never" or not eligible:
         return {"status": "not-requested"}
     overlap = sorted(set(paths) & set(record["git"]["dirty_paths"]))
@@ -1791,7 +1796,12 @@ def finish_task(args: argparse.Namespace) -> dict:
     }))
     _fixed_finish_event_ids(args.task_id, events)
     acknowledgement = None
-    if review.get("stage_id"):
+    explicit_stage_review = bool(
+        getattr(args, "stage_review", None)
+        or getattr(args, "reviews", None)
+        or review.get("result") == "updated"
+    )
+    if review.get("stage_id") and explicit_stage_review:
         from ...core.reviews import digest
         key = "stage:" + review["stage_id"]
         explicit = [e for e in load_events(journal_path()) if e["event_type"] == "review.recorded"
@@ -1808,16 +1818,17 @@ def finish_task(args: argparse.Namespace) -> dict:
                 for event in events:
                     if event["event_type"] in {"attempt.state_changed", "task.finished"}:
                         sources["event:" + event["event_id"]] = digest(event["payload"])
-    from .review_commands import coverage_completion
-    completed = coverage_completion(runtime, record, events)
-    if completed:
-        old_finish_id = events[-1]["event_id"]
-        events.insert(len(events) - 1, completed)
-        _fixed_finish_event_ids(args.task_id, events)
-        if acknowledgement is not None:
-            sources = acknowledgement["payload"]["sources"]
-            sources.pop("event:" + old_finish_id, None)
-            sources["event:" + events[-1]["event_id"]] = digest(events[-1]["payload"])
+    if explicit_stage_review:
+        from .review_commands import coverage_completion
+        completed = coverage_completion(runtime, record, events)
+        if completed:
+            old_finish_id = events[-1]["event_id"]
+            events.insert(len(events) - 1, completed)
+            _fixed_finish_event_ids(args.task_id, events)
+            if acknowledgement is not None:
+                sources = acknowledgement["payload"]["sources"]
+                sources.pop("event:" + old_finish_id, None)
+                sources["event:" + events[-1]["event_id"]] = digest(events[-1]["payload"])
     finished_at = timestamp()
     finish_values = {
         "result": args.result,

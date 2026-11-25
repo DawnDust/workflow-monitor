@@ -262,3 +262,14 @@ class ReviewIntegrationTests(unittest.TestCase):
         self.assertEqual(ended.returncode, 0, ended.stderr)
         self.assertEqual(len(ended.stdout.strip().splitlines()), 1)
         self.assertEqual(json.loads(ended.stdout)["result"], "completed")
+
+    def test_unchanged_stage_end_skips_redundant_review_recorded(self):
+        self.create_stage()
+        self.submit("end", dict(result="completed", note="created"))
+        before_reviews = len([e for e in self.events() if e["event_type"] == "review.recorded"])
+        self.begin(track="stable", stage="chapter")
+        ended = self.hooks("end", "--compact")
+        self.assertEqual(ended.returncode, 0, ended.stderr)
+        self.assertEqual(len([e for e in self.events() if e["event_type"] == "review.recorded"]), before_reviews)
+        finished = next(e for e in reversed(self.events()) if e["event_type"] == "task.finished")
+        self.assertEqual(finished["payload"]["stage_review"]["result"], "reviewed-no-change")

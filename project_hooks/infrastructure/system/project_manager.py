@@ -37,7 +37,7 @@ from ..persistence.database import integrity_check, latest_active_task_id
 from .runtime import write_pointer, cached_executable, legacy_runtime_root
 
 
-TEMPLATE_VERSION = 23
+TEMPLATE_VERSION = 24
 INSTALLATION_PATH = PRIMARY_INSTALLATION_PATH
 CONFIG_PATH = PRIMARY_CONFIG_PATH
 AGENTS_BEGIN = "<!-- project-maintenance-hooks:begin -->"
@@ -60,22 +60,20 @@ fi
 AGENTS_BLOCK = """<!-- project-maintenance-hooks:begin -->
 ## 项目维护生命周期
 
-- 写操作用主目录 `.\\workflow-monitor.exe`（工作区加 `--project <路径>`）。`SessionStart` 已注入上下文时勿重跑 `context --view brief`，否则先跑并按需读 `core_read_order`。
-- 只读咨询不 `start`/`end`。首次写入前选轨道并 `start --compact`（`main` 用 `stable`，探索用 `research|experiment|sandbox --topic <slug>`，不明询问用户）。
-- 代码批次后 `report --verify fast --compact`；完成时 `end --compact`（关联篇章无改动默认 `reviewed-no-change`），受阻用 `end --result blocked --blocker ... --next ...`。
-- 资料入 `resources/`（`sparks/`、`plans/`、`tutorials/`）；程序与输出放 `program/`，不登记为资料。资料改动前查 `catalog folder index`，移动保原 `catalog ID`，失效用 `catalog reconcile`，保持 `check` 通过。
-- 禁改 `events.jsonl`、SQLite、活动 sidecar；崩溃用 `task recover`。仅 `validated` 可准备 Squash PR；push、PR、合并、`task abandon`、`db rebuild`、升级须用户确认。
-- 理论物理任务按需阅读 `maintenance/PHYSICS_RESEARCH_ROADMAP.md`（不是强制阶段、验收项或门禁）；理解结果按需读 `maintenance/RESEARCH_UNDERSTANDING_GUIDE.md`。
+- 写用主目录 `.\\workflow-monitor.exe`（工作区加 `--project <路径>`）；本文件即日常契约，已注入上下文不重跑 `context --view brief`。
+- 只读不 `start`/`end`；写前 `start --compact`（`main` 用 `stable`，探索 `research|experiment|sandbox --topic <slug>`，不明询问用户）。
+- 单批直用 `end --compact`（篇章无改默认 `reviewed-no-change`，探索自动提交）；多批按需 `report --verify fast --compact`，受阻 `end --result blocked --blocker ... --next ...`。
+- 资料放 `resources/`（`sparks/`、`plans/`、`tutorials/`）；程序放 `program/`，不登记为资料。首改资料或目录变动查 `catalog folder index`，移动保 `catalog ID`，失效 `catalog reconcile`，保持 `check` 通过。
+- 禁改账本/SQLite/sidecar；崩溃 `task recover`。仅 `validated` 可 PR；push/合并/`task abandon`/`db rebuild`/升级须确认。
+- 理论物理任务按需阅读 `maintenance/PHYSICS_RESEARCH_ROADMAP.md`（不是强制阶段、验收项或门禁）；理解指南见 `RESEARCH_UNDERSTANDING_GUIDE.md`。
 
 ## 多工作树并行
 
-- 探索在 `.worktrees/` 独立分支，每区至多一项未结束任务；续办用 `start --workflow <ID>`，恢复用 `task resume`。
-- `status --all` 汇总并行，`conflict list/show` 查分歧；结论由用户确认。
+- 探索在 `.worktrees/`，每区一任务；续办 `start --workflow <ID>`，恢复 `task resume`，分歧 `conflict list/show`（历史加 `--full`）。
 
 ## AI 代理简短调用
 
-- 门禁查 `context --view verification`；复杂入参用 `--input-json -`；日常加 `--compact`。
-- 插件在 `.agents/plugins/workflow-monitor/`；打开看板用 `Start-Process .\\workflow-monitor.exe`。
+- 排查 `context --view verification`；看板 `Start-Process .\\workflow-monitor.exe`。
 <!-- project-maintenance-hooks:end -->"""
 
 GITIGNORE_BLOCK = """# project-maintenance-hooks:begin
@@ -117,14 +115,14 @@ MAINTENANCE_README = """# Workflow Monitor 项目维护索引
 
 MAINTENANCE_CORE = """# Workflow Monitor 核心契约
 
-1. `SessionStart` 未注入上下文时先运行 `.\\workflow-monitor.exe context --view brief --format markdown`；新会话、失忆或本文件变更时阅读本文件。只读咨询不 `start`，首次写入前 `start --compact`。
+1. 日常规范以 `AGENTS.md` 为唯一契约；本文件供人类及异常处理时按需查阅。只读咨询不 `start`；首次写入前 `start --compact`。
 2. `main` 用 `--track stable`，探索用 `research|experiment|sandbox --topic <slug>`；不确定时询问用户。
-3. 动态事实只记一次：`report` 一次填报进展与证据；短任务直接 `end --compact`，受阻用 `end --result blocked --blocker ... --next ...`。
-4. 代码批次后运行 `report --verify fast --compact`；`end` 按软件指纹补齐门禁回执（软件改动 `fast/full`，`release` 为 `fast/release`；纯文档走内置检查）。
-5. 关联篇章无改动时 `end` 默认 `reviewed-no-change`，有篇章事件记 `updated`；判断变化用 `stage update --revision ... --summary ... --evidence ...`。
-6. 资料操作前查 `catalog folder index`，移动保原 ID，失效用 `catalog reconcile`；程序与输出放 `program/`，不登记。
-7. 禁改 `maintenance/events.jsonl`、SQLite、活动 sidecar 或在 `main` 试改；push、PR、合并、重建、升级、`task abandon` 须用户确认。
-8. 组合启动、验证与按变化审阅按需见 [AUTOMATION.md](AUTOMATION.md)（`review_interval_days` 默认 `0`）。
+3. 单批改动可直接 `start --compact` → `end --compact`（探索默认自动提交）；多批中途按需 `report --verify fast --compact`，受阻用 `end --result blocked --blocker ... --next ...`。
+4. `end` 按软件指纹补齐门禁回执（软件改动 `fast/full`，`release` 为 `fast/release`；纯文档走内置检查）。
+5. 关联篇章无改动时 `end` 默认 `reviewed-no-change`（不额外写冗余 `review.recorded`），有篇章事件记 `updated`；判断变化用 `stage update --revision ... --summary ... --evidence ...`。
+6. 资料操作首次或目录变动查 `catalog folder index`，移动保原 ID，失效用 `catalog reconcile`；程序与输出放 `program/`，不登记。
+7. 禁改 `maintenance/events.jsonl`、SQLite、活动 sidecar；push、PR、合并、重建、升级、`task abandon` 须用户确认。
+8. 组合启动、验证与按需审阅见 [AUTOMATION.md](AUTOMATION.md)（`review_interval_days` 默认 `0`）。
 """
 
 MAINTENANCE_RESEARCH = """# 科研与研究篇章规范
@@ -262,12 +260,16 @@ def default_config() -> dict:
 
 
 MAINTENANCE_RESEARCH += '\n审阅按篇章、探索、资料分类，优先聚焦硬完整性问题、显式判断修订及未审阅变化；周期提醒默认关闭（`review_interval_days` 默认 `0`，按需设正整数开启），稳定参考不作周期提醒，示例只检查完整性；详见 AUTOMATION.md。\n'
-MAINTENANCE_AUTOMATION = '# 自动填报与验证\n\n日常使用 `start → report（按需）→ end`。短任务只需开始和结束两次写调用。旧 `state update`、`attempt update` 继续兼容，不要求重复调用。\n\n三个入口支持 `--input-json <文件或 ->`；`-` 从标准输入读取 JSON 对象。键使用参数名称的下划线形式，例如 `current_step`、`stage_update`。同名字段不得同时从 JSON 和命令行提供。省略表示保持原值；`clear` 可列出要清空的进展、判断、阻塞、假设或结论字段。证据追加去重，不通过清空删除历史。\n\n`start` 提供 `kind`、`scope`、`acceptance`，按需选择 `track` 和 `topic`。`stage` 默认为 `auto`：维护不关联篇章，探索关联当前分支活动篇章。`new` 同时提供 `new_stage` 对象，包含 `title`、`goal`、`acceptance`，可选 `stage_id`（默认 topic）。已有活动篇章时，必须以 `previous_stage` 提供 `status: paused` 和 `reason`；不自动结束其他篇章。`none` 用于不关联，探索必须填写 `without_stage_reason`。\n\n`report` 接收 `current_step`、`judgment`、`blocker`、`breakpoint`、`next`，探索可同时填 `hypothesis`、`progress`、`evidence`、`conclusion`。程序将科研记录关联到 checkpoint，避免重复输入。`stage_update` 接收关联篇章的 `summary`、`revision`、`evidence`、状态等现有篇章字段。改变判断必须同时提交修订说明、概况和证据。\n\n完成代码批次使用 `report --current-step ... --verify fast`。`end` 填写 `result`、`note`，可同时提交汇报字段；程序复用已有进展，并在尚无进展时使用结束说明。关联篇章且没有篇章修订时，`end` 自动将 `stage_review` 设为 `reviewed-no-change`（无需例行手工填报）；显式传入 `updated` 仍要求存在本任务篇章事件。科研结果 `negative`、`inconclusive` 需要结论和证据；暂停需要 `progress` 说明原因和 `next` 给出恢复条件。\n\n`end` 自动补齐所需的本地测试；`--check-only` 只检查，不保存填报或运行测试。项目配置 `verification_commands` 按套件设置 `argv` 参数数组、`cwd`（项目内，默认 `.`）、`timeout_seconds`（默认 1800）。未配置时明确报缺项，不猜测 Python 环境。新项目默认不配置执行器；配置受项目维护权限控制。执行器必须是本地验证命令，不包含发布操作。\n\n有效回执不重跑；失败或超时停止，保留任务和汇报。日志保存到 `.project_hooks/verification-logs/`，命令返回日志位置；修复后再次结束即可。运行期间任务、HEAD 或软件输入改变，结果不可作为通过凭据。恢复使用 `task recover`，不要删除活动状态。\n\n`stage list --all-branches` 查看本地已知分支的篇章版本；`stage show <ID> --source <完整ref或working-tree>` 明确查看来源。当前分支是本任务的权威版本；其他分支未合并的判断不会覆盖它。分叉判断由 AI 比较证据后在当前关联篇章追加修订，不自动合并或按时间选择。\n\n操作后更新记录和监控视图，不增加常驻监控服务。完整输出继续可用，日常加 `--compact`。提交、推送、PR、合并及对外发布仍遵循原有授权边界。\n\n## 按变化审阅\n\nAI 自主处理当前任务有关的登记与审阅，无关事项留待相关任务处理。程序根据明确关联生成变化摘要，不按关键词猜测研究关系。审阅分为篇章、探索和资料；资料用途由 `metadata.review_usage` 明确为 `formal`、`reference` 或 `example`。正式研究按变化触发审阅，周期提醒默认关闭（`review_interval_days` 默认 `0`，按需设为正整数开启）；稳定参考只在初次或变化时提醒，示例只提示完整性问题；提醒与 brief 上下文优先聚焦硬完整性问题和显式判断修订。内容更新、关联活动、审阅和验证时间分别记录。\n\n`review list` 查看当前相关的待审阅对象，`review list --all` 查看全项目对象，`--kind stage|attempt|resource` 按类别筛选。`review show <object>` 返回有界的变化摘要和短范围令牌，`--full` 才展开完整来源；没有变化时不会回退输出全部历史。读取不产生已读记录。\n\n`report` 或 `end` 可提交 `reviews` 数组，成员包含 `token`、`result`，按需填写 `reason`、`until`、`evidence`。结果选择 `updated`（程序关联本任务对应修改事件，可用 evidence 指定事件 ID）、`reviewed-no-change` 或 `deferred`。延后必须说明原因，`until` 使用项目时区的 ISO 日期时间，或暂停对象使用 `resume`；省略时默认延后 14 天。延期内出现新变化时重新提示。短令牌提交时重新构建并校验完整范围；旧令牌继续兼容。\n\n关联篇章的 `end`（含自动或显式 `--stage-review`）自动形成同一套审阅记录；已通过 `reviews` 填报的篇章不要求再填同义确认。延后不等于完成审阅，也不能替代既有篇章、资料一致性或测试门禁。无变化的重复填报不新增记录；允许审阅后不修改内容，禁止为刷新时间而改写科学结论。\n\n`end --check-only` 无需结果和说明，只读返回阻塞及审阅摘要。正常结束仍需 `result` 和 `note`。精简失败回执在标准错误流输出 JSON，说明本次已保存事件、最近 checkpoint、日志位置及重试方式；执行测试时该流还可能包含进度文字。保存状态为未知时先检查，不假设操作成功或重复提交。恢复仍使用 `task recover`。\n'
+MAINTENANCE_AUTOMATION = """# 自动填报与验证
 
+日常使用 `start --compact → end --compact`；长任务中途按需 `report --verify fast --compact`。三个入口均支持 `--input-json <文件或 ->`（`-` 从标准输入读取 JSON）。
 
-MAINTENANCE_AUTOMATION += ('\nDashboard 固定展示「当前正常／建议审阅／需要处理」，只高亮程序计算的状态。完整性问题不会因审阅或延期消失；待办按篇章、探索、资料展开，延期另行显示。'
-                           '最后整体审阅时间只来自随 `report` 或 `end` 自动生成的 `review.coverage_completed` 事件：所有适用对象精确覆盖且无待办、延期及完整性问题时写入。'
-                           '不从历史单项时间推算或补写；新变化保留旧记录。AI 不另填整体状态。\n')
+`start` 必填 `--scope`（`--kind` 默认 `code`，`--acceptance` 可选），按需传 `--track` 与 `--topic`。探索 `stage` 默认 `auto`：有活动篇章则关联，无活动篇章可直接无篇章启动，新建用 `--stage new --new-stage '{...}'`。
+
+`end` 省略 `--result`/`--note`/`--attempt-state` 时默认 `completed` 与 `validated`（`hypothesis`/`evidence`/`conclusion` 均可选，仅沉淀理论结论时填写）。探索任务默认在干净归属路径上随 `pre-commit` 自动提交（`--git-commit never` 可禁用）。关联篇章且无修订时，`end` 自动将 `stage_review` 设为 `reviewed-no-change` 且不追加冗余 `review.recorded`；有篇章事件或显式 `--stage-review`/`--reviews` 时按需记录。
+
+`end` 自动补齐 `verification_commands` 定义的本地测试回执；`--check-only` 只读检查门禁。失败时在 stderr 输出单行 JSON 回执及日志路径；恢复用 `task recover`。查询 `status --all`、`workflow list/show`、`conflict list`、`version --compact` 默认输出精简视图，查全量历史加 `--full`。周期提醒默认关闭（`review_interval_days` 默认 `0`），按需通过 `review list/show` 处理硬完整性问题或显式修订。
+"""
 
 
 EXE_HANDOFF_HINT = "- 收到测试 EXE 时分别核对源码同步、实际运行构建和项目模板升级。源码仓库先比较构建指纹；一致则报告已一致，无需源码修改，不一致须有对应提交或补丁。科研项目使用 `update --from-exe <路径> --check` 预览，再在授权范围内实际升级；文件替换不等于模板升级。存在定制冲突时报告需要处理，不能笼统宣称更新完成。测试构建提供 `build-notes`，构建成功不代表功能测试通过。"
@@ -420,7 +422,7 @@ try {
         }
         $wfRe = '\bworkflow-monitor(?:\.exe)?\b'
         $targetRe = '(?:maintenance[\\/]events\.jsonl|\.project_hooks[\\/]active-task(?:\.json)?|\.project_hooks[\\/]maintenance\.sqlite3(?:-wal|-shm)?|\.git[\\/]workflow-monitor[\\/]registry\.sqlite3(?:-wal|-shm)?)'
-        $opRe = '(?:\b(?:rm|rmdir|del|erase|remove-item|ri|clear-content|set-content|out-file|truncate|sqlite3)\b|>>?)'
+        $opRe = '(?:\b(?:rm|rmdir|del|erase|remove-item|ri|clear-content|set-content|out-file|truncate)\b|(?<!\.)\bsqlite3\b|>>?)'
         $highRiskRe = '(?:\bgit\s+(?:push|merge)\b|\bgh\s+pr\s+merge\b|\btask\s+abandon\b|\bdb\s+rebuild\b)'
         if ((-not ($command -match $wfRe)) -and ($command -match $targetRe) -and ($command -match $opRe)) {
             Write-Output '{"decision":"deny","reason":"\u7981\u6b62\u901a\u8fc7\u7ec8\u7aef\u547d\u4ee4\u76f4\u63a5\u5220\u9664\u6d3b\u52a8\u72b6\u6001\u6216\u6539\u5199\u4e8b\u4ef6\u65e5\u5fd7/SQLite\uff1b\u8bf7\u4f7f\u7528 workflow-monitor.exe \u547d\u4ee4\u3002"}'
@@ -491,22 +493,14 @@ description: >-
 
 # Workflow Monitor 任务生命周期
 
-## 日常执行顺序
-
-1. 若 `SessionStart` 未注入上下文，先读精简上下文：
-   `.\\workflow-monitor.exe context --view brief --format markdown`
-2. **只读咨询与审查**不运行 `start` 或 `end`。
-3. **首次写入前**运行 `start`（链接工作区加 `--project <worktree>`）：
-   - 稳定维护（仅 `main`）：`start --track stable --scope "..." --compact`
-   - 探索/实验/研究：`start --track experiment --topic <slug> --scope "..." --compact`
-   - 无法确定轨道时在对话中询问用户。
-4. 代码批次后运行 `report --verify fast --compact`；复杂填报用 `--input-json -`。
-5. 结束前可查 `context --view verification`，随后运行 `end --compact`（关联篇章无改动自动默认 `reviewed-no-change`；有判断修订先 `stage update --revision ...`）。
-6. 中断恢复用 `task recover`；受阻用 `end --result blocked --blocker ... --next ...`；`task abandon`、`git push` 或合并须用户确认。
-
-## 查看独立桌面看板
-
-- 运行 `Start-Process .\\workflow-monitor.exe` 或双击打开 WebView2 只读看板（勿无参阻塞执行）。
+1. `SessionStart` 未注入上下文时先运行 `.\\workflow-monitor.exe context --view brief --format markdown`。
+2. **只读咨询与审查**不运行 `start`/`end`。
+3. **首次写入前**运行 `start --compact`（工作区加 `--project <路径>`）：
+   - 稳定维护（`main`）：`start --track stable --scope "..." --compact`
+   - 探索/实验：`start --track experiment --topic <slug> --scope "..." --compact`（不明轨道询问用户）
+4. 单批小改动直接 `end --compact`（探索默认自动提交，关联篇章无改动默认 `reviewed-no-change`）；多批中途按需 `report --verify fast --compact`。
+5. 异常中断用 `task recover`；受阻用 `end --result blocked --blocker ... --next ...`；报错排查用 `context --view verification`。`task abandon`、`git push` 或合并须用户确认。
+6. 打开只读桌面看板：`Start-Process .\\workflow-monitor.exe`。
 """
 
 SKILL_CATALOG = """---
@@ -518,30 +512,26 @@ description: >-
 
 # 科研资料与目录归属
 
-1. **资料操作前先查目录索引**：运行 `.\\workflow-monitor.exe catalog folder index` 确认现有目录用途；新增自定义目录先用 `catalog folder add` 登记。归属不明确时询问用户。
+1. **目录索引**：本会话首次操作资料或目录结构变动时查 `.\\workflow-monitor.exe catalog folder index`；新增目录先用 `catalog folder add` 登记，归属不明询问用户。
 2. **严格区分 `resources/` 与 `program/`**：
-   - `resources/sparks/`：低约束自由 Markdown 灵感，可选登记。
-   - `resources/plans/`：Sparks 形成的可执行下一步或研究方案。
+   - `resources/sparks/`：自由 Markdown 灵感，可选登记。
+   - `resources/plans/`：Sparks 的可执行下一步或方案。
    - `resources/tutorials/`、`resources/translations/`：文献加工与学习材料。
-   - `program/`：新建程序、实验代码、Notebook、依赖及运行输出统一放在这里，**不要放入 `resources/`，也不要登记为资料**。
-3. **路径失效与移动**：移动已登记资料时保留原 catalog ID 并更新路径；路径失效先运行 `catalog reconcile` 检查内容哈希匹配，唯一匹配再加 `--apply` 修复。
+   - `program/`：程序、实验代码、Notebook、依赖及运行输出放这里，**不要放入 `resources/`，也不要登记为资料**。
+3. **移动与修复**：移动已登记资料保留原 `catalog ID` 并更新路径；路径失效先 `catalog reconcile` 检查内容哈希，唯一匹配加 `--apply` 修复。
 """
 
 SKILL_WORKTREE = """---
 name: multi-worktree-review
 description: >-
   Use when resuming linked worktrees, checking parallel task status or research
-  conflicts, or checking change-based scientific reviews when hard issues arise.
+  conflicts, or inspecting full history on demand.
 ---
 
 # 多工作树并行与分歧处理
 
-1. **续办与汇总**：
-   - 查看所有工作区与任务：`status --all` 或 `context --all`。
-   - 同一工作流续办任务：`start --workflow <workflow_id> --scope "..." --compact`。
-   - 暂停/恢复任务：`task pause` / `task resume`。
-2. **分歧与冲突**：运行 `conflict list` 与 `conflict show <id>` 核对版本证据；研究判断取舍与正式合并必须由用户确认。
-3. **审阅按需处理**：仅在出现硬完整性问题或显式修订待审阅时，用 `review list` / `review show <object>` 查看变化并在 `report` 或 `end --compact` 提交。
+1. **汇总与续办**：`status --all` / `workflow list` 查看活跃工作区与冲突（查全部历史加 `--full`）；同一工作流续办用 `start --workflow <workflow_id> --scope "..." --compact`，暂停/恢复用 `task pause` / `task resume`。
+2. **分歧确认**：用 `conflict list` 与 `conflict show <id>` 核对版本证据；判断取舍与正式合并须用户确认。
 """
 
 

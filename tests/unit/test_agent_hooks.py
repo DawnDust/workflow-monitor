@@ -139,6 +139,34 @@ class AgentHooksTests(unittest.TestCase):
         )
         self.assertEqual(normal, {"decision": "ask"})
 
+        sqlite_suffix_readonly = handle_hook_payload(
+            {
+                "hookEventName": "PreToolUse",
+                "cwd": str(self.root),
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "py -3.12 -c \"print('.project_hooks/maintenance.sqlite3')\""},
+                },
+            },
+            project_finder=lambda _path: self.root,
+            context_loader=lambda _path: "",
+        )
+        self.assertEqual(sqlite_suffix_readonly, {"decision": "ask"})
+
+        sqlite_cli_deny = handle_hook_payload(
+            {
+                "hookEventName": "PreToolUse",
+                "cwd": str(self.root),
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "sqlite3 .project_hooks/maintenance.sqlite3 \"DELETE FROM events;\""},
+                },
+            },
+            project_finder=lambda _path: self.root,
+            context_loader=lambda _path: "",
+        )
+        self.assertEqual(sqlite_cli_deny["decision"], "deny")
+
     def test_pre_tool_use_outside_project_and_malformed_return_ask(self) -> None:
         outside = handle_hook_payload(
             {
@@ -237,6 +265,20 @@ class AgentHooksTests(unittest.TestCase):
             "toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}},
         }))
         self.assertEqual(normal_cmd, {"decision": "ask"})
+
+        sqlite_suffix_ps1 = run_ps1(json.dumps({
+            "hookEventName": "PreToolUse",
+            "cwd": str(self.root),
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "py -3.12 -c \"print('.project_hooks/maintenance.sqlite3')\""}},
+        }))
+        self.assertEqual(sqlite_suffix_ps1, {"decision": "ask"})
+
+        sqlite_cli_ps1 = run_ps1(json.dumps({
+            "hookEventName": "PreToolUse",
+            "cwd": str(self.root),
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "sqlite3 .project_hooks/maintenance.sqlite3 \"DELETE FROM events;\""}},
+        }))
+        self.assertEqual(sqlite_cli_ps1["decision"], "deny")
 
         outside_project = run_ps1(json.dumps({
             "hookEventName": "PreToolUse",

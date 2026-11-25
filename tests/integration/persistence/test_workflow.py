@@ -2424,6 +2424,27 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         self.assertNotIn(".coverage", result["git"]["paths"])
         self.assertFalse(self.git("cat-file", "-e", "HEAD:tracked.txt", check=False).returncode == 0)
 
+    def test_small_exploration_auto_commits_by_default_unless_never(self) -> None:
+        started = json.loads(self.hooks(
+            "start", "--scope", "small exploration auto commit", "--track", "experiment",
+            "--topic", "small-autocommit", "--compact",
+        ).stdout)
+        self.assertEqual(started["track"], "experiment")
+        (self.root / "exp_artifact.txt").write_text("experiment output\n", encoding="utf-8")
+        ended = json.loads(self.hooks("end", "--compact").stdout)
+        self.assertEqual(ended["git"]["status"], "committed")
+        self.assertIn("exp_artifact.txt", ended["git"]["paths"])
+        self.assertEqual(self.git("status", "--porcelain=v1").stdout, "")
+
+        # Explicit --git-commit never still skips auto-commit on exploration tasks.
+        self.hooks(
+            "start", "--scope", "manual exploration commit", "--track", "experiment",
+            "--topic", "small-autocommit", "--git-commit", "never", "--compact",
+        )
+        (self.root / "exp_manual.txt").write_text("manual output\n", encoding="utf-8")
+        ended_never = json.loads(self.hooks("end", "--compact").stdout)
+        self.assertEqual(ended_never["git"]["status"], "not-requested")
+
     def test_dashboard_cli_is_removed(self) -> None:
         result = self.hooks("dashboard", check=False)
         self.assertNotEqual(result.returncode, 0)
