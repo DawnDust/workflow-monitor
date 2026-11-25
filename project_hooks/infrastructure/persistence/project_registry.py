@@ -244,6 +244,13 @@ class ProjectRegistry:
                 "UPDATE workflows SET status=?,closure_json=?,archive_branch=? WHERE workflow_id=?",
                 (status, canonical_json(closure), archive_branch, workflow_id))
 
+    def archive_legacy_workflow(self, workflow_id: str) -> None:
+        with self.transaction() as connection:
+            connection.execute(
+                "UPDATE workflows SET status='archived' WHERE workflow_id=? AND status='open' AND path IS NULL",
+                (workflow_id,),
+            )
+
     def events(self):
         with self.read() as connection:
             return [json.loads(row[0]) for row in connection.execute("SELECT event_json FROM audit ORDER BY sequence")]

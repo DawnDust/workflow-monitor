@@ -7,7 +7,8 @@ from ..config_paths import resolve_config_path
 from ..git import client as git
 from ..git.worktrees import repository_context
 from ..persistence.project_registry import registry_for
-from .workflow_views import project_snapshot
+from ..persistence.store import load_events
+from .workflow_views import _branch_ref_exists, _main_journal_events, primary_root, project_snapshot
 
 
 DASHBOARD_VIEWS = frozenset({"overview", "workflow", "workspaces", "search", "resources", "research-stages", "settings"})
@@ -202,10 +203,51 @@ class DashboardViews:
                 })
         return hard_issues
 
+    def _recorded_validated_attempts(self, overview):
+        events = list(overview.get("events") or [])
+        if (self.root / ".git").exists():
+            try:
+                events.extend(_main_journal_events(primary_root(self.root)))
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                pass
+        elif getattr(self.model, "journal_path", None) and self.model.journal_path.is_file():
+            try:
+                events.extend(load_events(self.model.journal_path))
+            except (OSError, RuntimeError, ValueError):
+                pass
+        attempt_ids = set()
+        branches = set()
+        for event in events:
+            if event.get("event_type") != "exploration.recorded":
+                continue
+            payload = event.get("payload") or {}
+            if payload.get("result") != "validated":
+                continue
+            if payload.get("attempt_id"):
+                attempt_ids.add(payload["attempt_id"])
+            branch = payload.get("branch") or event.get("branch")
+            if branch:
+                branches.add(branch)
+        return attempt_ids, branches
+
     def _pending_decisions(self, overview, workflows, monitor_active):
         context = overview.get("context") or {}
         archived_branches = {wf.get("branch") for wf in workflows if wf.get("status") == "archived" and wf.get("branch")}
         archived_ids = {wf.get("workflow_id") for wf in workflows if wf.get("status") == "archived" and wf.get("workflow_id")}
+        recorded_ids, recorded_branches = self._recorded_validated_attempts(overview)
+        branch_exists_cache = {}
+
+        def branch_exists(name):
+            if not name:
+                return False
+            if name not in branch_exists_cache:
+                branch_exists_cache[name] = (
+                    _branch_ref_exists(primary_root(self.root), name)
+                    if (self.root / ".git").exists()
+                    else False
+                )
+            return branch_exists_cache[name]
+
         pending = []
         seen_branches = set()
         attempts = overview.get("attempts") if overview.get("attempts") is not None else (context.get("attempts") or [])
@@ -216,6 +258,8 @@ class DashboardViews:
             attempt_id = attempt.get("attempt_id")
             if (attempt.get("archive_branch") or branch.startswith("archive/")
                     or branch in archived_branches or (attempt_id and attempt_id in archived_ids)):
+                continue
+            if ((attempt_id and attempt_id in recorded_ids) or (branch and branch in recorded_branches)) and not branch_exists(branch):
                 continue
             if branch:
                 seen_branches.add(branch)
@@ -233,7 +277,10 @@ class DashboardViews:
             branch = str(wf.get("branch") or "")
             if not branch or branch.startswith("archive/") or branch in seen_branches:
                 continue
-            reg_attempt = attempt_states.get(wf.get("workflow_id") or "")
+            wf_id = wf.get("workflow_id") or ""
+            if (wf_id in recorded_ids or branch in recorded_branches) and not branch_exists(branch):
+                continue
+            reg_attempt = attempt_states.get(wf_id)
             is_validated = (
                 bool(reg_attempt and reg_attempt.get("state") == "validated" and not reg_attempt.get("archive_branch"))
                 or wf.get("state") == "validated"
@@ -280,6 +327,19 @@ class DashboardViews:
         workflows = (monitor.get("workflows") or []) if monitor_active else []
         if monitor_active:
             hard_issues.extend(self._workspace_hard_issues(monitor))
+            open_wfs = [wf for wf in workflows if wf.get("status") != "archived"]
+            overview["workspace_summary"] = {
+                "open_count": len(open_wfs),
+                "active_task_count": sum(
+                    1 for wf in open_wfs
+                    if wf.get("current_status") in {"starting", "active", "finishing", "paused", "blocked"}
+                ),
+            }
+        else:
+            overview["workspace_summary"] = {
+                "open_count": 1,
+                "active_task_count": 1 if context.get("active_task") else 0,
+            }
         return {
             "hard_issues": hard_issues,
             "pending_decisions": self._pending_decisions(overview, workflows, monitor_active),
@@ -303,6 +363,16 @@ class DashboardViews:
             path = Path(item["path"]) if item.get("path") else None
             branch = item.get("archive_branch") or item["branch"]
             archived = item["status"] == "archived"
+            if (
+                not archived
+                and item["workflow_id"] != "main"
+                and item["status"] == "open"
+                and path is None
+                and active is None
+                and not _branch_ref_exists(self.root, branch)
+            ):
+                archived = True
+            status = "archived" if archived else item["status"]
             issues = [] if archived else list(last.get("issues", []))
             dirty = None if archived else last.get("dirty")
             if not archived and path and not last.get("workspace"):
@@ -328,7 +398,7 @@ class DashboardViews:
             summaries.append({
                 "workflow_id": item["workflow_id"], "topic": item.get("topic"), "track": item["track"],
                 "branch": branch, "path": item.get("path"),
-                "status": item["status"], "current_status": active["status"] if active else None,
+                "status": status, "current_status": active["status"] if active else None,
                 "task_id": active["task_id"] if active else None,
                 "current_step": current_step,
                 "has_completed": has_completed,

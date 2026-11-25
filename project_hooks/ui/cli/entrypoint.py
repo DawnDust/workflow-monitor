@@ -49,8 +49,6 @@ def main(argv: list[str] | None = None) -> int:
             return multi_worktree.merge_driver_main([args.base, args.ours, args.theirs])
         if args.command == "update" and args.from_exe and args.manifest_url:
             raise WorkflowError("--from-exe 不能与远程版本选择参数 --manifest-url 同时使用")
-        if args.command == "end" and not args.check_only and (not args.result or not args.note):
-            raise WorkflowError("结束任务必须填写 --result 和 --note；只检查使用 end --check-only")
         if args.command == "build-notes":
             notes = read_build_notes()
             print(notes["markdown"] if args.format == "markdown" else json.dumps(notes, ensure_ascii=False, indent=2))
@@ -68,7 +66,10 @@ def main(argv: list[str] | None = None) -> int:
             if args.command == "start":
                 launched = multi_worktree.start(root, args, expanded_args)
                 if launched is not None:
-                    print(json.dumps(launched, ensure_ascii=False, indent=2))
+                    if getattr(args, "compact", False):
+                        print(json.dumps(compact_result(launched), ensure_ascii=False, separators=(",", ":")))
+                    else:
+                        print(json.dumps(launched, ensure_ascii=False, indent=2))
                     return 0
             shared_action = cli_shared_action(args)
             if command_requires_project_lock(args):
@@ -186,13 +187,15 @@ def main(argv: list[str] | None = None) -> int:
         else: output = finish_task(args)
         if args.command == "start" and isinstance(output, dict):
             review_summary = context_data().get("review_summary") or {}
-            if review_summary.get("pending_count"):
+            if review_summary.get("hard_issue_count"):
                 output["review_summary"] = review_summary
         if getattr(args, "compact", False) and isinstance(output, dict) and not getattr(args, "check_only", False):
             output = compact_result(output, task_id=receipt_task_id)
             if getattr(args, "next", None) and "next_actions" not in output:
                 output["next_actions"] = args.next
         if isinstance(output, str): print(output, end="")
+        elif getattr(args, "compact", False):
+            print(json.dumps(output, ensure_ascii=False, separators=(",", ":")))
         else: print(json.dumps(output, ensure_ascii=False, indent=2))
         return 0
     except Exception as exc:
@@ -236,7 +239,7 @@ def main(argv: list[str] | None = None) -> int:
             from .failure_output import failure_result
             from . import commands as runtime
             print(json.dumps(failure_result(runtime, exc, locals().get("record"), root, before_events),
-                             ensure_ascii=False, indent=2), file=os.sys.stderr)
+                             ensure_ascii=False, separators=(",", ":")), file=os.sys.stderr)
         else:
             print(message, file=os.sys.stderr)
         return 1

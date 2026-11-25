@@ -189,6 +189,34 @@ def close_workflow(root, workflow_id, *, cleanup=False, confirmed=False):
         return apply_closure(root, registry, plan)
 
 
+def _branch_ref_exists(root, branch):
+    if not branch:
+        return False
+    return any(
+        git.run(root, ["show-ref", "--verify", "--quiet", ref], check=False).returncode == 0
+        for ref in (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}")
+    )
+
+
+def _main_journal_events(root):
+    relative = service.settings(root)["maintenance_store"]["journal"]
+    if (git.current_branch(root) or "main") == "main" and (root / relative).is_file():
+        return load_events(root / relative)
+    result = git.run(root, ["show", f"refs/heads/main:{relative}"], check=False)
+    if result.returncode != 0:
+        return []
+    return [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+
+
+def _merged_in_main_journal(root, workflow_id):
+    return any(
+        event["event_type"] == "exploration.recorded"
+        and event["payload"].get("attempt_id") == workflow_id
+        and event["payload"].get("result") == "validated"
+        for event in _main_journal_events(root)
+    )
+
+
 def closure_preview(root, registry, workflow_id, cleanup):
     row = registry.workflow(workflow_id) if registry else None
     if not row or workflow_id == "main":
@@ -206,17 +234,43 @@ def closure_preview(root, registry, workflow_id, cleanup):
     if tip.returncode and row["status"] == "closing":
         ref = target
         tip = git.run(root, ["rev-parse", "--verify", f"refs/heads/{ref}"], check=False)
-    if tip.returncode:
-        blockers.append("缺少可保存的分支提交")
-    integration = None
     events = branch_events(root, {**row, "archive_branch": ref if ref != branch else None})
     verdict = next((event["payload"].get("state") for event in reversed(events)
                     if event["event_type"] == "attempt.state_changed" and event["payload"].get("attempt_id") == workflow_id), None)
+    if verdict is None and tip.returncode != 0 and path is None:
+        for fallback in (registry.events(), _main_journal_events(root)):
+            verdict = next((event["payload"].get("state") for event in reversed(fallback)
+                            if event["event_type"] == "attempt.state_changed" and event["payload"].get("attempt_id") == workflow_id), None)
+            if verdict is not None:
+                break
+    integration = None
+    commit = tip.stdout.strip() if tip.returncode == 0 else ""
+    branchless_closure = False
     if row["status"] in {"closing", "archived"} and row.get("closure_json"):
         previous = json.loads(row["closure_json"])
         integration, verdict = previous.get("integration"), previous.get("verdict")
-        if previous["commit"] != tip.stdout.strip():
+        if previous["commit"] == "" and previous.get("archive_branch") is None and tip.returncode != 0:
+            target = None
+            branchless_closure = True
+        elif tip.returncode != 0:
+            blockers.append("缺少可保存的分支提交")
+        elif previous["commit"] != commit:
             blockers.append("分支提交在收尾过程中发生变化")
+    elif tip.returncode != 0:
+        if path is None and not blockers and not _branch_ref_exists(root, ref) and _merged_in_main_journal(root, workflow_id):
+            verdict = "validated"
+            integration = {"state": "merged", "evidence": "journal"}
+            commit = ""
+            target = None
+            branchless_closure = True
+        elif path is None and not blockers and verdict in {"negative", "inconclusive", "paused"}:
+            commit = ""
+            target = None
+            branchless_closure = True
+        else:
+            blockers.append("缺少可保存的分支提交")
+            if verdict not in {"negative", "inconclusive", "paused"} and row["status"] != "archived":
+                blockers.append("请先结束任务并保存探索结论")
     elif verdict == "validated" and tip.returncode == 0:
         from .multi_worktree import assert_integratable
         try:
@@ -232,7 +286,7 @@ def closure_preview(root, registry, workflow_id, cleanup):
             blockers.append("主线尚无完整集成证据")
     elif verdict not in {"negative", "inconclusive", "paused"} and row["status"] != "archived":
         blockers.append("请先结束任务并保存探索结论")
-    if row["status"] == "open" and target != ref and git.run(root, ["show-ref", "--verify", "--quiet", "refs/heads/" + target], check=False).returncode == 0:
+    if not branchless_closure and row["status"] == "open" and target and target != ref and git.run(root, ["show-ref", "--verify", "--quiet", "refs/heads/" + target], check=False).returncode == 0:
         blockers.append("归档分支名已存在")
     ignored, changes = [], []
     if path and path.is_dir():
@@ -247,7 +301,7 @@ def closure_preview(root, registry, workflow_id, cleanup):
     elif path and row["status"] == "open":
         blockers.append("工作区位置失效")
     return {"workflow_id": workflow_id, "branch": ref, "archive_branch": target, "worktree": str(path) if path else None,
-            "commit": tip.stdout.strip(), "cleanup": cleanup, "verdict": verdict, "integration": integration,
+            "commit": commit, "cleanup": cleanup, "verdict": verdict, "integration": integration,
             "uncommitted": changes, "ignored": ignored, "blockers": blockers, "confirmation_required": True}
 
 
@@ -263,19 +317,22 @@ def apply_closure(root, registry, plan):
     if cleanup and path and path.is_dir():
         git.run(root, ["worktree", "remove", str(path)])
         registry.set_workflow_location(workflow_id, None, None)
-    if plan["branch"] != plan["archive_branch"]:
+    branchless = plan["commit"] == "" and plan["archive_branch"] is None
+    if not branchless and plan["branch"] != plan["archive_branch"]:
         if path and path.is_dir():
             git.run(path, ["branch", "-m", plan["archive_branch"]])
         else:
             git.run(root, ["branch", "-m", plan["branch"], plan["archive_branch"]])
     if row["status"] != "archived":
-        event = new_event("attempt.archived", branch=row["branch"], task_id=None,
-                          payload={"attempt_id": workflow_id, "archive_branch": plan["archive_branch"],
-                                   "commit": plan["commit"], "integration": plan["integration"]},
-                          timezone=service.settings(root)["timezone"],
-                          event_id="workflow-close-" + workflow_id + "-" + plan["commit"])
-        if not any(previous["event_id"] == event["event_id"] for previous in registry.events()):
-            registry.record_events(root, [event])
+        if not branchless:
+            event = new_event("attempt.archived", branch=row["branch"], task_id=None,
+                              payload={"attempt_id": workflow_id, "archive_branch": plan["archive_branch"],
+                                       "commit": plan["commit"], "integration": plan["integration"]},
+                              timezone=service.settings(root)["timezone"],
+                              event_id="workflow-close-" + workflow_id + "-" + plan["commit"])
+            if not any(previous["event_id"] == event["event_id"] for previous in registry.events()):
+                registry.record_events(root, [event])
         registry.set_closure(workflow_id, "archived", plan, plan["archive_branch"])
-        sync_registry_events(registry)
+        if not branchless:
+            sync_registry_events(registry)
     return {**plan, "status": "archived", "removed": bool(cleanup and path and not path.exists())}

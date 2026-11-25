@@ -55,7 +55,10 @@ def report(c, args):
     if not fields and not evidence and next_steps is None and not stage and not reviews and not references:
         if prior and prior["payload"].get("workspace_fingerprint") == fingerprint:
             return {"task_id": record["task_id"], "result": "unchanged", "changed_count": 0}
-        raise c.WorkflowError("report 需要实际进展；请填写 current_step 或科研记录")
+        if getattr(args, "verify", None):
+            fields["current_step"] = "运行快速验证"
+        else:
+            raise c.WorkflowError("report 需要实际进展；请填写 current_step 或科研记录")
     if stage:
         if not isinstance(stage, dict):
             raise c.WorkflowError("stage_update 必须是对象")

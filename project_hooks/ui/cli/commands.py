@@ -149,8 +149,8 @@ usage: workflow-monitor [-h] [--help-all] [--project PATH] {context,start,report
 
 AI 常用:
   context --view brief --format markdown
-  start --kind code --scope "目标" --acceptance "验收" --compact
-  end --result completed --note "结果" --current-step "完成步骤" --compact
+  start --scope "目标" --compact
+  end --compact
   start/end 的任务 ID 可省略；完整输出和显式 ID 保持兼容。
 
 首次使用:
@@ -940,19 +940,6 @@ def start_task(args: argparse.Namespace) -> dict:
             connection.close()
     if stage_choice != "new" and (new_stage is not None or previous_stage is not None):
         raise WorkflowError("new_stage/previous_stage 只能与 --stage new 使用")
-    if planned_exploration and not linked_stage and not args.without_stage_reason:
-        topic = requested_topic or classification.get("topic") or "research-stage"
-        draft = {
-            "stage_id": topic,
-            "title": topic.replace("-", " "),
-            "goal": args.scope,
-            "acceptance": args.acceptance,
-        }
-        raise WorkflowError(
-            "PH-S120 needs_input：探索任务需要活动研究篇章；尚未创建分支或事件。\n"
-            f"研究篇章草案：{json.dumps(draft, ensure_ascii=False)}\n"
-            "请使用 --stage new --new-stage 填写篇章，或 --stage none --without-stage-reason <理由>。"
-        )
     check_repository(raise_on_error=True, include_catalog_consistency=False)
     connection = database()
     try:
@@ -1000,12 +987,14 @@ def start_task(args: argparse.Namespace) -> dict:
     else:
         raise WorkflowError(f"不支持在分支 {original_branch} 启动任务")
     branch = current_branch()
+    kind = getattr(args, "kind", None) or "code"
+    acceptance = [item for item in (getattr(args, "acceptance", None) or []) if item is not None]
     record = {
         "version": 2,
         "task_id": args.task_id,
         "started_at": timestamp(),
-        "declaration": {"kind": args.kind, "scope": args.scope, "out_of_scope": args.out_of_scope,
-                        "acceptance": args.acceptance, "task_size": args.task_size, "git_commit": args.git_commit,
+        "declaration": {"kind": kind, "scope": args.scope, "out_of_scope": args.out_of_scope,
+                        "acceptance": acceptance, "task_size": args.task_size, "git_commit": args.git_commit,
                         "verification_profile": args.verification_profile,
                         "depends_on": depends_on, "deliverable": deliverable},
         "resource_baseline": resource_baseline,
@@ -1674,25 +1663,38 @@ def finish_task(args: argparse.Namespace) -> dict:
         clear_test_receipts(ROOT, args.task_id)
         delete_active(args.task_id)
         return report
-    if not getattr(args, "result", None) or not getattr(args, "note", None):
-        raise WorkflowError("结束任务必须填写 --result 和 --note；只检查使用 end --check-only")
-    if args.result == "blocked" and (not getattr(args, "blocker", None) or not args.evidence or not args.next):
-        raise WorkflowError("blocked 必须填写 --blocker 原因、--evidence 阻塞证据和 --next 恢复条件")
+    args.result = getattr(args, "result", None) or "completed"
+    previous_step = next((e["payload"]["current_step"] for e in reversed(load_events(journal_path()))
+                          if e.get("task_id") == record["task_id"] and e["event_type"] == "task.checkpointed"
+                          and "current_step" in e["payload"]), None)
+    if not getattr(args, "note", None):
+        args.note = getattr(args, "current_step", None) or getattr(args, "status", None) or previous_step or "已完成"
+    if args.result == "blocked" and (not getattr(args, "blocker", None) or not getattr(args, "next", None)):
+        raise WorkflowError("blocked 必须填写 --blocker 原因和 --next 恢复条件")
     from . import commands as runtime
     from .reporting import report
     from ...infrastructure.system.automatic_verification import run_missing
     if not getattr(args, "current_step", None) and "current_step" not in (getattr(args, "clear", None) or []):
-        previous_step = next((e["payload"]["current_step"] for e in reversed(load_events(journal_path()))
-                              if e.get("task_id") == record["task_id"] and e["event_type"] == "task.checkpointed"
-                              and "current_step" in e["payload"]), None)
         args.current_step = getattr(args, "status", None) or previous_step or args.note
     report(runtime, args)
     # The report owns the final checkpoint, so finish must not write it again.
     record = read_active()
     stage_error = None
-    if registry_for(ROOT) and (args.result == "blocked" or args.attempt_state == "paused"):
-        return multi_worktree.change_lifecycle(ROOT, record["task_id"], "blocked" if args.result == "blocked" else "paused",
-                    reason=args.blocker or args.note, evidence=args.evidence, next_steps=args.next)
+    if registry_for(ROOT) and (args.result == "blocked" or getattr(args, "attempt_state", None) == "paused"):
+        attempt = get_attempt(branch) if record["git"]["track"] != "stable" else None
+        pause_next = getattr(args, "next", None) or (
+            [getattr(args, "next_step", None) or attempt["next_step"]]
+            if (getattr(args, "next_step", None) or (attempt and attempt.get("next_step")))
+            else None
+        )
+        return multi_worktree.change_lifecycle(
+            ROOT,
+            record["task_id"],
+            "blocked" if args.result == "blocked" else "paused",
+            reason=getattr(args, "blocker", None) or getattr(args, "progress", None) or args.note,
+            evidence=getattr(args, "evidence", None),
+            next_steps=pause_next,
+        )
     try:
         checked_review = stage_review(record, args.stage_review)["result"]
     except WorkflowError as exc:
@@ -1701,17 +1703,21 @@ def finish_task(args: argparse.Namespace) -> dict:
     inspection = task_finish_preflight(record, stage_review_result=checked_review, result=args.result)
     non_test = [item for item in inspection["blockers"] if not item["code"].startswith("VERIFICATION_")]
     attempt = get_attempt(branch) if record["git"]["track"] != "stable" else None
+    effective_attempt_state = getattr(args, "attempt_state", None)
+    if attempt and not effective_attempt_state:
+        if args.result == "completed":
+            effective_attempt_state = "validated"
+        elif args.result in {"failed", "indeterminate"}:
+            effective_attempt_state = "inconclusive"
     if attempt:
-        if not args.attempt_state:
+        if not effective_attempt_state and args.result != "blocked":
             non_test.append({"message": "探索任务结束必须填写 attempt_state"})
-        elif args.attempt_state in {"validated", "negative", "inconclusive"}:
-            required = ("hypothesis", "evidence", "conclusion") if args.attempt_state == "validated" else ("evidence", "conclusion")
-            missing = [name for name in required if not attempt.get(name)]
-            if missing:
-                non_test.append({"message": "科研结论缺少：" + ", ".join(missing)})
-        elif args.attempt_state == "paused" and (not attempt.get("progress") or not attempt.get("next_step")):
-            non_test.append({"message": "暂停需要 progress 说明原因及 next_step 恢复条件"})
-    elif args.attempt_state:
+        elif effective_attempt_state == "paused":
+            has_progress = bool(attempt.get("progress") or getattr(args, "progress", None) or getattr(args, "note", None))
+            has_next = bool(attempt.get("next_step") or getattr(args, "next_step", None) or getattr(args, "next", None))
+            if not has_progress or not has_next:
+                non_test.append({"message": "暂停需要 progress/note 说明原因及 next_step/next 恢复条件"})
+    elif effective_attempt_state:
         non_test.append({"message": "stable 任务不能使用 --attempt-state"})
     if args.main_goal is not None and args.main_goal != inspection["inferred"]["main_goal"]:
         non_test.append({"message": "--main-goal 与项目事件推导值冲突"})
@@ -1759,20 +1765,19 @@ def finish_task(args: argparse.Namespace) -> dict:
     paths = changed(record["baseline"], snapshot())
     verification = preflight["verification"]
     if attempt:
-        if not args.attempt_state:
-            raise WorkflowError("探索任务结束时必须显式使用 --attempt-state")
-        if args.attempt_state == "validated" and (not attempt["hypothesis"] or not attempt["evidence"] or not attempt["conclusion"]):
-            raise WorkflowError("validated 尝试必须填写 hypothesis、evidence 和 conclusion")
-        archive = f"archive/{branch}" if args.attempt_state in {"negative", "inconclusive", "paused"} else None
-        events.append(emit("attempt.state_changed", branch=branch, task_id=args.task_id, payload={
-            "attempt_id": attempt["attempt_id"], "state": args.attempt_state, "archive_branch": archive,
-        }))
-        if args.attempt_state == "validated":
-            events.append(emit("exploration.recorded", branch=branch, task_id=args.task_id, payload={
-                "exploration_id": branch, "attempt_id": attempt["attempt_id"],
-                "branch": branch, "result": "validated", "disposition_ref": "pending PR",
+        if effective_attempt_state:
+            archive = f"archive/{branch}" if effective_attempt_state in {"negative", "inconclusive", "paused"} else None
+            events.append(emit("attempt.state_changed", branch=branch, task_id=args.task_id, payload={
+                "attempt_id": attempt["attempt_id"], "state": effective_attempt_state, "archive_branch": archive,
             }))
-    elif args.attempt_state:
+            if effective_attempt_state == "validated":
+                events.append(emit("exploration.recorded", branch=branch, task_id=args.task_id, payload={
+                    "exploration_id": branch, "attempt_id": attempt["attempt_id"],
+                    "branch": branch, "result": "validated", "disposition_ref": "pending PR",
+                }))
+        elif args.result != "blocked":
+            raise WorkflowError("探索任务结束时必须显式使用 --attempt-state")
+    elif effective_attempt_state:
         raise WorkflowError("stable 任务不能使用 --attempt-state")
     evidence = "; ".join(args.evidence or [])
     events.append(emit("task.finished", branch=branch, task_id=args.task_id, payload={
@@ -1818,7 +1823,7 @@ def finish_task(args: argparse.Namespace) -> dict:
         "result": args.result,
         "main_goal": inferred["main_goal"],
         "note": args.note,
-        "attempt_state": args.attempt_state,
+        "attempt_state": effective_attempt_state,
         "verification": verification["accepted"], "stage_review": review,
         "pending_resources": preflight["pending_resources"],
         "verification_problems": verification["problems"],
@@ -1920,8 +1925,8 @@ def prepare_pr() -> dict:
     attempt = get_attempt(branch)
     if classify_branch(branch)["kind"] != "exploration" or not attempt:
         raise WorkflowError("prepare-pr 只能在有效探索分支运行")
-    if attempt["state"] != "validated" or not all((attempt["hypothesis"], attempt["evidence"], attempt["conclusion"])):
-        raise WorkflowError("只有证据完整的 validated 尝试可以准备 PR")
+    if attempt["state"] != "validated":
+        raise WorkflowError("只有 validated 尝试可以准备 PR")
     if not has_finished_receipt(branch, "validated"):
         raise WorkflowError("缺少 validated 生命周期回执")
     assert_main_matches_origin()
@@ -1929,7 +1934,8 @@ def prepare_pr() -> dict:
     if run_git(["merge-base", "--is-ancestor", default, "HEAD"], check=False).returncode != 0:
         raise WorkflowError(f"探索分支未基于最新 {default}")
     summary = attempt_pr_summary(attempt)
-    body = (f"## Summary\n\n{summary}\n\n## Evidence\n\n" + "\n".join(f"- {item}" for item in attempt["evidence"]) +
+    evidence_lines = "\n".join(f"- {item}" for item in (attempt.get("evidence") or []) if item) or "- （无额外书面证据）"
+    body = (f"## Summary\n\n{summary}\n\n## Evidence\n\n{evidence_lines}"
             "\n\n## Integration\n\n- [ ] User explicitly confirmed merge\n- Merge method: Squash\n")
     return {"ready": True, "branch": branch, "base": default, "merge_method": "squash_pr",
             "requires_user_confirmation": True, "pr": {"title": f"[{attempt['track']}] {attempt['topic']}", "body": body},
@@ -2681,8 +2687,8 @@ def dashboard_execute_action(
         requested_task_id = values.pop("_task_id", None)
         arguments = _action_namespace(
             values,
-            task_id=requested_task_id or _next_dashboard_task_id(), out_of_scope=None, topic=None,
-            task_size="small", git_commit="auto", track=None,
+            task_id=requested_task_id or _next_dashboard_task_id(), kind="code", acceptance=None,
+            out_of_scope=None, topic=None, task_size="small", git_commit="auto", track=None,
             verification_profile="auto", without_stage_reason=None,
         )
         registry = registry_for(ROOT)
@@ -2714,11 +2720,13 @@ def dashboard_execute_action(
         requested_task_id = values.pop("_task_id", None)
         return finish_task(_action_namespace(
             values,
-            task_id=requested_task_id or record["task_id"], evidence=None, commit_message=None,
-            methods_action=None, main_goal=None,
-            attempt_state=None, goal=None, judgment=None, breakpoint=None,
-            blocker=None, current_step=None, status=None, main_goal_version=None, next=None,
-            stage_review=None,
+            task_id=requested_task_id or record["task_id"], result=None, note=None,
+            depends_on=None, deliverable=None, evidence=None, commit_message=None,
+            methods_action=None, main_goal=None, attempt_state=None,
+            goal=None, judgment=None, breakpoint=None, blocker=None,
+            current_step=None, status=None, main_goal_version=None, next=None,
+            stage_review=None, hypothesis=None, progress=None, conclusion=None,
+            clear=None, stage_update=None, reviews=None,
         ))
     if action_id == "task.recover":
         return task_recover(_action_namespace({}, skip_auto_commit=False, reason=None))

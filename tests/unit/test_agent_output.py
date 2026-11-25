@@ -113,3 +113,15 @@ class AgentOutputTests(unittest.TestCase):
                 brief = brief_context(source)
                 self.assertLessEqual(len(markdown_view(brief, view="brief")), len(markdown_context(source)) * .4)
                 self.assertLessEqual(len(json.dumps(brief, ensure_ascii=False)), len(json.dumps(source, ensure_ascii=False)) * .2)
+
+    def test_phase4_brief_and_compact_trimming(self):
+        idle = context_fixture(False)
+        idle["git_state"].update(ahead=0, behind=0)
+        brief = brief_context(idle)
+        self.assertNotIn("schema_version", brief["contract"])
+        self.assertNotIn("ahead", brief["git"])
+        self.assertNotIn("behind", brief["git"])
+        self.assertNotIn("gate", brief)
+
+        compact = compact_result({"task_id": "t-1", "result": "success", "warnings": [], "blocker": None, "next": ["run"]})
+        self.assertEqual(compact, {"task_id": "t-1", "result": "success", "next": ["run"]})

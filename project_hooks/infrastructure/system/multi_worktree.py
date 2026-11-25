@@ -166,6 +166,11 @@ def register_legacy_workflows(registry, primary, trees):
                                    track=payload["track"], topic=payload["topic"], path=path,
                                    worktree_id=repository_context(path).worktree_id if path and path.is_dir() else None,
                                    base_commit=payload.get("base_commit"), archive_branch=archive)
+        if archive is None and path is None and not any(
+            git.run(primary, ["show-ref", "--verify", "--quiet", ref], check=False).returncode == 0
+            for ref in (f"refs/heads/{event['branch']}", f"refs/remotes/origin/{event['branch']}")
+        ):
+            registry.archive_legacy_workflow(payload["attempt_id"])
     known = {item["branch"] for item in registry.workflows()}
     for branch, path in by_branch.items():
         classification = classify_branch(branch, policy)
@@ -388,10 +393,7 @@ def validate_exploration_start(root, args, base, *, working_tree=False):
             raise RegistryError("新篇章需要 title、goal 和 acceptance 列表")
         if active and not (isinstance(getattr(args, "previous_stage", None), dict) and args.previous_stage.get("status") == "paused" and args.previous_stage.get("reason")):
             raise RegistryError("基线存在活动篇章，创建新篇章前需要明确暂停原因")
-    elif choice == "none" or (choice == "auto" and not active):
-        if not getattr(args, "without_stage_reason", None):
-            raise RegistryError("探索需要已提交的活动篇章，或 --stage new，或 --stage none --without-stage-reason")
-    elif choice != "auto" and not any(item["stage_id"] == choice for item in active):
+    elif choice not in {"auto", "none"} and not any(item["stage_id"] == choice for item in active):
         raise RegistryError("指定篇章在已提交基线中不存在或未激活")
 
 

@@ -35,10 +35,19 @@ def verification_view(context: dict) -> dict:
 
 def brief_context(context: dict) -> dict:
     active = context.get("active_task")
+    git = pick(context.get("git_state") or {}, ("relation", "upstream_ref", "ahead", "behind", "error"))
+    if (
+        git.get("relation") == "synced"
+        and not git.get("error")
+        and (git.get("ahead") or 0) == 0
+        and (git.get("behind") or 0) == 0
+    ):
+        git.pop("ahead", None)
+        git.pop("behind", None)
     result = {
-        "contract": context.get("contract") or {},
+        "contract": pick(context.get("contract") or {}, ("application_version", "core_read_order")),
         "branch": context.get("branch"),
-        "git": pick(context.get("git_state") or {}, ("relation", "upstream_ref", "ahead", "behind", "error")),
+        "git": git,
         "task": None,
     }
     if active:
@@ -58,7 +67,16 @@ def brief_context(context: dict) -> dict:
     stage = context.get("current_stage")
     if stage:
         result["stage"] = pick(stage, ("stage_id", "title", "status", "goal", "blocker", "pause"))
-    result["gate"] = verification_view(context)
+    gate = verification_view(context)
+    if not (
+        active is None
+        and gate.get("status") == "not-applicable"
+        and not gate.get("blockers")
+        and not gate.get("problems")
+        and not gate.get("warnings")
+        and not gate.get("next_actions")
+    ):
+        result["gate"] = gate
     warnings = []
     if context.get("stage_version_conflicts"):
         warnings.append({"message": "篇章存在分叉判断", "stage_ids": context["stage_version_conflicts"], "next_action": "stage list --all-branches"})
@@ -115,7 +133,8 @@ def compact_result(output: dict[str, Any], *, task_id: str | None = None) -> dic
         "worktree", "base_commit", "next", "sync_failures",
         "workflow_id", "entrypoint",
     ))
-    result.setdefault("task_id", task_id)
+    if result.get("task_id") is None and task_id is not None:
+        result["task_id"] = task_id
     result.setdefault("result", "success")
     if "current_step" in output:
         result["current_step"] = output["current_step"]
@@ -123,4 +142,7 @@ def compact_result(output: dict[str, Any], *, task_id: str | None = None) -> dic
         result["changed_count"] = len(output["changed_paths"])
     if "verification" in output:
         result["verification"] = [pick(item, ("suite", "result", "tests", "failures")) for item in output["verification"]]
-    return result
+    return {
+        key: value for key, value in result.items()
+        if key == "result" or (value is not None and value != [] and value != {})
+    }

@@ -577,6 +577,107 @@ class MultiWorktreeTests(unittest.TestCase):
         self.assertIsNone(beta_wf["current_step"])
         self.assertFalse(beta_wf["has_completed"])
 
+    def test_deleted_branch_merged_legacy_workflow_projection_closure_and_registration(self):
+        from project_hooks.infrastructure.system.multi_worktree import register_legacy_workflows
+        from project_hooks.infrastructure.git.worktrees import list_worktrees
+
+        registry = self.activate()
+        legacy_id = "20261123_dashboard_001"
+        legacy_branch = "experiment/ci-path-equivalence"
+        base_commit = git(self.root, ["rev-parse", "HEAD"]).stdout.strip()
+        legacy_events = [
+            new_event("attempt.started", branch=legacy_branch, task_id="20261123_dashboard_001",
+                      payload={"attempt_id": legacy_id, "track": "experiment", "topic": "ci-path-equivalence",
+                               "base_commit": base_commit, "goal": "Legacy merged experiment",
+                               "acceptance": ["pass"]}, timezone="UTC"),
+            new_event("attempt.state_changed", branch=legacy_branch, task_id="20261123_dashboard_001",
+                      payload={"attempt_id": legacy_id, "state": "validated", "archive_branch": None},
+                      timezone="UTC"),
+            new_event("exploration.recorded", branch=legacy_branch, task_id="20261123_dashboard_001",
+                      payload={"exploration_id": legacy_branch, "attempt_id": legacy_id,
+                               "branch": legacy_branch, "result": "validated",
+                               "disposition_ref": "squashed"}, timezone="UTC"),
+        ]
+        append_events(self.root / "maintenance/events.jsonl", self.root / ".project_hooks", legacy_events)
+        registry.import_events(self.root, legacy_events)
+        with registry.transaction() as conn:
+            conn.execute(
+                "INSERT INTO workflows (workflow_id, branch, track, topic, path, status, archive_branch) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (legacy_id, legacy_branch, "experiment", "ci-path-equivalence", None, "open", None),
+            )
+
+        # Also create an active open exploration so workspace_summary distinguishes real open vs orphaned legacy.
+        alpha = self.start("alpha")
+
+        model = checkout_model(self.root, "main")
+        views = DashboardViews(self.root, model, ProjectSearch(self.root, model), lambda: {})
+
+        ws = views.load("workspaces", force=True)["project_monitor"]["workflows"]
+        by_id = {wf["workflow_id"]: wf for wf in ws}
+        legacy_ws = by_id[legacy_id]
+        self.assertEqual(legacy_ws["status"], "archived")
+        self.assertIsNone(legacy_ws["lifecycle_step"])
+        self.assertEqual(legacy_ws["issues"], [])
+        self.assertIsNone(legacy_ws["dirty"])
+        self.assertIsNone(legacy_ws["current_step"])
+        self.assertFalse(legacy_ws["has_completed"])
+
+        overview = views.load("overview", force=True)
+        self.assertEqual(overview["workspace_summary"], {"open_count": 2, "active_task_count": 1})
+        merge_candidates = [item for item in overview["overview_signals"]["pending_decisions"]
+                            if item["kind"] == "merge_candidate"]
+        self.assertEqual(merge_candidates, [])
+
+        # workflow close --confirmed succeeds without "缺少可保存的分支提交".
+        closed = self.command(self.root, "workflow", "close", legacy_id, "--confirmed")
+        self.assertEqual(closed["status"], "archived")
+        self.assertEqual(closed["commit"], "")
+        self.assertIsNone(closed["archive_branch"])
+        self.assertEqual(closed["verdict"], "validated")
+        self.assertEqual(closed["integration"], {"state": "merged", "evidence": "journal"})
+        self.assertEqual(registry.workflow(legacy_id)["status"], "archived")
+
+        # Overview reload after archive still works cleanly (store.py does not fail on attempt.archived).
+        overview_after = views.load("overview", force=True)
+        self.assertEqual(overview_after["workspace_summary"], {"open_count": 2, "active_task_count": 1})
+
+        # register_legacy_workflows() registers deleted-branch legacy rows as archived directly.
+        with registry.transaction() as conn:
+            conn.execute("DELETE FROM workflows WHERE workflow_id=?", (legacy_id,))
+        register_legacy_workflows(registry, self.root, list_worktrees(self.root))
+        self.assertEqual(registry.workflow(legacy_id)["status"], "archived")
+
+    def test_deleted_branch_safety_preserved_for_unmerged_and_missing_path_workflows(self):
+        registry = self.activate()
+        unmerged_id = "20261123_unmerged_001"
+        unmerged_branch = "experiment/unmerged-deleted"
+        with registry.transaction() as conn:
+            conn.execute(
+                "INSERT INTO workflows (workflow_id, branch, track, topic, path, status, archive_branch) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (unmerged_id, unmerged_branch, "experiment", "unmerged-deleted", None, "open", None),
+            )
+        rejected = self.command(self.root, "workflow", "close", unmerged_id, "--confirmed", success=False)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("缺少可保存的分支提交", rejected.stderr)
+        self.assertEqual(registry.workflow(unmerged_id)["status"], "open")
+
+        missing_path_id = "20261123_missing_001"
+        missing_branch = "experiment/missing-path"
+        missing_dir = self.root / ".worktrees" / "does-not-exist"
+        with registry.transaction() as conn:
+            conn.execute(
+                "INSERT INTO workflows (workflow_id, branch, track, topic, path, status, archive_branch) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (missing_path_id, missing_branch, "experiment", "missing-path", str(missing_dir), "open", None),
+            )
+        model = checkout_model(self.root, "main")
+        views = DashboardViews(self.root, model, ProjectSearch(self.root, model), lambda: {})
+        by_id = {wf["workflow_id"]: wf for wf in views.load("workspaces", force=True)["project_monitor"]["workflows"]}
+        self.assertEqual(by_id[missing_path_id]["status"], "open")
+        self.assertIn("路径失效", by_id[missing_path_id]["issues"])
+
 
 if __name__ == "__main__":
     unittest.main()

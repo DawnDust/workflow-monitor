@@ -82,7 +82,7 @@ export function mergeStatusOptions(records, kind) {
   return statusOptions(records, kind, mergeStatusCode, ["all"]);
 }
 
-export function searchRecords(records, {kind="exploration", archive="unarchived", merge="all", query="", scopeSelected=false} = {}) {
+export function searchRecords(records, {kind="catalog", archive="unarchived", merge="all", query="", scopeSelected=false} = {}) {
   const archiveOptions = archiveStatusOptions(records, kind);
   const mergeOptions = mergeStatusOptions(records, kind);
   if (!archiveOptions.includes(archive)) archive = "unarchived";

@@ -328,16 +328,28 @@ class ProjectHooksSqliteTests(unittest.TestCase):
 
     def test_exploration_without_stage_is_blocked_before_branch_or_event(self) -> None:
         before = (self.root / "maintenance/events.jsonl").read_bytes()
-        blocked = self.hooks(
-            "start", "20260811_stage_draft_v4_001", "--kind", "analysis",
-            "--scope", "test database workflow", "--acceptance", "workflow behaves deterministically",
+        rejected = self.hooks(
+            "start", "20260811_stage_bad_v4_001", "--scope", "reject invalid explicit stage",
             "--git-commit", "never", "--task-size", "small",
-            "--track", "experiment", "--topic", "stage-draft", check=False,
+            "--track", "experiment", "--topic", "stage-bad", "--stage", "missing-stage", check=False,
         )
-        self.assertNotEqual(blocked.returncode, 0)
-        self.assertIn("PH-S120", blocked.stderr)
+        self.assertNotEqual(rejected.returncode, 0)
         self.assertEqual(self.git("branch", "--show-current").stdout.strip(), "main")
         self.assertEqual((self.root / "maintenance/events.jsonl").read_bytes(), before)
+
+        direct = self.hooks(
+            "start", "20260811_stage_draft_v4_001", "--scope", "allow exploration without stage",
+            "--git-commit", "never", "--task-size", "small",
+            "--track", "experiment", "--topic", "stage-draft", "--compact",
+        )
+        self.assertEqual(direct.returncode, 0, direct.stderr)
+        direct_payload = json.loads(direct.stdout)
+        self.assertEqual(direct_payload["branch"], "experiment/stage-draft")
+        self.assertEqual(len(direct.stdout.strip().splitlines()), 1)
+        self.end("20260811_stage_draft_v4_001")
+        self.commit_all("direct exploration")
+        self.git("switch", "main")
+
         allowed = self.start(
             "20260811_stage_bypass_v4_001", "--track", "experiment", "--topic", "stage-bypass",
             "--without-stage-reason", "isolated spike",
@@ -345,7 +357,7 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         self.assertEqual(json.loads(allowed.stdout)["branch"], "experiment/stage-bypass")
         attempt = next(
             item for item in load_events(self.root / "maintenance/events.jsonl")
-            if item["event_type"] == "attempt.started"
+            if item["event_type"] == "attempt.started" and item["payload"]["attempt_id"] == "20260811_stage_bypass_v4_001"
         )
         self.assertEqual(attempt["payload"]["without_stage_reason"], "isolated spike")
         self.assertNotIn("goal", attempt["payload"])
@@ -597,7 +609,7 @@ class ProjectHooksSqliteTests(unittest.TestCase):
 
         cli_module.set_project_root(self.root)
         try:
-            with patch("project_hooks.ui.cli.commands.persist", side_effect=failing_persist):
+            with patch("project_hooks.ui.cli.commands.save_active", side_effect=OSError("injected sidecar failure")):
                 with self.assertRaises(cli_module.WorkflowError):
                     cli_module.start_task(args)
             self.assertEqual(self.git("branch", "--show-current").stdout.strip(), "main")
@@ -1514,10 +1526,22 @@ class ProjectHooksSqliteTests(unittest.TestCase):
     def test_validated_attempt_requires_all_evidence_fields(self) -> None:
         task_id = "20260722_missing_001"
         self.start(task_id, "--track", "research", "--topic", "missing-proof")
-        self.update_state()
-        rejected = self.end(task_id, state="validated", check=False)
+        finished = self.hooks("end", task_id, "--compact")
+        self.assertEqual(finished.returncode, 0, finished.stderr)
+        self.assertEqual(len(finished.stdout.strip().splitlines()), 1)
+        payload = json.loads(finished.stdout)
+        self.assertEqual(payload["result"], "completed")
+        attempt = next(
+            event for event in reversed(load_events(self.root / "maintenance/events.jsonl"))
+            if event["event_type"] == "attempt.state_changed" and event["task_id"] == task_id
+        )
+        self.assertEqual(attempt["payload"]["state"], "validated")
+        self.git("switch", "main")
+        self.start("20260722_stable_reject_001")
+        rejected = self.hooks("end", "20260722_stable_reject_001", "--attempt-state", "validated", check=False)
         self.assertNotEqual(rejected.returncode, 0)
-        self.assertIn("hypothesis", rejected.stderr)
+        self.assertIn("stable 任务不能使用 --attempt-state", rejected.stderr)
+        self.hooks("end", "20260722_stable_reject_001", "--compact")
 
     def test_branch_switch_is_detected(self) -> None:
         self.start("20260722_switch_001", "--track", "sandbox", "--topic", "switch-check")

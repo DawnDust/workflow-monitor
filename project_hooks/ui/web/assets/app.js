@@ -1,4 +1,4 @@
-import { escapeHtml as esc, filterRecords, paginate, searchRecords, dispositionCode, archiveStatusCode, mergeStatusCode, ARCHIVE_STATUSES, MERGE_STATUSES, DISPOSITIONS } from "./state.js";
+import { escapeHtml as esc, filterRecords, paginate, searchRecords, dispositionCode, ARCHIVE_STATUSES, DISPOSITIONS } from "./state.js";
 import { renderResourceView, resourceDetails } from "./resource-view.js";
 import { glossaryText, loadLanguage, saveLanguage } from "./i18n.js";
 import { createWorkspacePage, workspaceSummary } from "./workspace-view.js";
@@ -9,7 +9,7 @@ const pages = [
   ["resources", "◇", "资料", "Resources"],
   ["search", "⌕", "检索与历史", "History & Search"],
 ];
-const SEARCH_KINDS = new Set(["exploration", "catalog", "stage", "task"]);
+const SEARCH_KINDS = new Set(["catalog", "stage", "task"]);
 const state = {
   page: "overview",
   settingsSection: "language",
@@ -19,11 +19,10 @@ const state = {
   runtime: { version: "", build_identity: {} },
   draftQuery: "",
   committedQuery: "",
-  selectedKind: "exploration",
+  selectedKind: "catalog",
   selectedWorkspace: "",
   selectedBranch: "",
   selectedArchiveStatus: "unarchived",
-  selectedMergeStatus: "all",
   searchPage: 1,
   resourceQuery: "",
   resourceIssuesOnly: false,
@@ -82,15 +81,6 @@ function cards(values, clickable = false) {
   const layoutClass = !clickable && values.length === 3 ? "metrics-three" : "";
   return `<div class="metrics ${clickable ? "resource-cards" : layoutClass}">${values.map(x => `<article ${clickable ? `class="resource-card" role="button" tabindex="0" data-resource-path="${esc(x[4])}"` : ""}><span>${esc(x[0])}</span><b class="${x[3] || ""}">${esc(x[1])}</b><small>${esc(x[2])}</small></article>`).join("")}</div>`;
 }
-function statusBadge(prefixZh, prefixEn, code, labels) {
-  return `<span class="badge disposition ${esc(code)}">${esc(l(prefixZh, prefixEn))}${esc(l(...(labels[code] || [code, code])))}</span>`;
-}
-function searchStatusCell(record) {
-  return [
-    statusBadge("合并：", "Merge: ", mergeStatusCode(record), MERGE_STATUSES),
-    statusBadge("归档：", "Archive: ", archiveStatusCode(record), ARCHIVE_STATUSES),
-  ].join(" ");
-}
 function catalogStatusCell(record) {
   const code = dispositionCode(record);
   return `<span class="badge disposition ${esc(code)}">${esc(dispositionLabel(code))}</span>`;
@@ -101,7 +91,6 @@ function catalogMetaCell(record) {
   return `${path ? `<code>${esc(path)}</code>` : ""}${path && summary ? "<br>" : ""}${summary ? esc(summary) : (!path ? "—" : "")}`;
 }
 function renderSearchCell(record, col) {
-  if (col === "search_statuses") return searchStatusCell(record);
   if (col === "catalog_status") return catalogStatusCell(record);
   if (col === "catalog_meta") return catalogMetaCell(record);
   return esc(record[col]);
@@ -237,10 +226,11 @@ function overviewChapters(s) {
   return panel(l("当前研究篇章", "Current Research Chapter"), `${currentBody}${attentionStatus(c)}`, "RESEARCH CHAPTER", allChaptersBtn);
 }
 function overview(s) {
-  const c = s.context || {}, h = s.health || {}, a = s.attempt || {}, p = c.project_profile || {}, o = c.overview_state || c.state || {};
+  const c = s.context || {}, h = s.health || {}, p = c.project_profile || {}, o = c.overview_state || c.state || {};
+  const ws = s.workspace_summary || { open_count: 1, active_task_count: c.active_task ? 1 : 0 };
   const metrics = cards([
     [l("资料索引", "Resource index"), (s.catalog_items || []).length, `${(s.catalog_relations || []).length} ${l("条显式关系", "explicit relations")}`, "accent"],
-    [l("探索尝试", "Explorations"), (s.attempts || []).length, (a.state || l("无当前尝试", "No current attempt"))],
+    [l("开放工作区", "Open workspaces"), ws.open_count ?? 1, (ws.active_task_count || 0) > 0 ? l(`${ws.active_task_count} 个活动任务`, `${ws.active_task_count} active tasks`) : l("全部空闲", "All idle")],
     [l("系统健康", "System health"), (h.status || l("未知", "Unknown")), `${h.events || 0} events`, h.status === "passed" ? "good" : "warn"],
   ]);
   const direction = `<div class="grid two">${panel(l("项目主线", "Project direction"), `<dl class="details"><dt>${l("项目描述", "Project description")}</dt><dd>${esc(p.description)}</dd><dt>${l("长期方向", "Long-term direction")}</dt><dd>${esc(p.big_goal)}</dd><dt>${l("当前判断", "Current judgment")}</dt><dd>${esc(o.judgment)}</dd><dt>${l("断点", "Breakpoint")}</dt><dd>${esc(o.breakpoint)}</dd></dl>`, "PROJECT STATE")}${panel(l("下一步", "Next steps"), `<ol class="steps">${(c.visible_next_steps || o.next_steps || []).map(x => `<li>${esc(x)}</li>`).join("") || `<li>${l("暂无登记的下一步", "No next step recorded")}</li>`}</ol>`, "NEXT ACTION")}</div>`;
@@ -253,17 +243,13 @@ function dispositionLabel(code) {
 function archiveStatusLabel(code) {
   return l(...({ all: ["全部", "All"], ...ARCHIVE_STATUSES }[code] || [code, code]));
 }
-function mergeStatusLabel(code) {
-  return l(...({ all: ["全部", "All"], ...MERGE_STATUSES }[code] || [code, code]));
-}
 function search(s) {
-  if (!SEARCH_KINDS.has(state.selectedKind)) state.selectedKind = "exploration";
+  if (!SEARCH_KINDS.has(state.selectedKind)) state.selectedKind = "catalog";
   const scopes = s.search_scopes || [];
   const source = (s.search_index || []).filter(record =>
     (!state.selectedWorkspace || record.workspaces?.includes(state.selectedWorkspace)) &&
     (!state.selectedBranch || record.branches?.includes(state.selectedBranch)));
   const types = [
-    ["exploration", l("探索结论", "Explorations")],
     ["catalog", l("资料", "Resources")],
     ["stage", l("研究篇章", "Chapters")],
     ["task", l("任务流水", "Task log")],
@@ -271,18 +257,15 @@ function search(s) {
   const result = searchRecords(source, {
     kind: state.selectedKind,
     archive: state.selectedArchiveStatus,
-    merge: state.selectedMergeStatus,
     query: state.committedQuery,
     scopeSelected: Boolean(state.selectedWorkspace),
   });
   state.selectedArchiveStatus = result.archive;
-  state.selectedMergeStatus = result.merge;
   const counts = Object.fromEntries(types.map(([k]) => [
     k,
     searchRecords(source, {
       kind: k,
       archive: state.selectedArchiveStatus,
-      merge: k === "exploration" ? state.selectedMergeStatus : "all",
       query: state.committedQuery,
       scopeSelected: Boolean(state.selectedWorkspace),
     }).items.length,
@@ -294,17 +277,7 @@ function search(s) {
   const scopePill = state.selectedWorkspace
     ? `<div class="scope-pill"><span>${esc(l("工作区", "Workspace"))}：${esc(scopeLabel)}</span><button id="search-clear-scope" type="button" aria-label="${esc(l("清除工作区筛选", "Clear workspace filter"))}">×</button></div>`
     : "";
-  const mergeControl = state.selectedKind === "exploration"
-    ? `<label class="disposition-control">${l("合并状态", "Merge status")}<select id="search-merge-status">${result.mergeOptions.map(code => `<option value="${esc(code)}" ${code === state.selectedMergeStatus ? "selected" : ""}>${esc(mergeStatusLabel(code))}</option>`).join("")}</select></label>`
-    : "";
   const columnsByKind = {
-    exploration: [
-      ["title", "标题", "Title"],
-      ["search_statuses", "合并与归档状态", "Merge and archive status"],
-      ["summary", "结论摘要", "Conclusion summary"],
-      ["occurred_at", "记录时间", "Recorded at"],
-      ["branch", "分支", "Branch"],
-    ],
     catalog: [
       ["title", "标题", "Title"],
       ["catalog_status", "资料状态", "Resource status"],
@@ -325,14 +298,13 @@ function search(s) {
       ["branch", "分支", "Branch"],
     ],
   };
-  const columns = columnsByKind[state.selectedKind] || columnsByKind.exploration;
+  const columns = columnsByKind[state.selectedKind] || columnsByKind.catalog;
   return panel(
     l("检索与历史", "History & Search"),
     `<div class="search-tabs" role="tablist" aria-label="${l("记录类型", "Record types")}">${types.map(([k, label]) => `<button type="button" role="tab" data-search-kind="${k}" class="${state.selectedKind === k ? "active" : ""}" aria-selected="${state.selectedKind === k}">${label}<span>${counts[k]}</span></button>`).join("")}</div>
     ${scopePill}
-    <form id="search-form" class="search-controls"><label class="searchbox"><span>⌕</span><input id="search-input" value="${esc(state.draftQuery)}" placeholder="${l("搜索探索、资料、篇章或任务…", "Search explorations, resources, chapters, or tasks…")}"></label><button class="primary-button" type="submit">${l("搜索", "Search")}</button><button id="search-clear" type="button">${l("清除", "Clear")}</button>
-    <label class="disposition-control">${l("归档状态", "Archive status")}<select id="search-archive-status">${result.archiveOptions.map(code => `<option value="${esc(code)}" ${code === state.selectedArchiveStatus ? "selected" : ""}>${esc(archiveStatusLabel(code))}</option>`).join("")}</select></label>
-    ${mergeControl}</form>
+    <form id="search-form" class="search-controls"><label class="searchbox"><span>⌕</span><input id="search-input" value="${esc(state.draftQuery)}" placeholder="${l("搜索资料、篇章或任务…", "Search resources, chapters, or tasks…")}"></label><button class="primary-button" type="submit">${l("搜索", "Search")}</button><button id="search-clear" type="button">${l("清除", "Clear")}</button>
+    <label class="disposition-control">${l("归档状态", "Archive status")}<select id="search-archive-status">${result.archiveOptions.map(code => `<option value="${esc(code)}" ${code === state.selectedArchiveStatus ? "selected" : ""}>${esc(archiveStatusLabel(code))}</option>`).join("")}</select></label></form>
     <p class="muted">${l("默认隐藏已归档记录；切换标签即直接浏览对应类别。", "Archived records are hidden by default; switch tabs to browse each record type directly.")}</p>
     ${warnings ? `<ul class="notice warn">${warnings}</ul>` : ""}
     <p class="count">${state.committedQuery ? `“${esc(state.committedQuery)}” · ` : ""}${result.items.length} ${l("条结果", "results")} · ${l(`第 ${page.page}/${page.pages} 页`, `Page ${page.page}/${page.pages}`)}</p>
@@ -345,9 +317,8 @@ function searchWorkspace(workspaceId, archived) {
   state.page = "search";
   state.selectedWorkspace = workspaceId;
   state.selectedBranch = "";
-  state.selectedKind = "exploration";
+  state.selectedKind = "task";
   state.selectedArchiveStatus = archived ? "archived" : "all";
-  state.selectedMergeStatus = "all";
   state.draftQuery = state.committedQuery = "";
   state.searchPage = 1;
   render();
@@ -701,7 +672,6 @@ function bindDynamic(s) {
     state.selectedWorkspace = "";
     state.selectedBranch = "";
     state.selectedArchiveStatus = "unarchived";
-    state.selectedMergeStatus = "all";
     state.searchPage = 1;
     state.pendingSearchRender = false;
     render();
@@ -718,11 +688,6 @@ function bindDynamic(s) {
   });
   $("#search-archive-status")?.addEventListener("change", e => {
     state.selectedArchiveStatus = e.target.value;
-    state.searchPage = 1;
-    render();
-  });
-  $("#search-merge-status")?.addEventListener("change", e => {
-    state.selectedMergeStatus = e.target.value;
     state.searchPage = 1;
     render();
   });

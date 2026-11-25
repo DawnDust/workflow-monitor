@@ -77,17 +77,18 @@ class ProjectTemplateTests(unittest.TestCase):
 
     def test_phase2_review_streamlining_defaults_and_templates(self):
         files = template_files()
-        self.assertEqual(TEMPLATE_VERSION, 22)
+        self.assertEqual(TEMPLATE_VERSION, 23)
         self.assertEqual(default_config()["review_interval_days"], 0)
-        self.assertIn("`review_interval_days` 默认 `0`", AGENTS_BLOCK)
-        self.assertIn("自动记为 `reviewed-no-change`", AGENTS_BLOCK)
+        self.assertLessEqual(len(AGENTS_BLOCK), 1300)
+        self.assertLessEqual(len(MAINTENANCE_CORE), 900)
+        self.assertIn("默认 `reviewed-no-change`", AGENTS_BLOCK)
         self.assertIn("`review_interval_days` 默认 `0`", MAINTENANCE_CORE)
-        self.assertIn("自动将 `--stage-review` 设为 `reviewed-no-change`", MAINTENANCE_CORE)
+        self.assertIn("默认 `reviewed-no-change`", MAINTENANCE_CORE)
         self.assertIn("`review_interval_days` 默认 `0`", MAINTENANCE_RESEARCH)
         self.assertIn("`review_interval_days` 默认 `0`", MAINTENANCE_AUTOMATION)
         self.assertIn("自动将 `stage_review` 设为 `reviewed-no-change`", MAINTENANCE_AUTOMATION)
         lifecycle_skill = files[".agents/plugins/workflow-monitor/skills/workflow-lifecycle/SKILL.md"]
-        self.assertIn("自动默认 `reviewed-no-change`", lifecycle_skill)
+        self.assertIn("默认 `reviewed-no-change`", lifecycle_skill)
 
 
 if __name__ == "__main__":

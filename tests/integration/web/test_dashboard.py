@@ -788,21 +788,46 @@ class WebDashboardIntegrationTests(unittest.TestCase):
             render();
             assert.equal(stripEl.className, 'status-strip loading');
 
-            // Overview renders 3 metric cards, no 当前任务, no 历史篇章, and #overview-all-chapters.
+            // Overview renders 3 metric cards, Open workspaces fallback & explicit summary, no 当前任务, no 历史篇章, and #overview-all-chapters.
             state.page = 'overview';
             const ovHtml = overview(snap);
             assert.ok(ovHtml.includes('class="metrics metrics-three"'));
             assert.equal((ovHtml.match(/<article >/g) || []).length, 3);
             assert.ok(ovHtml.includes('资料索引'));
-            assert.ok(ovHtml.includes('探索尝试'));
+            assert.ok(ovHtml.includes('开放工作区'));
+            assert.ok(ovHtml.includes('全部空闲'));
+            assert.ok(!ovHtml.includes('探索尝试'));
             assert.ok(ovHtml.includes('系统健康'));
             assert.ok(!ovHtml.includes('当前任务'));
             assert.ok(!ovHtml.includes('历史篇章'));
             assert.ok(ovHtml.includes('id="overview-all-chapters"'));
 
+            const ovWithWs = overview({...snap, workspace_summary:{open_count:3, active_task_count:2}});
+            assert.ok(ovWithWs.includes('开放工作区'));
+            assert.ok(ovWithWs.includes('<b class="">3</b>'));
+            assert.ok(ovWithWs.includes('2 个活动任务'));
+
+            // Search defaults to catalog, has 3 tabs (no exploration, no merge dropdown), and searchWorkspace opens task tab.
+            assert.equal(state.selectedKind, 'catalog');
+            state.selectedKind = 'exploration';
+            const searchHtml = search({...snap, search_index:[], search_scopes:[]});
+            assert.equal(state.selectedKind, 'catalog');
+            assert.ok(searchHtml.includes('data-search-kind="catalog"'));
+            assert.ok(searchHtml.includes('data-search-kind="stage"'));
+            assert.ok(searchHtml.includes('data-search-kind="task"'));
+            assert.ok(!searchHtml.includes('data-search-kind="exploration"'));
+            assert.ok(!searchHtml.includes('search-merge-status'));
+            assert.ok(searchHtml.includes('搜索资料、篇章或任务…'));
+
+            snapshots.set('search', {snapshot:{...snap, search_index:[], search_scopes:[]}, snapshot_revision:'t2', time:'2026-11-24T00:00:00Z'});
+            searchWorkspace('wf-1', false);
+            assert.equal(state.page, 'search');
+            assert.equal(state.selectedKind, 'task');
+            state.page = 'overview';
+            state.selectedWorkspace = '';
+
             // Clicking #overview-all-chapters routes to search page -> stage tab.
             snapshots.set('overview', {snapshot:snap, snapshot_revision:'t1', time:'2026-11-24T00:00:00Z'});
-            snapshots.set('search', {snapshot:{...snap, search_index:[], search_scopes:[]}, snapshot_revision:'t2', time:'2026-11-24T00:00:00Z'});
             state.searchPage = 3;
             bindDynamic(snap);
             allChaptersBtn.listeners.get('click')();
@@ -987,17 +1012,19 @@ class WebDashboardIntegrationTests(unittest.TestCase):
         self.assertNotIn('["diagnostics","', script)
         self.assertIn('disclosure("diagnostics"', script)
         self.assertIn('page: "overview"', script)
-        self.assertIn('selectedKind: "exploration"', script)
+        self.assertIn('selectedKind: "catalog"', script)
+        self.assertIn('SEARCH_KINDS = new Set(["catalog", "stage", "task"])', script)
+        self.assertNotIn('["exploration",', script)
         self.assertIn("draftQuery", script)
         self.assertIn("committedQuery", script)
-        self.assertIn('["search_statuses", "合并与归档状态", "Merge and archive status"]', script)
+        self.assertNotIn('["search_statuses", "合并与归档状态", "Merge and archive status"]', script)
         self.assertIn('["catalog_status", "资料状态", "Resource status"]', script)
         self.assertIn('["catalog_meta", "路径与摘要", "Path & summary"]', script)
         self.assertIn('id="search-archive-status"', script)
-        self.assertIn('id="search-merge-status"', script)
+        self.assertNotIn('id="search-merge-status"', script)
+        self.assertNotIn('mergeStatusLabel', script)
         self.assertIn('id="search-clear-scope"', script)
         self.assertNotIn('id="search-branch"', script)
-        self.assertIn('statusBadge("合并：", "Merge: "', script)
         self.assertIn('["occurred_at", "记录时间", "Recorded at"]', script)
         self.assertNotIn('["explain","?"', script)
         self.assertNotIn('["advanced","⋯"', script)
@@ -1052,7 +1079,8 @@ class WebDashboardIntegrationTests(unittest.TestCase):
         self.assertNotIn('l("字段来源", "Field sources")', overview_source)
         self.assertNotIn('l("当前任务"', overview_source)
         self.assertIn('l("资料索引"', overview_source)
-        self.assertIn('l("探索尝试"', overview_source)
+        self.assertIn('l("开放工作区", "Open workspaces")', overview_source)
+        self.assertNotIn('l("探索尝试"', overview_source)
         self.assertIn('l("系统健康"', overview_source)
         self.assertIn("metrics-three", script)
         self.assertNotIn("reviewCard", script)
@@ -1147,15 +1175,15 @@ class WebDashboardIntegrationTests(unittest.TestCase):
             {{kind:'exploration',title:'Beta merged active',archive_status_code:'unarchived',merge_status_code:'merged'}},
             {{kind:'exploration',title:'Beta pending archived',archive_status_code:'archived',merge_status_code:'pending_merge'}}];
           assert.equal(searchRecords(rows).hasCriteria,true);
-          assert.equal(searchRecords(rows).items.length,1);
-          assert.equal(searchRecords(rows).items[0].title,'Beta merged active');
+          assert.equal(searchRecords(rows).items.length,2);
+          assert.equal(searchRecords(rows).items[0].title,'Alpha');
           let result=searchRecords(rows,{{kind:'catalog'}});
           assert.equal(result.items.length,2);assert.equal(result.scoped.length,4);
           result=searchRecords(rows,{{kind:'catalog',archive:'archived'}});
           assert.equal(result.items.length,1);assert.equal(result.items[0].title,'Alpha old');assert.equal(result.hasCriteria,true);
-          result=searchRecords(rows,{{archive:'all',merge:'merged'}});
+          result=searchRecords(rows,{{kind:'exploration',archive:'all',merge:'merged'}});
           assert.equal(result.items.length,2);assert.equal(result.items.some(x=>x.title==='Alpha merged archived'),true);
-          result=searchRecords(rows,{{archive:'archived',merge:'merged'}});
+          result=searchRecords(rows,{{kind:'exploration',archive:'archived',merge:'merged'}});
           assert.equal(result.items.length,1);assert.equal(result.items[0].title,'Alpha merged archived');
           result=searchRecords(rows,{{kind:'all',archive:'all',merge:'all',query:'alpha'}});
           assert.equal(result.items.length,4);assert.equal(result.scoped.length,4);

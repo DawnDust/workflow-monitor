@@ -80,9 +80,12 @@ class ReviewIntegrationTests(unittest.TestCase):
         before = self.events()
         self.hooks("end", "--check-only", "--compact")
         self.assertEqual(before, self.events())
-        failed = self.hooks("end", "--compact", check=False)
+        failed = self.hooks("end", "--result", "blocked", "--compact", check=False)
         self.assertNotEqual(failed.returncode, 0)
-        self.assertEqual(json.loads(failed.stderr)["saved"], "not-started")
+        self.assertEqual(json.loads(failed.stderr)["saved"], "no-new-events")
+        finished = self.hooks("end", "--compact")
+        self.assertEqual(finished.returncode, 0, finished.stderr)
+        self.assertEqual(json.loads(finished.stdout)["result"], "completed")
 
     def test_invalid_review_is_atomic_with_progress(self):
         self.create_stage()
@@ -99,8 +102,9 @@ class ReviewIntegrationTests(unittest.TestCase):
         (self.root / "project_hooks/new.py").write_text("x=1", encoding="utf-8")
         (self.root / ".project_hooks/fail").touch()
         failed = self.submit("end", dict(result="completed", note="implemented"), check=False)
-        # Test progress is printed before the final JSON receipt on stderr.
-        receipt = json.loads(failed.stderr[failed.stderr.index("{\n"):])
+        # Test progress is printed before the final single-line JSON receipt on stderr.
+        json_line = [line for line in failed.stderr.splitlines() if line.startswith("{")][-1]
+        receipt = json.loads(json_line)
         self.assertEqual(receipt["saved"], "yes")
         self.assertTrue(receipt["last_checkpoint"])
         self.assertTrue(receipt["logs"])
@@ -234,3 +238,27 @@ class ReviewIntegrationTests(unittest.TestCase):
         review = next(e for e in reversed(self.events()) if e["event_type"] == "review.recorded")
         self.assertTrue(review["payload"]["evidence"])
         self.assertFalse(self.show_review()["pending"])
+
+    def test_minimal_cli_flags_and_single_line_compact_receipts(self):
+        self.hooks("install")
+        self.configure_runner()
+        self.git("add", ".")
+        self.git("commit", "-m", "installed", check=False)
+
+        started = self.hooks("start", "--scope", "minimal cli flow", "--compact")
+        self.assertEqual(started.returncode, 0, started.stderr)
+        self.assertEqual(len(started.stdout.strip().splitlines()), 1)
+        start_payload = json.loads(started.stdout)
+        self.assertEqual(start_payload["result"], "success")
+        self.assertNotIn("review_summary", start_payload)
+
+        (self.root / "project_hooks/fast_check.py").write_text("ok=True\n", encoding="utf-8")
+        reported = self.hooks("report", "--verify", "fast", "--compact")
+        self.assertEqual(reported.returncode, 0, reported.stderr)
+        self.assertEqual(len(reported.stdout.strip().splitlines()), 1)
+        self.assertEqual(json.loads(reported.stdout)["result"], "success")
+
+        ended = self.hooks("end", "--compact")
+        self.assertEqual(ended.returncode, 0, ended.stderr)
+        self.assertEqual(len(ended.stdout.strip().splitlines()), 1)
+        self.assertEqual(json.loads(ended.stdout)["result"], "completed")
