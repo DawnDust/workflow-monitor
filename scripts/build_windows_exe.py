@@ -88,11 +88,10 @@ def build_parser() -> argparse.ArgumentParser:
 def _filter_webview_arch_binaries(spec_path: Path) -> None:
     text = spec_path.read_text(encoding="utf-8")
     marker = "exe = EXE("
-    if marker not in text or "win-arm64" in text:
+    if marker not in text or "_DROP_TAGS" in text:
         return
     filter_block = (
         "_DROP_TAGS = (\n"
-        "    'win-arm64', 'win-x86',\n"
         "    'python.runtime.xml', 'pywebview-android.jar', 'webbrowserinterop.x86.dll',\n"
         ")\n"
         "def _keep_bundle_item(item):\n"
