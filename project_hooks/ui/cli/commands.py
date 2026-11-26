@@ -29,7 +29,6 @@ from .catalog_commands import (
     catalog_command,
     configure_catalog_parser,
     decode_item,
-    migrate_analysis,
 )
 from ...infrastructure.system.diagnostics import (
     cleanup_resolved_diagnostics,
@@ -88,7 +87,7 @@ from ...infrastructure.config_paths import (
     resolve_installation_path,
     resolve_installation_relative,
 )
-from ...infrastructure.system.updater import UpdateError, check_latest_update, run_update, version_report
+from ...infrastructure.system.updater import UpdateError, check_latest_update, version_report
 from ...infrastructure.persistence.transaction import MutationLockError, mutation_lock, read_writer_lock
 from ...infrastructure.system.runtime import is_frozen
 from ...infrastructure.system.verification import (
@@ -98,7 +97,7 @@ from ...infrastructure.system.verification import (
     work_content_fingerprint,
 )
 from ...infrastructure.git.build_identity import build_identity
-from ...application.action_service import ActionProgress, WorkflowActionService, action_spec
+from ...application.action_service import WorkflowActionService
 from ...composition import build_action_service
 from ...core.branches import classify_branch as classify_branch_with_policy
 from ...core.privacy import added_json_findings, added_line_categories, sanitize_public_payload
@@ -169,13 +168,10 @@ usage: workflow-monitor [-h] [--help-all] [--project PATH] <command> ...
   init, install, update, version, check, status, branch-status
 
 状态与记录:
-  project, stage, state, history, explorations, catalog
-
-程序目录:
-  program migrate-analysis  预览或迁移旧 resources/analysis 内容
+  project, stage, history, explorations, catalog
 
 探索流程:
-  attempt, exploration, prepare-pr, archive-attempt
+  attempt show, exploration archive-validated, prepare-pr
 
 数据维护:
   db, diagnostics, privacy
@@ -273,10 +269,7 @@ def command_is_read_only(args: argparse.Namespace) -> bool:
         args.catalog_command in {"list", "show", "context"}
         or (args.catalog_command == "reconcile" and not args.apply)
         or (args.catalog_command == "folder" and args.folder_command in {"list", "index"})
-        or (args.catalog_command == "migrate-layout" and args.dry_run)
     ):
-        return True
-    if args.command == "program" and args.program_command == "migrate-analysis" and not args.apply:
         return True
     return False
 
@@ -865,8 +858,25 @@ def stage_command(args: argparse.Namespace, pending_events: list | None = None) 
         connection.close()
 
 
+def _next_auto_task_id() -> str:
+    date = datetime.now(resolve_timezone(config()["timezone"])).strftime("%Y%m%d")
+    prefix = f"{date}_task_"
+    connection = database()
+    try:
+        used = connection.task_ids_like(prefix)
+    finally:
+        connection.close()
+    for index in range(1, 1000):
+        candidate = f"{prefix}{index:03d}"
+        if candidate not in used:
+            return candidate
+    raise WorkflowError("当天的自动任务编号已用尽")
+
+
 def start_task(args: argparse.Namespace) -> dict:
     registry = registry_for(ROOT)
+    if not args.task_id and not registry:
+        args.task_id = _next_auto_task_id()
     reserved = registry.task(args.task_id) if registry else None
     if registry and reserved is None:
         # Internal stable operations (for example catalog ingest) use the same
@@ -1040,7 +1050,16 @@ def start_task(args: argparse.Namespace) -> dict:
                 run_git(["branch", "-D", branch])
                 raise WorkflowError(f"启动失败，已恢复原分支：{exc}") from exc
         raise WorkflowError(f"启动未完成：{exc}；保留恢复记录，请运行 task recover 后继续") from exc
-    return {"task_id": args.task_id, "started_at": record["started_at"], "branch": branch, "track": classification["track"]}
+    result = {"task_id": args.task_id, "started_at": record["started_at"], "branch": branch, "track": classification["track"]}
+    if registry:
+        task = registry.task(result["task_id"])
+        if task:
+            result.update(
+                workflow_id=task["workflow_id"],
+                worktree=task["path"],
+                entrypoint=str(Path(registry.setting("primary_root")) / "workflow-monitor.exe"),
+            )
+    return result
 
 
 def task_status() -> dict:
@@ -1244,45 +1263,6 @@ def task_finish_preflight(
         checkpoint_override=checkpoint_override,
         result=result,
     )
-
-
-def state_arguments_requested(args: argparse.Namespace) -> bool:
-    return any(getattr(args, name, None) is not None for name in STATE_ARGUMENTS) or args.next is not None
-
-
-def state_update(args: argparse.Namespace) -> dict:
-    record = read_active()
-    branch = assert_active_branch(record)
-    payload, warnings = checkpoint_payload(record, args)
-    if not payload:
-        if warnings:
-            return {"checkpoint": None, "warnings": warnings}
-        raise WorkflowError("state update 至少提供一个 checkpoint 字段")
-    persist([emit("task.checkpointed", branch=branch, task_id=record["task_id"], payload=payload)])
-    update_active_flags(state_updated=True)
-    return {**payload, **({"warnings": warnings} if warnings else {})}
-
-
-def attempt_update(args: argparse.Namespace) -> dict:
-    record = read_active()
-    branch = assert_active_branch(record)
-    attempt = get_attempt(branch)
-    if not attempt:
-        raise WorkflowError("当前活动任务不属于探索尝试")
-    if (args.hypothesis is None and args.conclusion is None and not args.evidence
-            and args.current_step is None and args.progress is None and args.next_step is None):
-        raise WorkflowError("attempt update 至少提供一个更新字段")
-    payload = {
-        "attempt_id": attempt["attempt_id"],
-        "hypothesis": clean_text(args.hypothesis, "探索假设", 2000),
-        "conclusion": clean_text(args.conclusion, "探索结论", 2000),
-        "evidence": [clean_text(item, "探索证据", 1000) for item in (args.evidence or [])],
-        "current_step": clean_text(args.current_step, "探索当前步骤", 500),
-        "progress": clean_text(args.progress, "探索进展", 2000),
-        "next_step": clean_text(args.next_step, "探索下一步", 500),
-    }
-    persist([emit("attempt.updated", branch=branch, task_id=record["task_id"], payload=payload)])
-    return get_attempt(branch) or {}
 
 
 def _staged_changed_paths() -> list[str]:
@@ -1584,7 +1564,7 @@ def _finish_signature(args: argparse.Namespace) -> str:
     values = {
         name: getattr(args, name, None)
         for name in (
-            "task_id", "result", "methods_action", "main_goal", "note",
+            "task_id", "result", "note",
             "evidence", "commit_message", "attempt_state", *STATE_ARGUMENTS, "next",
             "stage_review", "hypothesis", "progress", "conclusion", "clear", "stage_update", "reviews", "depends_on", "deliverable",
         )
@@ -1643,7 +1623,7 @@ def finish_task(args: argparse.Namespace) -> dict:
     if getattr(args, "check_only", False):
         result = task_finish_preflight(record, stage_review_result=args.stage_review,
                                        result=getattr(args, "result", None) or "completed")
-        result["review_summary"] = context_data().get("review_summary")
+        result["review_summary"] = brief_data().get("review_summary")
         return result
     signature = _finish_signature(args)
     pending_finish = record.get("finish") if record.get("recovery_phase") == "finishing" else None
@@ -1656,7 +1636,8 @@ def finish_task(args: argparse.Namespace) -> dict:
         events = pending_finish["events"]
         finish_values = pending_finish["values"]
         persist(events)
-        paths = changed(record["baseline"], snapshot())
+        snap = snapshot()
+        paths = changed(record["baseline"], snap)
         report = {
             "task_id": args.task_id,
             "started_at": record["started_at"],
@@ -1724,8 +1705,6 @@ def finish_task(args: argparse.Namespace) -> dict:
                 non_test.append({"message": "暂停需要 progress/note 说明原因及 next_step/next 恢复条件"})
     elif effective_attempt_state:
         non_test.append({"message": "stable 任务不能使用 --attempt-state"})
-    if args.main_goal is not None and args.main_goal != inspection["inferred"]["main_goal"]:
-        non_test.append({"message": "--main-goal 与项目事件推导值冲突"})
     if stage_error:
         non_test.append({"message": stage_error})
     if non_test:
@@ -1758,16 +1737,8 @@ def finish_task(args: argparse.Namespace) -> dict:
         )
         raise WorkflowError(details)
     inferred = preflight["inferred"]
-    if args.main_goal is not None and args.main_goal != inferred["main_goal"]:
-        raise WorkflowError(
-            f"--main-goal {args.main_goal} 与 project.profile_updated 推导值 {inferred['main_goal']} 冲突"
-        )
-    compatibility_warnings = []
-    if args.methods_action is not None:
-        compatibility_warnings.append("--methods-action 已弃用且不再写入 v4 task.finished")
-    if args.main_goal is not None:
-        compatibility_warnings.append("--main-goal 已弃用；主目标变化由 project.profile_updated 推导")
-    paths = changed(record["baseline"], snapshot())
+    snap = snapshot()
+    paths = changed(record["baseline"], snap)
     verification = preflight["verification"]
     if attempt:
         if effective_attempt_state:
@@ -1804,13 +1775,20 @@ def finish_task(args: argparse.Namespace) -> dict:
     if review.get("stage_id") and explicit_stage_review:
         from ...core.reviews import digest
         key = "stage:" + review["stage_id"]
-        explicit = [e for e in load_events(journal_path()) if e["event_type"] == "review.recorded"
+        all_events = load_events(journal_path())
+        explicit = [e for e in all_events if e["event_type"] == "review.recorded"
                     and e.get("task_id") == record["task_id"] and e["payload"].get("object") == key
                     and e["payload"].get("result") in {"updated", "reviewed-no-change"}]
         if not explicit or getattr(args, "stage_review", None):
-            item = next((i for i in context_data().get("reviews", []) if i["object"] == key), None)
+            item = next((i for i in brief_data().get("reviews", []) if i["object"] == key), None)
             if item:
-                sources = dict(item["sources"])
+                covered = {}
+                for prev in all_events:
+                    if (prev["event_type"] == "review.recorded" and prev.get("branch") == branch
+                            and prev["payload"].get("object") == key
+                            and prev["payload"].get("result") != "deferred"):
+                        covered.update(prev["payload"].get("sources") or {})
+                sources = {k: v for k, v in item["sources"].items() if covered.get(k) != v}
                 acknowledgement = emit("review.recorded", branch=branch, task_id=args.task_id,
                     payload={"object": key, "branch": branch, "sources": sources, "result": review["result"]})
                 events.insert(len(events) - 1, acknowledgement)
@@ -1841,8 +1819,6 @@ def finish_task(args: argparse.Namespace) -> dict:
         "resource_blockers": preflight["facts"]["resource_blockers"] if args.result == "blocked" else [],
         "blocker": getattr(args, "blocker", None), "recovery_conditions": args.next or [],
     }
-    if compatibility_warnings:
-        finish_values["deprecation_warnings"] = compatibility_warnings
     finish_state = {
         "signature": signature,
         "events": events,
@@ -1859,7 +1835,14 @@ def finish_task(args: argparse.Namespace) -> dict:
     persist(events)
     if final_state_requested:
         record["state_updated"] = True
-    paths = changed(record["baseline"], snapshot())
+    jpath = journal_path()
+    if jpath.is_file():
+        jstat = jpath.stat()
+        jentry = {"size": jstat.st_size, "mtime_ns": jstat.st_mtime_ns}
+        if jstat.st_size <= 8 * 1024 * 1024:
+            jentry["sha256"] = sha256(jpath)
+        snap[jpath.relative_to(ROOT).as_posix()] = jentry
+    paths = changed(record["baseline"], snap)
     report = {"task_id": args.task_id, "started_at": record["started_at"], "finished_at": finished_at,
               **finish_values,
               "changed_paths": paths}
@@ -1951,39 +1934,6 @@ def prepare_pr() -> dict:
     return {"ready": True, "branch": branch, "base": default, "merge_method": "squash_pr",
             "requires_user_confirmation": True, "pr": {"title": f"[{attempt['track']}] {attempt['topic']}", "body": body},
             "network_actions_performed": False}
-
-
-def archive_attempt() -> dict:
-    assert_no_active_task()
-    branch = current_branch()
-    registry = registry_for(ROOT)
-    if registry and registry.setting("unified"):
-        workflow = next((item for item in registry.workflows() if item["branch"] == branch), None)
-        if workflow:
-            from ...infrastructure.system.workflow_views import close_workflow
-            return close_workflow(ROOT, workflow["workflow_id"], confirmed=True)
-    attempt = get_attempt(branch)
-    if classify_branch(branch)["kind"] != "exploration" or not attempt:
-        raise WorkflowError("archive-attempt 只能在有效探索分支运行")
-    if attempt["state"] == "validated":
-        raise WorkflowError(
-            "validated 探索不能使用 archive-attempt；成功合入 main 后请运行 "
-            f"exploration archive-validated {branch}"
-        )
-    if attempt["state"] not in {"negative", "inconclusive", "paused"}:
-        raise WorkflowError("尝试必须先通过 end 记录 negative、inconclusive 或 paused")
-    if not has_finished_receipt(branch, attempt["state"]):
-        raise WorkflowError("尝试必须先通过 end 记录对应的结束回执")
-    check_repository(raise_on_error=True)
-    assert_clean_worktree()
-    target = f"archive/{attempt['track']}/{attempt['topic']}"
-    if ref_exists(f"refs/heads/{target}") or ref_exists(f"refs/remotes/origin/{target}"):
-        raise WorkflowError(f"归档分支已存在或与远程冲突: {target}")
-    persist([emit("attempt.archived", branch=branch, task_id=None, payload={"attempt_id": attempt["attempt_id"], "archive_branch": target})])
-    run_git(["branch", "-m", target])
-    return {"archived": True, "from": branch, "branch": target, "network_actions_performed": False,
-            "next": [f"提交 maintenance/events.jsonl 后执行 git push -u origin {target}",
-                     f"回到 main 的稳定任务运行 project_hooks exploration import {target}"]}
 
 
 def archive_validated_exploration(branch_ref: str) -> dict:
@@ -2102,6 +2052,33 @@ def archive_validated_exploration(branch_ref: str) -> dict:
             "integration": integration,
             "integration_proof_commit": integration_evidence["proof_commit"],
             "next": "结束当前 stable 任务；此命令不推送分支或修改探索判决。"}
+
+
+def brief_data(branch: str | None = None) -> dict:
+    try:
+        return read_model().context(branch, include_publication=False, include_branch_attempts=False)
+    except ReadModelError as exc:
+        raise WorkflowError(str(exc)) from exc
+
+
+def verification_data(branch: str | None = None) -> dict:
+    try:
+        return read_model().context(
+            branch, include_publication=False, include_branch_attempts=False, include_reviews=False,
+        )
+    except ReadModelError as exc:
+        raise WorkflowError(str(exc)) from exc
+
+
+def refresh_session_brief_cache() -> None:
+    try:
+        from .agent_output import brief_context, markdown_view
+        rendered = markdown_view(brief_context(brief_data()), view="brief")
+        target = state_dir() / "session-brief.md"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(rendered, encoding="utf-8")
+    except Exception:
+        pass
 
 
 def context_data(branch: str | None = None) -> dict:
@@ -2273,8 +2250,6 @@ def catalog_auto_finish(success: bool, note: str, evidence: list[str]) -> dict:
     return finish_task(argparse.Namespace(
         task_id=record["task_id"],
         result="completed" if success else "failed",
-        methods_action="reviewed-no-change",
-        main_goal="unchanged",
         note=note,
         evidence=evidence,
         commit_message=None,
@@ -2305,166 +2280,6 @@ def catalog_runtime() -> CatalogRuntime:
     )
 
 
-def program_command(args: argparse.Namespace) -> dict:
-    if args.program_command == "migrate-analysis":
-        return migrate_analysis(args, catalog_runtime())
-    raise WorkflowError(f"未知程序管理命令: {args.program_command}")
-
-
-def exploration_import(args: argparse.Namespace) -> dict:
-    record = read_active()
-    if current_branch() != "main" or record["git"]["track"] != "stable":
-        raise WorkflowError("exploration import 必须在 main 的稳定任务中运行")
-    result = run_git(["show", f"{args.archive_branch}:maintenance/events.jsonl"], check=False)
-    if result.returncode != 0:
-        raise WorkflowError(f"无法读取归档分支事件日志: {args.archive_branch}")
-    branch_events: list[dict] = []
-    for number, line in enumerate(result.stdout.splitlines(), 1):
-        if line.strip():
-            try:
-                branch_events.append(validate_event(json.loads(line), line=number))
-            except (json.JSONDecodeError, StoreError) as exc:
-                raise WorkflowError(str(exc)) from exc
-    starts = [event for event in branch_events if event["event_type"] == "attempt.started"]
-    states = [event for event in branch_events if event["event_type"] == "attempt.state_changed"]
-    archives = [event for event in branch_events if event["event_type"] == "attempt.archived" and event["payload"].get("archive_branch") == args.archive_branch]
-    if not starts or not states or not archives:
-        raise WorkflowError("归档分支缺少完整的尝试开始、判决或归档事件")
-    start, state = starts[-1], states[-1]
-    source_task_id = start["payload"].get("source_task_id") or start.get("task_id")
-    source_start = next(
-        (event for event in branch_events
-         if event["event_type"] == "task.started" and event.get("task_id") == source_task_id),
-        None,
-    )
-    goal = start["payload"].get("goal") or (
-        source_start["payload"].get("scope") if source_start else ""
-    )
-    updates = [event for event in branch_events if event["event_type"] == "attempt.updated" and event["payload"].get("attempt_id") == start["payload"]["attempt_id"]]
-    evidence = [item for event in updates for item in event["payload"].get("evidence", [])]
-    payload = {"exploration_id": start["branch"], "branch": args.archive_branch,
-               "goal": goal, "result": state["payload"]["state"],
-               "evidence": "; ".join(evidence), "disposition_ref": args.archive_branch}
-    persist([emit("exploration.recorded", branch="main", task_id=record["task_id"], payload=payload)])
-    return payload
-
-
-def legacy_rows(path: Path) -> list[list[str]]:
-    if not path.is_file():
-        return []
-    result = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line.startswith("|") or re.match(r"^\|\s*:?-+", line):
-            continue
-        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
-        if cells and cells[0] not in {"探索简单总结", "ID", "分支", "任务时间（Asia/Shanghai）"}:
-            result.append(cells)
-    return result
-
-
-def legacy_event_id(source: str, content: str) -> str:
-    return f"legacy-{source}-{hashlib.sha256(content.encode('utf-8')).hexdigest()[:24]}"
-
-
-def section(text: str, heading: str) -> str:
-    match = re.search(rf"^## {re.escape(heading)}\s*$\n(.*?)(?=^## |\Z)", text, re.MULTILINE | re.DOTALL)
-    return match.group(1).strip() if match else ""
-
-
-def migrate_legacy(delete_legacy: bool) -> dict:
-    events: list[dict] = []
-    change_file = ROOT / "maintenance/change_archive.md"
-    for row in legacy_rows(change_file):
-        if len(row) >= 5:
-            summary, task_id, occurred_at, evidence, result = row[:5]
-            events.append(emit("task.finished", branch="main", task_id=task_id, occurred_at=occurred_at,
-                               event_id=legacy_event_id("change", "|".join(row)), payload={
-                                   "summary": summary, "evidence": evidence, "result": result,
-                                   "note": result, "legacy_source": "change_archive.md",
-                               }))
-    decision_file = ROOT / "maintenance/decision_log.md"
-    current_file = ROOT / "maintenance/current_task.md"
-    if current_file.is_file():
-        text = current_file.read_text(encoding="utf-8")
-        last = re.search(r"\*\*最后更新\*\*：([^\n]+)", text)
-        status = re.search(r"\*\*当前状态\*\*：([^\n]+)", text)
-        version = re.search(r"\*\*主目标版本\*\*：([^\n]+)", text)
-        next_text = section(text, "接下来三步")
-        next_steps = [re.sub(r"^\d+\.\s*", "", line).strip() for line in next_text.splitlines() if re.match(r"^\d+\.", line)]
-        occurred = last.group(1).strip() if last else timestamp()
-        payload = {"status": status.group(1).strip() if status else "未知", "main_goal_version": version.group(1).strip() if version else "v1",
-                   "goal": section(text, "当前主目标"), "judgment": section(text, "当前判决"),
-                   "breakpoint": section(text, "真实断点"), "next_steps": next_steps, "blocker": section(text, "当前阻塞")}
-        events.append(emit("legacy.project_state_imported", branch="main", task_id=None, occurred_at=occurred,
-                           event_id=legacy_event_id("state", canonical_json(payload)), payload=payload))
-        events.append(emit("project.profile_updated", branch="main", task_id=None, occurred_at=occurred,
-                           event_id=legacy_event_id("profile", canonical_json(payload)), payload={
-                               "description": "", "big_goal": payload["goal"],
-                               "main_goal_version": payload["main_goal_version"],
-                               "legacy_source": "current_task.md",
-                           }))
-        for row in legacy_rows(current_file):
-            if len(row) >= 4:
-                events.append(emit("handoff.recorded", branch="main", task_id=None, occurred_at=row[0],
-                                   event_id=legacy_event_id("handoff", "|".join(row)), payload={
-                                       "task": row[1], "result": row[2], "main_goal_change": row[3],
-                                   }))
-    exploration_file = ROOT / "maintenance/exploration_log.md"
-    for row in legacy_rows(exploration_file):
-        if len(row) >= 5:
-            events.append(emit("exploration.recorded", branch="main", task_id=None,
-                               occurred_at="1970-01-01 00:00:00（Asia/Shanghai）",
-                               event_id=legacy_event_id("exploration", "|".join(row)), payload={
-                                   "branch": row[0], "goal": row[1], "result": row[2], "evidence": row[3], "disposition_ref": row[4],
-                               }))
-    history_files = sorted((state_dir() / "history").glob("*.json")) if (state_dir() / "history").is_dir() else []
-    for path in history_files:
-        try:
-            receipt = json.loads(path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError as exc:
-            raise WorkflowError(f"旧历史 JSON 损坏: {path.name}: {exc}") from exc
-        start, end = receipt.get("start", {}), receipt.get("end", {})
-        payload = {"summary": start.get("declaration", {}).get("scope", path.stem),
-                   "evidence": canonical_json(end.get("git", {})), "result": end.get("result", "unknown"),
-                   "note": end.get("note", ""),
-                   "started_at": start.get("started_at"), "legacy_source": path.name}
-        events.append(emit("task.receipt_imported", branch=start.get("git", {}).get("branch") or "main",
-                           task_id=start.get("task_id") or path.stem, occurred_at=end.get("finished_at") or start.get("started_at") or timestamp(),
-                           event_id=legacy_event_id("receipt", path.name), payload=payload))
-    persist(events)
-    legacy_active = state_dir() / "active.json"
-    if legacy_active.is_file() and active_row() is None:
-        record = json.loads(legacy_active.read_text(encoding="utf-8"))
-        record["version"] = 2
-        record["git"].setdefault("branch", current_branch())
-        record["git"].setdefault("track", classify_branch(record["git"]["branch"])["track"])
-        record["git"].setdefault("topic", classify_branch(record["git"]["branch"])["topic"])
-        save_active(record)
-        persist([emit("task.started", branch=record["git"]["branch"], task_id=record["task_id"],
-                      event_id=legacy_event_id("active", record["task_id"]), occurred_at=record["started_at"], payload=record["declaration"])])
-    connection = database()
-    counts = connection.table_counts(
-        ("events", "task_archive", "handoffs", "project_state", "explorations")
-    )
-    connection.close()
-    if delete_legacy:
-        for path in (current_file, change_file, decision_file, exploration_file):
-            if path.exists():
-                path.unlink()
-        attempts = ROOT / "maintenance/attempts"
-        if attempts.is_dir():
-            shutil.rmtree(attempts)
-        for path in history_files:
-            path.unlink()
-        history_dir = state_dir() / "history"
-        if history_dir.is_dir() and not any(history_dir.iterdir()):
-            history_dir.rmdir()
-        if legacy_active.exists():
-            legacy_active.unlink()
-    return {"migrated_events": len(events), "legacy_history_files": len(history_files), "counts": counts,
-            "legacy_deleted": delete_legacy}
-
-
 def db_command(args: argparse.Namespace) -> dict:
     if args.db_command == "rebuild":
         if active_row() is not None:
@@ -2476,8 +2291,6 @@ def db_command(args: argparse.Namespace) -> dict:
         count = connection.event_count()
         connection.close()
         return {"status": "rebuilt", "events": count}
-    if args.db_command == "migrate":
-        return migrate_legacy(args.delete_legacy)
     connection = database()
     integrity = connection.integrity()
     event_count = connection.event_count()
@@ -2565,21 +2378,6 @@ def diagnostics_command(args: argparse.Namespace) -> dict:
             incident_id=result.get("latest_incident_id"), version=__version__,
         )
     return result
-
-
-def _next_dashboard_task_id() -> str:
-    date = datetime.now(resolve_timezone(config()["timezone"])).strftime("%Y%m%d")
-    prefix = f"{date}_dashboard_"
-    connection = database()
-    try:
-        used = connection.task_ids_like(prefix)
-    finally:
-        connection.close()
-    for index in range(1, 1000):
-        candidate = f"{prefix}{index:03d}"
-        if candidate not in used:
-            return candidate
-    raise WorkflowError("当天的 Dashboard 自动任务编号已用尽")
 
 
 def workflow_hook_installed() -> bool:
@@ -2678,185 +2476,5 @@ def dashboard_action_state() -> dict:
     }
 
 
-def _action_namespace(fields: dict, **defaults) -> argparse.Namespace:
-    values = {**defaults, **fields}
-    for key, value in list(values.items()):
-        if value == "":
-            values[key] = None
-    return argparse.Namespace(**values)
-
-
-def dashboard_execute_action(
-    action_id: str,
-    fields: dict,
-    progress: callable,
-) -> dict | str | list[dict]:
-    """Execute a validated action in-process through the existing workflow functions."""
-    progress(ActionProgress(action_id, "dispatch", "正在调用共享工作流服务", 35))
-    if action_id == "task.start":
-        values = dict(fields)
-        requested_task_id = values.pop("_task_id", None)
-        arguments = _action_namespace(
-            values,
-            task_id=requested_task_id or _next_dashboard_task_id(), kind="code", acceptance=None,
-            out_of_scope=None, topic=None, task_size="small", git_commit="auto", track=None,
-            verification_profile="auto", without_stage_reason=None,
-        )
-        registry = registry_for(ROOT)
-        if registry and not registry.task(arguments.task_id):
-            from .multi_worktree_commands import start_action
-            launched = start_action(ROOT, arguments, requested_task_id)
-            if launched is not None:
-                return launched
-        result = start_task(arguments)
-        if registry:
-            task = registry.task(result["task_id"])
-            result.update(workflow_id=task["workflow_id"], worktree=task["path"],
-                          entrypoint=str(Path(registry.setting("primary_root")) / "workflow-monitor.exe"))
-        return result
-    if action_id == "state.update":
-        return state_update(_action_namespace(
-            fields, goal=None, judgment=None, breakpoint=None, blocker=None,
-            current_step=None, status=None, main_goal_version=None, next=None,
-        ))
-    if action_id == "attempt.update":
-        return attempt_update(_action_namespace(
-            fields, hypothesis=None, evidence=None, conclusion=None,
-            current_step=None, progress=None, next_step=None,
-        ))
-    if action_id == "task.finish":
-        record = read_active()
-        values = dict(fields)
-        values.pop("writer_stopped", None)
-        requested_task_id = values.pop("_task_id", None)
-        return finish_task(_action_namespace(
-            values,
-            task_id=requested_task_id or record["task_id"], result=None, note=None,
-            depends_on=None, deliverable=None, evidence=None, commit_message=None,
-            methods_action=None, main_goal=None, attempt_state=None,
-            goal=None, judgment=None, breakpoint=None, blocker=None,
-            current_step=None, status=None, main_goal_version=None, next=None,
-            stage_review=None, hypothesis=None, progress=None, conclusion=None,
-            clear=None, stage_update=None, reviews=None,
-        ))
-    if action_id == "task.recover":
-        return task_recover(_action_namespace({}, skip_auto_commit=False, reason=None))
-    if action_id == "task.recover_skip_commit":
-        return task_recover(_action_namespace(fields, skip_auto_commit=True))
-    if action_id == "task.abandon":
-        return task_abandon(_action_namespace(fields))
-    if action_id == "project.update":
-        return project_command(_action_namespace(
-            fields, project_command="update", description=None, big_goal=None,
-            main_goal_version=None,
-        ))
-    if action_id == "stage.start":
-        return stage_command(_action_namespace(fields, stage_command="start"))
-    if action_id == "stage.update":
-        return stage_command(_action_namespace(
-            fields, stage_command="update", summary=None, current_step=None,
-            next_step=None, blocker=None, evidence=None, status=None,
-            revision=None, pause_kind=None, pause_note=None,
-        ))
-    if action_id == "exploration.prepare_pr":
-        return prepare_pr()
-    if action_id == "exploration.archive":
-        return archive_attempt()
-    if action_id == "exploration.import":
-        return exploration_import(_action_namespace(fields))
-    catalog_defaults = {
-        "apply": False, "item_id": None, "purpose": None,
-        "id": None, "kind": None, "title": None, "summary": None, "path": None,
-        "entrypoint": None, "source": None, "tag": None, "meta": None, "status": None,
-        "clear_path": False, "clear_summary": False, "clear_source": False,
-        "clear_tags": False, "clear_metadata": False, "note": None,
-        "root": None, "dry_run": False, "name": None, "query": None,
-        "related_to": None, "all": False, "add_tag": None, "remove_tag": None,
-    }
-    catalog_names = {
-        "catalog.reconcile": "reconcile",
-        "catalog.add": "add", "catalog.update": "update", "catalog.archive": "archive",
-        "catalog.restore": "restore", "catalog.link": "link", "catalog.unlink": "unlink",
-        "catalog.scan": "scan", "catalog.ingest": "ingest",
-        "catalog.bulk_update": "bulk-update", "catalog.migrate": "migrate-layout",
-    }
-    if action_id.startswith("catalog.folder."):
-        values = {**catalog_defaults, **fields, "catalog_command": "folder", "folder_command": action_id.rsplit(".", 1)[1]}
-        return catalog_command(argparse.Namespace(**values), catalog_runtime())
-    if action_id in catalog_names:
-        values = {**catalog_defaults, **fields, "catalog_command": catalog_names[action_id]}
-        if action_id == "catalog.update":
-            values["item_id"] = fields["item_id"]
-        return catalog_command(argparse.Namespace(**values), catalog_runtime())
-    if action_id == "health.check":
-        check_repository(raise_on_error=True)
-        return {"status": "passed"}
-    if action_id == "db.verify":
-        return db_command(_action_namespace({}, db_command="verify", delete_legacy=False))
-    if action_id == "db.rebuild":
-        return db_command(_action_namespace({}, db_command="rebuild", delete_legacy=False))
-    if action_id == "db.migrate":
-        return db_command(_action_namespace(fields, db_command="migrate", delete_legacy=False))
-    if action_id == "install":
-        return {"status": install_git_hook(bool(fields.get("force")))}
-    if action_id == "update.check":
-        return check_latest_update(ROOT)
-    if action_id == "update.apply":
-        return run_update(ROOT)
-    raise WorkflowError(f"未实现的 Dashboard 动作：{action_id}")
-
-
 def dashboard_action_service() -> WorkflowActionService:
-    return build_action_service(
-        ROOT, state_provider=dashboard_action_state, executor=dashboard_execute_action,
-    )
-
-
-def cli_shared_action(args: argparse.Namespace) -> tuple[str, dict] | None:
-    """Map compatible CLI mutations to the same in-process action executor as Dashboard."""
-    action_id: str | None = None
-    if args.command == "start":
-        action_id = "task.start"
-    elif args.command == "end" and not getattr(args, "check_only", False):
-        action_id = "task.finish"
-    elif args.command == "state":
-        action_id = "state.update"
-    elif args.command == "attempt" and args.attempt_command == "update":
-        action_id = "attempt.update"
-    elif args.command == "project" and args.project_command == "update":
-        action_id = "project.update"
-    elif args.command == "stage" and args.stage_command in {"start", "update"}:
-        action_id = f"stage.{args.stage_command}"
-    elif args.command == "task":
-        if args.task_command in {"pause", "resume", "heartbeat"} or getattr(args, "task_id", None):
-            return None
-        if args.task_command == "abandon":
-            action_id = "task.abandon"
-        elif args.skip_auto_commit:
-            action_id = "task.recover_skip_commit"
-        else:
-            action_id = "task.recover"
-    elif args.command == "prepare-pr":
-        action_id = "exploration.prepare_pr"
-    elif args.command == "archive-attempt":
-        action_id = "exploration.archive"
-    elif args.command == "exploration" and args.exploration_command == "import":
-        action_id = "exploration.import"
-    if action_id is None:
-        return None
-    names = {field.name for field in action_spec(action_id).fields}
-    fields = {
-        name: getattr(args, name)
-        for name in names
-        if hasattr(args, name) and getattr(args, name) is not None
-    }
-    extra = ("stage", "new_stage", "previous_stage") if args.command == "start" else (
-        "hypothesis", "progress", "conclusion", "clear", "stage_update", "check_only", "reviews") if args.command == "end" else ()
-    for name in extra:
-        if hasattr(args, name):
-            fields[name] = getattr(args, name)
-    if args.command in {"start", "end"}:
-        fields["_task_id"] = args.task_id
-    if action_id == "task.finish":
-        fields["writer_stopped"] = True
-    return action_id, fields
+    return build_action_service(ROOT, state_provider=dashboard_action_state)

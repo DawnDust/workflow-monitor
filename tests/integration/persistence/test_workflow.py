@@ -14,14 +14,12 @@ import unittest
 from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 from project_hooks import __version__
 from project_hooks.ui.cli import commands as cli_module
 from project_hooks.infrastructure.persistence.active_task import load_active_state
 from project_hooks.infrastructure.persistence.database import repository
-from project_hooks.ui.cli.catalog_commands import CatalogRuntime, migrate_layout
 from project_hooks.infrastructure.persistence.read_model import (
     MaintenanceReadModel,
     action_overview_text,
@@ -165,17 +163,14 @@ class ProjectHooksSqliteTests(unittest.TestCase):
                           *extra_args, check=check)
 
     def update_state(self, breakpoint: str = "test completed") -> None:
-        self.hooks("state", "update", "--judgment", "test judgment", "--breakpoint", breakpoint,
+        self.hooks("report", "--judgment", "test judgment", "--breakpoint", breakpoint,
                    "--next", "continue testing", "--blocker", "none")
 
     def end(self, task_id: str, *, state: str | None = None,
-            stage_review: str | None = "reviewed-no-change", main_goal: str | None = None,
+            stage_review: str | None = "reviewed-no-change",
             check: bool = True) -> subprocess.CompletedProcess[str]:
         args = ["end", task_id, "--result", "completed",
-                "--methods-action", "updated", "--note", "test completed",
-                "--evidence", "unit test"]
-        if main_goal:
-            args += ["--main-goal", main_goal]
+                "--note", "test completed", "--evidence", "unit test"]
         if state:
             args += ["--attempt-state", state]
         if stage_review:
@@ -226,10 +221,11 @@ class ProjectHooksSqliteTests(unittest.TestCase):
 
     def test_compact_checkpoint_and_attempt_keep_task_identity(self) -> None:
         self.start("20260914_compact_experiment_001", "--track", "experiment", "--topic", "compact")
-        checkpoint = json.loads(self.hooks("state", "update", "--current-step", "Working", "--compact").stdout)
-        attempt = json.loads(self.hooks("attempt", "update", "--progress", "Evidence collected", "--next-step", "Review", "--compact").stdout)
+        checkpoint = json.loads(self.hooks(
+            "report", "--current-step", "Working", "--progress", "Evidence collected", "--next", "Review", "--compact"
+        ).stdout)
+        attempt = json.loads(self.hooks("attempt", "show").stdout)
         self.assertEqual(checkpoint["task_id"], "20260914_compact_experiment_001")
-        self.assertEqual(attempt["task_id"], "20260914_compact_experiment_001")
         self.assertEqual(attempt["next_step"], "Review")
 
     def test_concurrent_automatic_start_has_one_owner(self) -> None:
@@ -279,7 +275,7 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         task_id = "20260811_checkpoint_v4_001"
         self.start(task_id)
         self.hooks(
-            "state", "update", "--current-step", "implement projection",
+            "report", "--current-step", "implement projection",
             "--judgment", "checkpoint wins", "--breakpoint", "read model",
             "--next", "run tests", "--blocker", "none",
         )
@@ -311,20 +307,18 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         self.assertIn("task.checkpointed", event_types)
         self.assertNotIn("project_state.updated", event_types)
 
-    def test_state_compatibility_aliases_route_without_goal_duplication(self) -> None:
-        task_id = "20260811_state_alias_v4_001"
-        self.start(task_id)
-        accepted = json.loads(self.hooks(
-            "state", "update", "--status", "working", "--goal", "test database workflow",
-        ).stdout)
-        self.assertEqual(accepted["current_step"], "working")
-        self.assertTrue(accepted["warnings"])
-        rejected = self.hooks("state", "update", "--goal", "different goal", check=False)
-        self.assertNotEqual(rejected.returncode, 0)
-        self.assertIn("stage update / project update", rejected.stderr)
-        version = self.hooks("state", "update", "--main-goal-version", "v2", check=False)
-        self.assertNotEqual(version.returncode, 0)
-        self.assertIn("project update --main-goal-version", version.stderr)
+    def test_retired_legacy_commands_are_rejected(self) -> None:
+        for argv in (
+            ("db", "migrate"),
+            ("catalog", "migrate-layout"),
+            ("program", "migrate-analysis"),
+            ("exploration", "import", "archive/research/x"),
+            ("archive-attempt",),
+            ("state", "update", "--current-step", "x"),
+            ("attempt", "update", "--progress", "x"),
+        ):
+            rejected = self.hooks(*argv, check=False)
+            self.assertNotEqual(rejected.returncode, 0, argv)
 
     def test_exploration_without_stage_is_blocked_before_branch_or_event(self) -> None:
         before = (self.root / "maintenance/events.jsonl").read_bytes()
@@ -451,7 +445,6 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         self.update_state()
         false_update = self.hooks(
             "end", task_id, "--result", "completed",
-            "--methods-action", "reviewed-no-change", "--main-goal", "unchanged",
             "--note", "reviewed", "--stage-review", "updated", check=False,
         )
         self.assertNotEqual(false_update.returncode, 0)
@@ -712,7 +705,7 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         task_id = "20260723_synced_overview_001"
         self.start(task_id)
         self.hooks(
-            "state", "update",
+            "report",
             "--status", "已验证，准备发布",
             "--judgment", "改动可提交",
             "--breakpoint", "测试通过，待提交推送",
@@ -813,8 +806,6 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         result = json.loads(self.hooks(
             "end", task_id,
             "--result", "completed",
-            "--methods-action", "updated",
-            "--main-goal", "unchanged",
             "--note", "one-step completion",
             "--evidence", "unit test",
             "--status", "已完成",
@@ -909,7 +900,7 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         task_id = "20260723_task_detail_001"
         self.start(task_id, "--track", "research", "--topic", "task-detail")
         self.update_state("task details ready")
-        self.hooks("attempt", "update", "--hypothesis", "task links are sufficient", "--evidence", "records share task id",
+        self.hooks("report", "--hypothesis", "task links are sufficient", "--evidence", "records share task id",
                    "--conclusion", "aggregation is deterministic")
         self.end(task_id, state="validated")
         self.commit_all("record task detail experiment")
@@ -959,14 +950,15 @@ class ProjectHooksSqliteTests(unittest.TestCase):
 
         attempt_id = "20260801_stage_attempt_001"
         self.start(attempt_id, "--track", "research", "--topic", "stage-progress")
-        updated = json.loads(self.hooks(
-            "attempt", "update", "--current-step", "Calibrate model",
-            "--progress", "Baseline completed", "--next-step", "Run corner cases",
-        ).stdout)
+        self.update_state("attempt progress recorded")
+        self.hooks(
+            "report", "--current-step", "Calibrate model",
+            "--progress", "Baseline completed", "--next", "Run corner cases",
+        )
+        updated = json.loads(self.hooks("attempt", "show").stdout)
         self.assertEqual(updated["stage_id"], "validation")
         self.assertEqual(updated["current_step"], "Calibrate model")
         self.assertEqual(updated["progress"], "Baseline completed")
-        self.update_state("attempt progress recorded")
         self.end(attempt_id, state="active")
         self.commit_all("record active stage exploration")
         self.git("switch", "main")
@@ -1192,7 +1184,7 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         task_id = "20260723_search_index_001"
         self.start(task_id, "--track", "research", "--topic", "search-index")
         self.update_state("search index complete")
-        self.hooks("attempt", "update", "--hypothesis", "search is complete", "--evidence", "all kinds mapped",
+        self.hooks("report", "--hypothesis", "search is complete", "--evidence", "all kinds mapped",
                    "--conclusion", "shared index works")
         self.end(task_id, state="validated")
         snapshot = MaintenanceReadModel(
@@ -1209,55 +1201,6 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         task = next(item for item in snapshot["search_index"] if item["kind"] == "task")
         self.assertEqual((task["status_code"], task["status"]), ("unspecified", "未标注"))
         self.assertEqual((task["archive_status_code"], task["merge_status_code"]), ("not_applicable", "not_applicable"))
-
-    def test_legacy_migration_is_complete_idempotent_and_deletes_sources(self) -> None:
-        maintenance = self.root / "maintenance"
-        (maintenance / "change_archive.md").write_text(
-            "| 探索简单总结 | 任务/批次 | 任务或产物时间（Asia/Shanghai） | 时间证据 | 状态摘要 |\n"
-            "|:---|:---|:---|:---|:---|\n| old task | 20260722_old_001 | 2026-07-22 10:00:00 | proof | success |\n",
-            encoding="utf-8")
-        (maintenance / "decision_log.md").write_text(
-            "| ID | 时间（Asia/Shanghai） | 决策 | 替代方案 | 依据 | 重开条件 |\n|:---|:---|:---|:---|:---|:---|\n"
-            "| D-20260722-001 | 2026-07-22 10:00:00 | use db | text | query | new backend |\n", encoding="utf-8")
-        (maintenance / "current_task.md").write_text(
-            "# 当前任务与交接\n\n**最后更新**：2026-07-22 10:00:00（Asia/Shanghai）\n**当前状态**：完成\n**主目标版本**：v2\n\n"
-            "## 当前主目标\n\nGoal\n\n## 当前判决\n\nDecision\n\n## 真实断点\n\nBreakpoint\n\n## 接下来三步\n\n1. Next\n\n"
-            "## 当前阻塞\n\nNone\n\n## 最近交接\n\n| 任务时间（Asia/Shanghai） | 本次任务 | 结果与真实断点 | 主目标变化 |\n"
-            "|:---|:---|:---|:---|\n| 2026-07-22 10:00:00 | migrated | ok | unchanged |\n", encoding="utf-8")
-        (maintenance / "exploration_log.md").write_text(
-            "| 分支 | 目标 | 结果 | 证据 | PR 或归档分支 |\n|:---|:---|:---|:---|:---|\n"
-            "| archive/research/x | goal | negative | proof | archive/research/x |\n", encoding="utf-8")
-        history = self.root / ".project_hooks/history"
-        history.mkdir(parents=True)
-        (history / "20260722_receipt_001.json").write_text(json.dumps({
-            "start": {"task_id": "20260722_receipt_001", "started_at": "2026-07-22 09:00:00", "declaration": {"scope": "receipt"}, "git": {"branch": "main"}},
-            "end": {"finished_at": "2026-07-22 09:30:00", "result": "completed", "route": "unchanged", "note": "done", "git": {"commit": "abc"}},
-        }), encoding="utf-8")
-
-        first = json.loads(self.hooks("db", "migrate").stdout)
-        rerun = self.hooks("db", "migrate", check=False)
-        self.assertEqual(rerun.returncode, 0, rerun.stderr)
-        second = json.loads(rerun.stdout)
-        self.assertEqual(first["counts"], second["counts"])
-        deletion = self.hooks("db", "migrate", "--delete-legacy", check=False)
-        self.assertEqual(deletion.returncode, 0, deletion.stderr)
-        deleted = json.loads(deletion.stdout)
-        self.assertTrue(deleted["legacy_deleted"])
-        for name in ("change_archive.md", "decision_log.md", "current_task.md", "exploration_log.md"):
-            self.assertFalse((maintenance / name).exists())
-        self.assertFalse(history.exists())
-        context = json.loads(self.hooks("context", "--format", "json").stdout)
-        self.assertEqual(context["state"]["goal"], "Goal")
-        migrated_events = load_events(maintenance / "events.jsonl")
-        self.assertTrue(any(item["event_type"] == "legacy.project_state_imported" for item in migrated_events))
-        self.assertTrue(any(item["event_type"] == "project.profile_updated" for item in migrated_events))
-        self.assertFalse(any(
-            item["event_type"] == "project_state.updated" and item.get("schema_version") == 4
-            for item in migrated_events
-        ))
-        self.assertEqual(context["field_sources"]["main_goal_version"]["event_type"], "project.profile_updated")
-        self.assertFalse(any(item["event_type"] == "decision.recorded" for item in migrated_events))
-        self.assertGreaterEqual(len(json.loads(self.hooks("history", "--format", "json").stdout)), 2)
 
     def test_end_requires_state_update(self) -> None:
         task_id = "20260722_state_001"
@@ -1314,7 +1257,7 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         task_id = "20260722_validated_001"
         self.start(task_id, "--track", "experiment", "--topic", "solver-check")
         self.update_state()
-        self.hooks("attempt", "update", "--hypothesis", "solver is correct", "--evidence", "tests passed",
+        self.hooks("report", "--hypothesis", "solver is correct", "--evidence", "tests passed",
                    "--conclusion", "criteria satisfied")
         self.end(task_id, state="validated")
         self.commit_all("validated attempt")
@@ -1323,16 +1266,12 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         self.assertEqual(result["merge_method"], "squash_pr")
         self.assertFalse(result["network_actions_performed"])
 
-        rejected = self.hooks("archive-attempt", check=False)
-        self.assertNotEqual(rejected.returncode, 0)
-        self.assertIn("exploration archive-validated", rejected.stderr)
-
     def test_validated_exploration_can_be_archived_after_squash_merge(self) -> None:
         branch = "research/integrated-success"
         task_id = "20260722_integrated_success_001"
         self.start(task_id, "--track", "research", "--topic", "integrated-success")
         self.update_state("validated and ready")
-        self.hooks("attempt", "update", "--hypothesis", "hypothesis holds", "--evidence", "independent checks passed",
+        self.hooks("report", "--hypothesis", "hypothesis holds", "--evidence", "independent checks passed",
                    "--conclusion", "validated")
         self.end(task_id, state="validated")
         self.commit_all("validated successful exploration")
@@ -1395,7 +1334,7 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         self.start(first_task, "--track", "experiment", "--topic", "branch-scoped")
         self.update_state("first cycle complete")
         self.hooks(
-            "attempt", "update", "--hypothesis", "one branch is one exploration",
+            "report", "--hypothesis", "one branch is one exploration",
             "--evidence", "first cycle evidence", "--conclusion", "first cycle supports it",
         )
         self.end(first_task, state="validated")
@@ -1411,7 +1350,7 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         self.assertEqual(current["exploration_id"], branch)
 
         self.update_state("second cycle complete")
-        self.hooks("attempt", "update", "--evidence", "second cycle evidence")
+        self.hooks("report", "--evidence", "second cycle evidence")
         self.end(second_task, state="validated")
         self.commit_all("second exploration cycle")
 
@@ -1462,7 +1401,7 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         self.start(task_id, "--track", "experiment", "--topic", "historical-tree-proof")
         self.update_state("validated exploration snapshot")
         self.hooks(
-            "attempt", "update", "--hypothesis", "history rewrite remains verifiable",
+            "report", "--hypothesis", "history rewrite remains verifiable",
             "--evidence", "the complete branch tree is recorded in main history",
             "--conclusion", "the exact tree is an integration proof",
         )
@@ -1559,37 +1498,6 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         (self.root / "dirty.txt").unlink()
         bad = self.start("20260722_bad_001", "--track", "research", "--topic", "Bad_Name", check=False)
         self.assertNotEqual(bad.returncode, 0)
-
-    def test_negative_attempt_archive_and_main_import(self) -> None:
-        task_id = "20260722_negative_001"
-        self.start(task_id, "--track", "research", "--topic", "failed-model")
-        self.update_state()
-        self.hooks("attempt", "update", "--hypothesis", "model works", "--evidence", "counterexample",
-                   "--conclusion", "model rejected")
-        self.end(task_id, state="negative")
-        self.commit_all("negative attempt")
-        archived = json.loads(self.hooks("archive-attempt").stdout)
-        self.assertEqual(archived["branch"], "archive/research/failed-model")
-        self.commit_all("archive attempt")
-        self.git("switch", "main")
-        stable = "20260722_import_001"
-        self.start(stable)
-        self.update_state()
-        imported = self.hooks("exploration", "import", "archive/research/failed-model", check=False)
-        self.assertEqual(imported.returncode, 0, imported.stderr)
-        self.end(stable)
-        explorations = json.loads(self.hooks("explorations", "--format", "json").stdout)
-        self.assertEqual(explorations[0]["result"], "negative")
-        archived_snapshot = MaintenanceReadModel(
-            self.root / ".project_hooks/maintenance.sqlite3",
-            self.root / "maintenance/events.jsonl",
-            lambda: "main",
-        ).dashboard_snapshot()
-        archived_record = next(
-            item for item in archived_snapshot["search_index"]
-            if item["kind"] == "exploration" and item["summary"] == "negative"
-        )
-        self.assertEqual(archived_record["status"], "已归档")
 
     def test_abandoning_a_task_does_not_mark_its_exploration_abandoned(self):
         branch = "research/abandoned-display"
@@ -2016,93 +1924,17 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         self.assertEqual(mismatch.returncode, 0)
         self.assertEqual(json.loads(mismatch.stdout)["kind"], "other")
 
-    def test_program_directory_is_unmonitored_and_analysis_migration_preserves_history(self) -> None:
-        task_id = "20260809_program_migration_001"
-        self.start(task_id)
-        bundle = self.root / "resources/analysis/monte-carlo"
-        bundle.mkdir(parents=True)
-        (bundle / "main.py").write_text("print('run')\n", encoding="utf-8")
-        (bundle / "model.py").write_text("VALUE = 1\n", encoding="utf-8")
+    def test_program_directory_is_unmonitored_by_catalog_and_check(self) -> None:
+        self.start("20260809_program_unmonitored_001")
         (self.root / "program/README.md").write_text("existing program", encoding="utf-8")
-
-        item = {
-            "item_id": "legacy-program", "kind": "simulation", "title": "Monte Carlo",
-            "summary": "legacy bundle", "path": "resources/analysis/monte-carlo",
-            "status": "active", "tags": [], "source": "", "metadata": {"entry_type": "bundle"},
-            "created_at": "2026-08-09 00:00:00（Asia/Shanghai）",
-        }
-        folder = {
-            "folder_id": "legacy-program-folder", "path": "resources/analysis/monte-carlo",
-            "name": "Monte Carlo", "purpose": "legacy program", "status": "active",
-            "created_at": "2026-08-09 00:00:00（Asia/Shanghai）",
-        }
-        relation = {
-            "relation_id": "legacy-program-relation", "source_id": "legacy-program",
-            "target_id": "reference-theory", "relation_type": "supports", "note": "history",
-            "created_at": "2026-08-09 00:00:00（Asia/Shanghai）",
-        }
-        reference_path = self.root / "resources/theory/reference.md"
-        reference_path.write_text("# Reference", encoding="utf-8")
-        reference_item = {
-            "item_id": "reference-theory", "kind": "theory", "title": "Reference",
-            "summary": "", "path": "resources/theory/reference.md", "status": "active",
-            "tags": [], "source": "", "metadata": {},
-            "created_at": "2026-08-09 00:00:00（Asia/Shanghai）",
-        }
-        append_events(self.root / "maintenance/events.jsonl", self.root / ".project_hooks", [
-            new_event("catalog.item_upserted", branch="main", task_id=task_id,
-                      payload=item, timezone="Asia/Shanghai"),
-            new_event("catalog.item_upserted", branch="main", task_id=task_id,
-                      payload=reference_item, timezone="Asia/Shanghai"),
-            new_event("catalog.folder_upserted", branch="main", task_id=task_id,
-                      payload=folder, timezone="Asia/Shanghai"),
-            new_event("catalog.relation_upserted", branch="main", task_id=task_id,
-                      payload=relation, timezone="Asia/Shanghai"),
-        ])
-
-        preview = json.loads(self.hooks("program", "migrate-analysis").stdout)
-        self.assertTrue(preview["dry_run"])
-        self.assertEqual(preview["move_count"], 1)
-        self.assertEqual(preview["items_to_archive"], ["legacy-program"])
-        self.assertTrue(bundle.is_dir())
+        (self.root / "program/solver.py").write_text("VALUE = 1\n", encoding="utf-8")
         self.assertEqual(self.hooks("check", check=False).returncode, 0)
         self.assertFalse(any(d["path"] == "resources/analysis" for d in
                              MaintenanceReadModel(self.root / ".project_hooks/maintenance.sqlite3",
                                                   self.root / "maintenance/events.jsonl",
                                                   lambda: "main").dashboard_snapshot()["resource_directories"]))
-
-        applied = json.loads(self.hooks("program", "migrate-analysis", "--apply").stdout)
-        self.assertEqual(applied["moved"], 1)
-        self.assertEqual(applied["archived_items"], 1)
-        self.assertEqual(applied["archived_folders"], 1)
-        self.assertTrue((self.root / "program/monte-carlo/main.py").is_file())
-        self.assertTrue((self.root / "program/README.md").is_file())
-        self.assertFalse((self.root / "resources/analysis").exists())
-        details = json.loads(self.hooks("catalog", "show", "legacy-program", "--format", "json").stdout)
-        self.assertEqual(details["item"]["status"], "archived")
-        self.assertEqual(details["relations"][0]["relation_id"], "legacy-program-relation")
-        self.assertEqual(self.hooks("catalog", "folder", "index").stdout.count("resources/analysis"), 0)
         scan = json.loads(self.hooks("catalog", "scan", "--dry-run").stdout)
         self.assertFalse(any(change.get("path", "").startswith("program/") for change in scan["changes"]))
-        self.assertEqual(self.hooks("check", check=False).returncode, 0)
-        events_before = (self.root / "maintenance/events.jsonl").read_bytes()
-        repeated = json.loads(self.hooks("program", "migrate-analysis", "--apply").stdout)
-        self.assertTrue(repeated["already_migrated"])
-        self.assertEqual((self.root / "maintenance/events.jsonl").read_bytes(), events_before)
-
-    def test_program_analysis_migration_refuses_conflicts_without_partial_moves(self) -> None:
-        self.start("20260809_program_migration_conflict_001")
-        (self.root / "resources/analysis/solver").mkdir(parents=True)
-        (self.root / "resources/analysis/solver/main.py").write_text("old", encoding="utf-8")
-        (self.root / "program/solver").mkdir()
-        (self.root / "program/solver/main.py").write_text("new", encoding="utf-8")
-        preview = json.loads(self.hooks("program", "migrate-analysis").stdout)
-        self.assertEqual(preview["conflict_count"], 1)
-        rejected = self.hooks("program", "migrate-analysis", "--apply", check=False)
-        self.assertNotEqual(rejected.returncode, 0)
-        self.assertIn("未移动文件", rejected.stderr)
-        self.assertEqual((self.root / "resources/analysis/solver/main.py").read_text(encoding="utf-8"), "old")
-        self.assertEqual((self.root / "program/solver/main.py").read_text(encoding="utf-8"), "new")
 
     def test_catalog_rejects_non_simulation_directory_bundle(self) -> None:
         self.start("20260809_non_simulation_bundle_001")
@@ -2114,85 +1946,6 @@ class ProjectHooksSqliteTests(unittest.TestCase):
             "--path", "resources/theory/theory-project", check=False,
         )
         self.assertIn("只有 simulation 类型可以登记目录资料包", result.stderr)
-
-    def test_catalog_migrate_layout_previews_preserves_ids_and_rejects_conflicts(self) -> None:
-        task_id = "20260801_catalog_migrate_001"
-        self.start(task_id)
-        legacy = self.root / "theory/legacy.md"
-        legacy.parent.mkdir()
-        legacy.write_text("# Legacy\n", encoding="utf-8")
-        item_id = "theory-legacy"
-        event = {
-            "event_id": "legacy-catalog-item",
-            "schema_version": 3,
-            "event_type": "catalog.item_upserted",
-            "occurred_at": "2026-08-01 14:00:00（Asia/Shanghai）",
-            "branch": "main",
-            "task_id": task_id,
-            "payload": {
-                "item_id": item_id, "kind": "theory", "title": "Legacy",
-                "summary": "keep", "path": "theory/legacy.md", "status": "active",
-                "tags": ["core"], "source": "legacy", "metadata": {},
-                "created_at": "2026-08-01 14:00:00（Asia/Shanghai）",
-            },
-        }
-        journal = self.root / "maintenance/events.jsonl"
-        append_events(journal, self.root / ".project_hooks", [event])
-        connection = rebuild(self.root / ".project_hooks/maintenance.sqlite3", journal)
-        connection.close()
-
-        preview = json.loads(self.hooks("catalog", "migrate-layout", "--dry-run").stdout)
-        self.assertTrue(preview["dry_run"])
-        self.assertEqual(preview["move_count"], 1)
-        self.assertTrue(legacy.is_file())
-        migrated = json.loads(self.hooks("catalog", "migrate-layout").stdout)
-        self.assertEqual(migrated["migrated"], 1)
-        self.assertFalse(legacy.exists())
-        target = self.root / "resources/theory/legacy.md"
-        self.assertTrue(target.is_file())
-        item = json.loads(self.hooks("catalog", "show", item_id, "--format", "json").stdout)["item"]
-        self.assertEqual(item["path"], "resources/theory/legacy.md")
-        self.assertEqual(item["tags"], ["core"])
-
-        conflict_source = self.root / "source/conflict.pdf"
-        conflict_source.parent.mkdir()
-        conflict_source.write_bytes(b"old")
-        conflict_target = self.root / "resources/source/conflict.pdf"
-        conflict_target.write_bytes(b"new")
-        conflict = json.loads(self.hooks("catalog", "migrate-layout", "--dry-run").stdout)
-        self.assertEqual(conflict["conflict_count"], 1)
-        rejected = self.hooks("catalog", "migrate-layout", check=False)
-        self.assertIn("目标冲突", rejected.stderr)
-        self.assertEqual(conflict_source.read_bytes(), b"old")
-        self.assertEqual(conflict_target.read_bytes(), b"new")
-
-    def test_catalog_migrate_layout_rolls_back_files_when_event_persist_fails(self) -> None:
-        self.hooks("install")
-        source = self.root / "data/rollback.csv"
-        source.parent.mkdir()
-        source.write_text("x\n1\n", encoding="utf-8")
-        database_path = self.root / ".project_hooks/maintenance.sqlite3"
-
-        def connection_factory():
-            connection = sqlite3.connect(database_path)
-            connection.row_factory = sqlite3.Row
-            return repository(connection)
-
-        runtime = CatalogRuntime(
-            root=self.root,
-            database=connection_factory,
-            emit=lambda kind, **values: {"event_type": kind, **values},
-            persist=lambda _events: (_ for _ in ()).throw(RuntimeError("injected persist failure")),
-            write_context=lambda: ({"task_id": "migration", "git": {"track": "stable"}}, "main"),
-            timestamp=lambda: "2026-08-01 14:00:00（Asia/Shanghai）",
-            has_active_task=lambda: True,
-            auto_start=lambda _name: {},
-            auto_finish=lambda _success, _note, _evidence: {},
-        )
-        with self.assertRaisesRegex(RuntimeError, "injected persist failure"):
-            migrate_layout(SimpleNamespace(dry_run=False), runtime)
-        self.assertTrue(source.is_file())
-        self.assertFalse((self.root / "resources/data/rollback.csv").exists())
 
     def test_catalog_writes_require_active_task_and_v1_events_remain_supported(self) -> None:
         rejected = self.hooks(
@@ -2480,7 +2233,8 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         self.assertNotIn("pre-commit", basic)
         advanced = self.hooks("--help-all").stdout
         self.assertIn("prepare-pr", advanced)
-        self.assertIn("archive-attempt", advanced)
+        self.assertIn("exploration", advanced)
+        self.assertNotIn("archive-attempt", advanced)
         self.assertIn("db", advanced)
         self.assertNotIn("pre-commit", advanced)
 

@@ -54,7 +54,7 @@ def search_records(model, events, *, integration_statuses=None, integration_read
             item["evidence"] = json.loads(item.pop("evidence_json"))
             item["acceptance"] = json.loads(item.pop("acceptance_json"))
             records.append({
-                "kind": "stage", "kind_label": "篇章", "target": "research-stages", "record_id": key,
+                "kind": "stage", "kind_label": "篇章", "target": "overview", "record_id": key,
                 "occurred_at": event["occurred_at"], "branch": event["branch"], "title": item["title"],
                 "summary": item.get("summary") or item.get("goal"), "status": item["status"], "status_code": item["status"],
                 "archive_status_code": "unarchived", "merge_status_code": "not_applicable",

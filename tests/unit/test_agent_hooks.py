@@ -167,6 +167,68 @@ class AgentHooksTests(unittest.TestCase):
         )
         self.assertEqual(sqlite_cli_deny["decision"], "deny")
 
+        # False positive 1: stderr redirect or non-protected output should not trigger deny.
+        redir_ok = handle_hook_payload(
+            {
+                "hookEventName": "PreToolUse",
+                "cwd": str(self.root),
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "py -3.12 -c \"print('maintenance/events.jsonl')\" > tmp.log 2>&1"},
+                },
+            },
+            project_finder=lambda _path: self.root,
+            context_loader=lambda _path: "",
+        )
+        self.assertEqual(redir_ok, {"decision": "ask"})
+
+        # False positive 2: git merge-base / git merge-tree should not match git merge.
+        merge_base_ok = handle_hook_payload(
+            {
+                "hookEventName": "PreToolUse",
+                "cwd": str(self.root),
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "git merge-base main HEAD"},
+                },
+            },
+            project_finder=lambda _path: self.root,
+            context_loader=lambda _path: "",
+        )
+        self.assertEqual(merge_base_ok, {"decision": "ask"})
+
+        # Bypass 1: multi-segment command mentioning workflow-monitor.exe before destructive op.
+        chained_bypass = handle_hook_payload(
+            {
+                "hookEventName": "PreToolUse",
+                "cwd": str(self.root),
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "echo workflow-monitor.exe && Remove-Item .project_hooks/active-task.json"},
+                },
+            },
+            project_finder=lambda _path: self.root,
+            context_loader=lambda _path: "",
+        )
+        self.assertEqual(chained_bypass["decision"], "deny")
+
+        # Bypass 2: linked worktree targeting primary repo protected file.
+        wt_root = self.root / ".worktrees" / "exp-1"
+        wt_root.mkdir(parents=True)
+        wt_to_main = handle_hook_payload(
+            {
+                "hookEventName": "PreToolUse",
+                "cwd": str(wt_root),
+                "toolCall": {
+                    "name": "edit_file",
+                    "args": {"Path": str(self.root / "maintenance/events.jsonl")},
+                },
+            },
+            project_finder=lambda _path: wt_root,
+            context_loader=lambda _path: "",
+        )
+        self.assertEqual(wt_to_main["decision"], "deny")
+
     def test_pre_tool_use_outside_project_and_malformed_return_ask(self) -> None:
         outside = handle_hook_payload(
             {

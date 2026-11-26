@@ -15,15 +15,23 @@ _DESTRUCTIVE_TARGET_RE = re.compile(
     r"\.git[\\/]workflow-monitor[\\/]registry\.sqlite3(?:-wal|-shm)?)",
     re.IGNORECASE,
 )
-_DESTRUCTIVE_OP_RE = re.compile(
+_DESTRUCTIVE_CMD_OP_RE = re.compile(
     r"(?:\b(?:rm|rmdir|del|erase|remove-item|ri|clear-content|set-content|out-file|"
-    r"truncate)\b|(?<!\.)\bsqlite3\b|>>?)",
+    r"truncate)\b|(?<!\.)\bsqlite3(?:\.exe)?\b)",
     re.IGNORECASE,
 )
-_WORKFLOW_MONITOR_RE = re.compile(r"\bworkflow-monitor(?:\.exe)?\b", re.IGNORECASE)
+_DESTRUCTIVE_REDIR_RE = re.compile(
+    r"(?:^|[\s'\"])(?:\d?>>?)\s*['\"]?[^\s;&|]*?"
+    r"(?:maintenance[\\/]events\.jsonl|\.project_hooks[\\/]active-task(?:\.json)?|"
+    r"\.project_hooks[\\/]maintenance\.sqlite3(?:-wal|-shm)?|"
+    r"\.git[\\/]workflow-monitor[\\/]registry\.sqlite3(?:-wal|-shm)?)",
+    re.IGNORECASE,
+)
+_SEGMENT_SPLIT_RE = re.compile(r"\s*(?:&&|\|\||[;\r\n|])\s*")
+_WORKFLOW_MONITOR_RE = re.compile(r"^\s*(?:['\"]?(?:\.[\\/])?(?:[^\s'\"]*[\\/])?workflow-monitor(?:\.exe)?['\"]?)\b", re.IGNORECASE)
 _HIGH_RISK_COMMAND_RE = re.compile(
-    r"(?:\bgit\s+(?:push|merge)\b|\bgh\s+pr\s+merge\b|"
-    r"\btask\s+abandon\b|\bdb\s+rebuild\b)",
+    r"(?:\bgit\s+(?:push|merge)(?![\w-])\b|\bgh\s+pr\s+merge(?![\w-])\b|"
+    r"\btask\s+abandon(?![\w-])\b|\bdb\s+rebuild(?![\w-])\b)",
     re.IGNORECASE,
 )
 
@@ -78,6 +86,21 @@ def _is_protected_relative(relative: str) -> bool:
     )
 
 
+def _roots_to_check(resolved_root: Path) -> list[Path]:
+    roots = [resolved_root]
+    if resolved_root.parent.name.lower() == ".worktrees":
+        roots.append(resolved_root.parent.parent.resolve())
+    return roots
+
+
+def _is_segment_destructive(segment: str) -> bool:
+    if not segment or _WORKFLOW_MONITOR_RE.search(segment):
+        return False
+    if _DESTRUCTIVE_REDIR_RE.search(segment):
+        return True
+    return bool(_DESTRUCTIVE_TARGET_RE.search(segment) and _DESTRUCTIVE_CMD_OP_RE.search(segment))
+
+
 def _handle_pre_tool_use(payload: dict, project_root: Path | None) -> dict:
     ask = {"decision": "ask"}
     if project_root is None:
@@ -98,9 +121,12 @@ def _handle_pre_tool_use(payload: dict, project_root: Path | None) -> dict:
             resolved_root = project_root.resolve()
         except OSError:
             return ask
-        if target is None or not target.is_relative_to(resolved_root):
+        if target is None:
             return ask
-        relative = target.relative_to(resolved_root).as_posix().lower()
+        matched_root = next((r for r in _roots_to_check(resolved_root) if target.is_relative_to(r)), None)
+        if matched_root is None:
+            return ask
+        relative = target.relative_to(matched_root).as_posix().lower()
         if _is_protected_relative(relative):
             return {
                 "decision": "deny",
@@ -111,11 +137,7 @@ def _handle_pre_tool_use(payload: dict, project_root: Path | None) -> dict:
         command = str(args.get("CommandLine") or args.get("command") or "").strip()
         if not command:
             return ask
-        if (
-            not _WORKFLOW_MONITOR_RE.search(command)
-            and _DESTRUCTIVE_TARGET_RE.search(command)
-            and _DESTRUCTIVE_OP_RE.search(command)
-        ):
+        if any(_is_segment_destructive(seg.strip()) for seg in _SEGMENT_SPLIT_RE.split(command)):
             return {
                 "decision": "deny",
                 "reason": "禁止通过终端命令直接删除活动状态或改写事件日志/SQLite；请使用 workflow-monitor.exe 命令。",

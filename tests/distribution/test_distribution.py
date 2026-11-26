@@ -12,7 +12,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 from project_hooks import EXECUTABLE_NAME, __version__ as CURRENT_VERSION
-from project_hooks.ui.windows.icon import PNG_ICON
 from project_hooks.infrastructure.git.build_identity import (
     display_version,
     exe_matches_repository,
@@ -31,7 +30,6 @@ from project_hooks.infrastructure.system.updater import (
     check_latest_release,
     check_latest_update,
     check_update,
-    run_update,
     version_report,
     software_changes_since_release,
     verify_digest,
@@ -64,13 +62,12 @@ class DistributionTests(unittest.TestCase):
 
     def test_local_update_flags_preserve_remote_manifest_compatibility(self):
         from project_hooks.ui.cli.parser import build_parser
-        from project_hooks.ui.cli.entrypoint import main
-        import io
-        args = build_parser().parse_args(["update", "--to", CURRENT_VERSION, "--manifest-url", "file:///manifest.json"])
-        self.assertEqual(args.to, CURRENT_VERSION)
-        with patch("sys.stderr", new_callable=io.StringIO) as error:
-            self.assertEqual(main(["update", "--from-exe", "test.exe", "--manifest-url", "file:///manifest.json"]), 1)
-        self.assertIn("--from-exe", error.getvalue())
+        from project_hooks.ui.cli.errors import WorkflowError
+        args = build_parser().parse_args(["update", "--from-exe", "test.exe", "--check"])
+        self.assertTrue(args.check)
+        for retired in (["update", "--to", CURRENT_VERSION], ["update", "--manifest-url", "file:///manifest.json"]):
+            with self.assertRaises(WorkflowError):
+                build_parser().parse_args(retired)
 
     def test_understanding_guide_install_update_and_customization(self):
         self.init()
@@ -233,8 +230,9 @@ class DistributionTests(unittest.TestCase):
         initialize_project(self.root, version, unified=False)
 
     def test_application_icon_assets_are_present(self) -> None:
-        self.assertTrue(PNG_ICON.is_file())
-        self.assertTrue(PNG_ICON.with_suffix(".ico").is_file())
+        png_icon = SOURCE_ROOT / "project_hooks/ui/windows/assets/workflow_monitor_icon.png"
+        self.assertTrue(png_icon.is_file())
+        self.assertTrue(png_icon.with_suffix(".ico").is_file())
 
     def test_frozen_builder_embeds_physics_roadmap_template(self) -> None:
         build_script = (SOURCE_ROOT / "scripts/build_windows_exe.py").read_text(encoding="utf-8")
@@ -294,7 +292,7 @@ class DistributionTests(unittest.TestCase):
         self.assertEqual(parser.parse_args([]).channel, "test")
         self.assertEqual(parser.parse_args(["--channel", "stable"]).channel, "stable")
         build_script = (SOURCE_ROOT / "scripts/build_windows_exe.py").read_text(encoding="utf-8")
-        self.assertIn('"--name", "workflow-monitor"', build_script)
+        self.assertIn('name="workflow-monitor"', build_script)
 
     def test_init_creates_project_without_copying_software_source(self) -> None:
         result = initialize_project(self.root, CURRENT_VERSION)
@@ -848,25 +846,6 @@ class DistributionTests(unittest.TestCase):
     def test_digest_mismatch_is_rejected(self) -> None:
         with self.assertRaises(UpdateError):
             verify_digest(b"payload", "0" * 64)
-        self.init("0.9.0")
-        self.commit()
-        journal = self.root / "maintenance/events.jsonl"
-        before = journal.read_bytes()
-        manifest = self.exe_release(digest_override="0" * 64)
-        with patch("project_hooks.infrastructure.system.updater.is_frozen", return_value=True):
-            with self.assertRaises(UpdateError):
-                run_update(self.root, manifest_url=manifest.as_uri())
-        self.assertEqual(journal.read_bytes(), before)
-        self.assertFalse((self.root / ".project_hooks/runtime/current.json").exists())
-
-    def test_check_only_does_not_change_project(self) -> None:
-        self.init()
-        self.commit()
-        manifest = self.exe_release()
-        before = self.git("status", "--porcelain").stdout
-        result = run_update(self.root, check_only=True, manifest_url=manifest.as_uri())
-        self.assertEqual(result["status"], "current")
-        self.assertEqual(self.git("status", "--porcelain").stdout, before)
 
     def test_dashboard_update_check_is_read_only_without_update_preflight(self) -> None:
         self.init()
@@ -892,84 +871,6 @@ class DistributionTests(unittest.TestCase):
                 self.assertTrue(cli_commands.command_requires_project_lock(start))
                 with self.assertRaisesRegex(cli_commands.WorkflowError, "模板版本为 2.0.0"):
                     cli_commands.assert_project_version_compatible(start)
-
-    def test_frozen_update_caches_versioned_executable_and_writes_pointer(self) -> None:
-        self.init("0.9.0")
-        self.commit()
-        manifest = self.exe_release()
-        real_run = subprocess.run
-
-        def run_portable(command, *args, **kwargs):
-            if str(command[0]).endswith(EXECUTABLE_NAME):
-                self.assertEqual(kwargs["env"].get("PROJECT_HOOKS_UPDATE_CHILD"), "1")
-                self.assertIn("--minimum-event-schema", command)
-                child_commands.append(command)
-                selected = Path(command[command.index("--executable-path") + 1])
-                result = apply_project_update(self.root, CURRENT_VERSION, executable_path=selected)
-                return subprocess.CompletedProcess(
-                    args=command, returncode=0, stdout=json.dumps(result), stderr="",
-                )
-            return real_run(command, *args, **kwargs)
-
-        child_commands = []
-        with patch("project_hooks.infrastructure.system.updater.is_frozen", return_value=True):
-            with patch("project_hooks.infrastructure.system.updater.subprocess.run", side_effect=run_portable):
-                result = run_update(self.root, manifest_url=manifest.as_uri())
-
-        pointer = json.loads((
-            self.root / ".project_hooks/runtime/current.json"
-        ).read_text(encoding="utf-8"))
-        selected = Path(pointer["executable"])
-        self.assertEqual(result["status"], "updated")
-        self.assertTrue(selected.is_file())
-        self.assertEqual(selected.read_bytes(), b"test executable")
-        self.assertTrue(selected.is_relative_to((self.root / ".project_hooks/runtime").resolve()))
-        self.assertEqual(child_commands[0][0], str(selected))
-        self.assertIn("--executable-path", child_commands[0])
-
-    def test_same_version_different_build_is_reinstalled(self) -> None:
-        self.init()
-        self.commit()
-        manifest = self.exe_release(build_id="release-build")
-        real_run = subprocess.run
-
-        def run_portable(command, *args, **kwargs):
-            if str(command[0]).endswith(EXECUTABLE_NAME):
-                selected = Path(command[command.index("--executable-path") + 1])
-                result = apply_project_update(self.root, CURRENT_VERSION, executable_path=selected)
-                return subprocess.CompletedProcess(
-                    args=command, returncode=0, stdout=json.dumps(result), stderr="",
-                )
-            return real_run(command, *args, **kwargs)
-
-        with patch("project_hooks.infrastructure.system.updater.build_identity", return_value={"build_id": "local-build"}):
-            with patch("project_hooks.infrastructure.system.updater.is_frozen", return_value=True):
-                with patch("project_hooks.infrastructure.system.updater.subprocess.run", side_effect=run_portable) as run:
-                    result = run_update(self.root, manifest_url=manifest.as_uri())
-        self.assertEqual(result["status"], "updated")
-        self.assertTrue(run.called)
-        self.assertTrue((self.root / ".project_hooks/runtime/current.json").is_file())
-
-    def test_non_frozen_update_refuses_to_install_executable(self) -> None:
-        self.init("0.9.0")
-        self.commit()
-        manifest = self.exe_release()
-
-        with patch("project_hooks.infrastructure.system.updater.is_frozen", return_value=False):
-            with self.assertRaisesRegex(UpdateError, "只能通过项目根目录"):
-                run_update(self.root, manifest_url=manifest.as_uri())
-
-    def test_offline_and_requested_version_mismatch_do_not_change_project(self) -> None:
-        self.init("0.9.0")
-        self.commit()
-        before = (self.root / "maintenance/events.jsonl").read_bytes()
-        missing = (Path(self.temp.name) / "missing-manifest.json").as_uri()
-        with self.assertRaises(UpdateError):
-            run_update(self.root, manifest_url=missing)
-        manifest = self.exe_release()
-        with self.assertRaises(UpdateError):
-            run_update(self.root, target_version="999.0.0", manifest_url=manifest.as_uri())
-        self.assertEqual((self.root / "maintenance/events.jsonl").read_bytes(), before)
 
     def test_legacy_codex_project_remains_discoverable_and_updatable(self) -> None:
         self.init("1.6.1")

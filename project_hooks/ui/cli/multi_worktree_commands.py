@@ -116,6 +116,11 @@ def dispatch(runtime, args):
             detail = workflow_snapshot(root, args.workflow_id)
             return True, detail if getattr(args, "full", False) else _compact_workflow_show(detail)
         return True, close_workflow(root, args.workflow_id, cleanup=args.cleanup, confirmed=args.confirmed)
+    if args.command == "worktree" and args.worktree_command == "list":
+        registry = registry_for(root)
+        if not registry:
+            return True, [{"worktree_id": "main", "branch": runtime.current_branch(), "path": str(root)}]
+        return True, service.list_worktrees(root)
     registry = registry_for(root)
     relevant = args.command in {"worktree", "events", "conflict"} or (args.command in {"status", "context"} and args.all) or (args.command == "task" and (registry or args.task_command in {"pause", "resume", "heartbeat"} or getattr(args, "task_id", None)))
     if not relevant:
@@ -204,7 +209,8 @@ def dispatch(runtime, args):
             "enabled": data.get("enabled"),
             "tasks": occupied,
             "worktree_count": len(data.get("worktrees") or []),
-            "pending_conflicts": pending_conflicts,
+            "pending_conflicts_count": len(pending_conflicts),
+            "pending_conflicts": pending_conflicts[:5],
             "pending_events": data.get("pending_events", 0),
             "migration_conflicts": data.get("migration_conflicts") or [],
             "sync_failures": data.get("sync_failures") or [],

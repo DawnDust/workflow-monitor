@@ -56,7 +56,7 @@ class ResearchAttentionTests(unittest.TestCase):
         self.assertEqual(len(signals), 1)
         self.assertEqual(signals[0]["code"], "ACTIVE_EXPLORATION_CONTINUITY_MISSING")
         self.assertEqual(signals[0]["source_ids"], ["a1", "sandbox/a2"])
-        self.assertEqual(signals[0]["target"], "research-stages")
+        self.assertEqual(signals[0]["target"], "workspaces")
 
 
 if __name__ == "__main__":

@@ -86,18 +86,34 @@ class MultiWorktreeTests(unittest.TestCase):
         self.assertIsNot(search.integration_reader, reader)
         self.assertIn("refs/heads/new-ref", search.integration_reader.refs)
 
+    @classmethod
+    def setUpClass(cls):
+        cls.seed_temp = tempfile.TemporaryDirectory(prefix="workflow-mw-seed-")
+        cls.seed_root = Path(cls.seed_temp.name) / "seed"
+        cls.seed_root.mkdir()
+        git(cls.seed_root, ["init", "-b", "main"])
+        git(cls.seed_root, ["config", "user.name", "Test"])
+        git(cls.seed_root, ["config", "user.email", "test@example.invalid"])
+        initialize_project(cls.seed_root, __version__, unified=False)
+        (cls.seed_root / "shared.txt").write_text("first\nsecond\n", encoding="utf-8")
+        git(cls.seed_root, ["-c", "core.hooksPath=", "add", "."])
+        git(cls.seed_root, ["-c", "core.hooksPath=", "commit", "-m", "baseline"])
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.seed_temp.cleanup()
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="workflow parallel ")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name) / "Project with spaces"
-        self.root.mkdir()
-        git(self.root, ["init", "-b", "main"])
+        subprocess.run(
+            ["git", "clone", "--quiet", "--no-hardlinks", str(self.seed_root), str(self.root)],
+            check=True, capture_output=True,
+        )
+        git(self.root, ["remote", "remove", "origin"])
         git(self.root, ["config", "user.name", "Test"])
         git(self.root, ["config", "user.email", "test@example.invalid"])
-        initialize_project(self.root, __version__, unified=False)
-        (self.root / "shared.txt").write_text("first\nsecond\n", encoding="utf-8")
-        git(self.root, ["-c", "core.hooksPath=", "add", "."])
-        git(self.root, ["-c", "core.hooksPath=", "commit", "-m", "baseline"])
 
     def command(self, root, *arguments, success=True):
         result = invoke_workflow(root, list(arguments))

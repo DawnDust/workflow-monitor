@@ -134,6 +134,9 @@ CREATE TABLE IF NOT EXISTS events (
   event_id TEXT PRIMARY KEY, schema_version INTEGER NOT NULL, event_type TEXT NOT NULL,
   occurred_at TEXT NOT NULL, branch TEXT NOT NULL, task_id TEXT, payload_json TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS events_task_idx ON events(task_id);
+CREATE INDEX IF NOT EXISTS events_type_time_idx ON events(event_type, occurred_at);
+CREATE INDEX IF NOT EXISTS events_branch_idx ON events(branch);
 CREATE TABLE IF NOT EXISTS project_state (
   branch TEXT PRIMARY KEY, status TEXT, main_goal_version TEXT, goal TEXT, judgment TEXT,
   breakpoint TEXT, next_steps_json TEXT NOT NULL, blocker TEXT, updated_at TEXT NOT NULL, task_id TEXT
@@ -148,16 +151,6 @@ CREATE TABLE IF NOT EXISTS task_checkpoints (
   judgment TEXT NOT NULL, breakpoint TEXT NOT NULL, next_actions_json TEXT NOT NULL,
   blocker TEXT NOT NULL, workspace_fingerprint TEXT, changed_paths_json TEXT NOT NULL,
   updated_at TEXT NOT NULL, field_sources_json TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS test_receipts (
-  task_id TEXT NOT NULL, suite TEXT NOT NULL, fingerprint TEXT NOT NULL,
-  tests INTEGER NOT NULL, failures INTEGER NOT NULL, coverage REAL,
-  finished_at TEXT NOT NULL, receipt_json TEXT NOT NULL,
-  PRIMARY KEY(task_id, suite)
-);
-CREATE TABLE IF NOT EXISTS stage_reviews (
-  task_id TEXT PRIMARY KEY, stage_id TEXT, result TEXT NOT NULL,
-  occurred_at TEXT NOT NULL, event_id TEXT NOT NULL UNIQUE
 );
 CREATE TABLE IF NOT EXISTS stages (
   stage_id TEXT PRIMARY KEY, sequence INTEGER NOT NULL UNIQUE, title TEXT NOT NULL,
@@ -219,7 +212,7 @@ CREATE TABLE IF NOT EXISTS catalog_folders (
 PROJECTION_TABLES = (
     "events", "project_state", "project_profile", "stages", "handoffs", "task_archive",
     "attempts", "attempt_evidence", "explorations", "catalog_relations", "catalog_items",
-    "task_checkpoints", "test_receipts", "stage_reviews", "catalog_folders",
+    "task_checkpoints", "catalog_folders",
 )
 
 REQUIRED_SCHEMA_COLUMNS = {
@@ -228,8 +221,6 @@ REQUIRED_SCHEMA_COLUMNS = {
     "events": {"event_id", "schema_version", "event_type", "payload_json"},
     "project_profile": {"branch", "description", "big_goal", "main_goal_version", "event_id"},
     "task_checkpoints": {"task_id", "current_step", "judgment", "breakpoint", "next_actions_json", "workspace_fingerprint", "changed_paths_json", "field_sources_json"},
-    "test_receipts": {"task_id", "suite", "fingerprint", "receipt_json"},
-    "stage_reviews": {"task_id", "stage_id", "result", "event_id"},
     "stages": {
         "stage_id", "sequence", "title", "goal", "acceptance_json", "status",
         "summary", "current_step", "next_step", "blocker", "evidence_json",
@@ -440,21 +431,6 @@ def apply_event(connection: sqlite3.Connection, event: dict) -> None:
             (event["event_id"], event["branch"], event["task_id"], event["occurred_at"],
              summary, payload.get("evidence", ""), payload["result"], canonical_json(payload)),
         )
-        for receipt in payload.get("verification", []):
-            connection.execute(
-                "INSERT OR REPLACE INTO test_receipts VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (event["task_id"], receipt["suite"], receipt["fingerprint"],
-                 int(receipt.get("tests", 0)), int(receipt.get("failures", 0)),
-                 receipt.get("coverage"), receipt.get("finished_at", event["occurred_at"]),
-                 canonical_json(receipt)),
-            )
-        review = payload.get("stage_review")
-        if isinstance(review, dict):
-            connection.execute(
-                "INSERT OR REPLACE INTO stage_reviews VALUES (?, ?, ?, ?, ?)",
-                (event["task_id"], review.get("stage_id"), review["result"],
-                 event["occurred_at"], event["event_id"]),
-            )
     elif kind == "attempt.started":
         source_task_id = payload.get("source_task_id") or event["task_id"]
         started = connection.execute(

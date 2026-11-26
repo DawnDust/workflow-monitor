@@ -15,7 +15,7 @@ def coverage_completion(c, record, pending):
         return None
     branch = record["git"]["branch"]
     history = c.load_events(c.journal_path())
-    items = c.context_data().get("reviews", [])
+    items = c.brief_data().get("reviews", [])
     now = datetime.now(resolve_timezone(c.config()["timezone"])).replace(tzinfo=None)
     reviews = [e for e in history + pending if e["event_type"] == "review.recorded"]
     attempt_stages = {item["object"].split(":", 1)[1]: item.get("stage_id")
@@ -59,7 +59,7 @@ def coverage_completion(c, record, pending):
 
 
 def show(c, args):
-    items = c.context_data().get("reviews", [])
+    items = c.brief_data().get("reviews", [])
     if args.review_command == "show":
         item = next((i for i in items if i["object"] == args.object), None)
         if item is None:
@@ -95,7 +95,7 @@ def prepare(c, record, submissions, pending):
         return []
     from ...core.reviews import digest
     history = c.load_events(c.journal_path())
-    items = {i["object"]: i for i in c.context_data().get("reviews", [])}
+    items = {i["object"]: i for i in c.brief_data().get("reviews", [])}
     now = datetime.now(resolve_timezone(c.config()["timezone"])).replace(tzinfo=None)
     prepared = []
     for submission in submissions:

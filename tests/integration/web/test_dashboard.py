@@ -25,7 +25,6 @@ from project_hooks.ui.web.projections import (
     research_stages,
     web_snapshot,
 )
-from project_hooks.ui.windows.main import _hide_loader_window
 
 
 def sample_snapshot() -> dict:
@@ -270,23 +269,23 @@ class WebDashboardBridgeTests(unittest.TestCase):
         provider.load_view = load
         bridge = WebDashboardBridge(provider)
         responses = {}
-        def workflow():
-            responses["workflow"] = bridge.refresh_view("workflow")
+        def workspaces():
+            responses["workspaces"] = bridge.refresh_view("workspaces")
             workflow_done.set()
         search = threading.Thread(target=lambda: responses.update(search=bridge.refresh_view("search")))
-        fast = threading.Thread(target=workflow)
+        fast = threading.Thread(target=workspaces)
         search.start()
         try:
             self.assertTrue(entered.wait(2))
             fast.start()
-            self.assertTrue(workflow_done.wait(2), "workflow waited for the unrelated search request")
+            self.assertTrue(workflow_done.wait(2), "workspaces waited for the unrelated search request")
             self.assertNotIn("search", responses)
         finally:
             release.set()
             search.join(5)
             if fast.ident is not None:
                 fast.join(5)
-        self.assertTrue(responses["workflow"]["ok"])
+        self.assertTrue(responses["workspaces"]["ok"])
         self.assertTrue(responses["search"]["ok"])
 
     def setUp(self) -> None:
@@ -535,9 +534,8 @@ class WebDashboardBridgeTests(unittest.TestCase):
                          ["integrity", "conflict", "migration_conflict", "sync_failure", "workspace"])
         self.assertEqual(signals["hard_issues"][0]["target"], "resources")
         self.assertEqual([item["kind"] for item in signals["pending_decisions"]],
-                         ["merge_candidate", "revision"])
+                         ["merge_candidate"])
         self.assertEqual(signals["pending_decisions"][0]["branch"], "experiment/validated-1")
-        self.assertEqual(signals["pending_decisions"][1]["revision"], "Model adjusted")
 
         # Disabled/unavailable workspace registry is skipped gracefully without crashing overview.
         with patch.object(views, "workspaces", side_effect=RuntimeError("registry disabled")):
@@ -575,7 +573,6 @@ class WebDashboardBridgeTests(unittest.TestCase):
     def test_bridge_rejects_invalid_structured_parameters(self) -> None:
         bridge = WebDashboardBridge(FakeProvider(self.root))
         self.assertEqual(bridge.refresh_software_delivery(None)["error"]["code"], "invalid_parameters")
-        self.assertEqual(bridge.copy_context([1])["error"]["code"], "invalid_parameters")
 
 
 class WebDashboardIntegrationTests(unittest.TestCase):
@@ -920,14 +917,6 @@ class WebDashboardIntegrationTests(unittest.TestCase):
         """
         subprocess.run(["node", "--input-type=module", "-"], input=script, text=True, encoding="utf-8", check=True)
 
-    def test_loader_hide_uses_immediate_native_visibility_call(self) -> None:
-        calls = []
-        _hide_loader_window(
-            1234, lambda class_name, title: 5678,
-            lambda handle, command: calls.append((handle, command)),
-        )
-        self.assertEqual(calls, [(5678, 0)])
-
     def test_dashboard_command_and_legacy_modes_are_removed(self) -> None:
         parser = build_parser()
         with self.assertRaises(Exception):
@@ -996,12 +985,13 @@ class WebDashboardIntegrationTests(unittest.TestCase):
         build_script = (Path(__file__).resolve().parents[3] / "scripts/build_windows_exe.py").read_text(encoding="utf-8")
         windows_entry = (Path(__file__).resolve().parents[3] / "project_hooks/ui/windows/main.py").read_text(encoding="utf-8")
         self.assertIn("project_hooks/ui/web/assets", build_script)
-        self.assertIn('"--exclude-module", "PyQt5"', build_script)
-        self.assertIn('"--exclude-module", "cryptography"', build_script)
-        self.assertIn('"--hidden-import", "webview.platforms.edgechromium"', build_script)
-        self.assertIn("_hide_loader_window(loader_handle)", windows_entry)
-        self.assertNotIn("PostMessageW(loader_handle", windows_entry)
-        self.assertIn("finally:", windows_entry)
+        self.assertIn('"PyQt5"', build_script)
+        self.assertIn('"tkinter"', build_script)
+        self.assertIn('"cryptography"', build_script)
+        self.assertIn('hiddenimports=["webview", "webview.platforms.edgechromium", "clr"]', build_script)
+        self.assertIn("python_options=[\"O\"]", build_script)
+        self.assertNotIn("_hide_loader_window", windows_entry)
+        self.assertNotIn("import tkinter", windows_entry)
         self.assertNotIn("launch_dashboard_mode", windows_entry)
         self.assertNotIn('args[0] == "dashboard"', windows_entry)
 
@@ -1120,7 +1110,7 @@ class WebDashboardIntegrationTests(unittest.TestCase):
             ".lifecycle-steps", ".resource-grid", ".search-controls",
             ".type-chips", ".disclosure", ".glossary", ".current-stage", ".stage-card",
             ".signal-grid", ".signal-strip", ".signal-clear", ".signal-alert",
-            ".lifecycle-compact", ".resource-health-bar", ".resource-search-bar",
+            ".resource-health-bar", ".resource-search-bar",
             ".scope-pill", ".search-tabs", ".status-strip.hidden", ".metrics.metrics-three",
             "#overview-all-chapters", ".workspace-lifecycle", ".workspace-lifecycle.idle",
             ".workspace-lifecycle-meta",

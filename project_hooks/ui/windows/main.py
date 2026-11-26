@@ -8,7 +8,6 @@ import sys
 from pathlib import Path
 
 from project_hooks import DISPLAY_NAME, EXECUTABLE_NAME, __version__
-from project_hooks.ui.windows.icon import apply_window_icon
 from project_hooks.ui.windows.launcher import (
     PORTABLE_ROOT_ENV,
     configure_utf8_stdio,
@@ -20,23 +19,6 @@ from project_hooks.infrastructure.git import client as git_client
 
 
 CONFIG_PATH = PRIMARY_CONFIG_PATH
-
-
-def _hide_loader_window(handle: int, find_window=None, show_window=None) -> None:
-    """Hide the startup shell without depending on Tk's inactive event loop."""
-    if find_window is None or show_window is None:
-        import ctypes
-        from ctypes import wintypes
-
-        user32 = ctypes.windll.user32
-        user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
-        user32.FindWindowW.restype = wintypes.HWND
-        find_window = user32.FindWindowW
-        show_window = user32.ShowWindow
-    # Tk's winfo_id is the client HWND, while its visible frame is a separate
-    # top-level window with the TkTopLevel class and the configured title.
-    top_level = find_window("TkTopLevel", DISPLAY_NAME) or handle
-    show_window(top_level, 0)
 
 
 def initialize_project(*args, **kwargs):
@@ -149,21 +131,11 @@ def prepare_portable_project(root: Path, executable: Path | None = None) -> bool
 
 def show_error(message: str) -> None:
     try:
-        import tkinter as tk
-        from tkinter import messagebox
+        import ctypes
 
-        root = tk.Tk()
-        apply_window_icon(root, tk)
-        root.withdraw()
-        messagebox.showerror(DISPLAY_NAME, message, parent=root)
-        root.destroy()
+        ctypes.windll.user32.MessageBoxW(None, message, DISPLAY_NAME, 0x10)
     except Exception:
-        try:
-            import ctypes
-
-            ctypes.windll.user32.MessageBoxW(None, message, DISPLAY_NAME, 0x10)
-        except Exception:
-            pass
+        pass
 
 
 def _open_dashboard(project: Path, refresh_seconds: float) -> int:
@@ -191,36 +163,9 @@ def _open_dashboard(project: Path, refresh_seconds: float) -> int:
 
 def run_portable_dashboard(root: Path | None = None, refresh_seconds: float = 3.0) -> int:
     project = (root or portable_root()).resolve()
-    if has_project_config(project):
-        return _open_dashboard(project, refresh_seconds)
-
-    import tkinter as tk
-    from tkinter import ttk
-
-    # Map a real window before importing the larger CLI/read-model graph or
-    # performing first-run Git initialization.  Frozen one-file extraction is
-    # then the only unavoidable delay visible to the user.
-    root_window = tk.Tk()
-    apply_window_icon(root_window, tk)
-    root_window.title(DISPLAY_NAME)
-    root_window.geometry("560x150")
-    root_window.minsize(460, 130)
-    ttk.Label(
-        root_window, text=DISPLAY_NAME, font=("TkDefaultFont", 13, "bold"),
-    ).pack(anchor="w", padx=18, pady=(18, 5))
-    ttk.Label(
-        root_window, text="正在读取项目并准备只读工作流视图…",
-    ).pack(anchor="w", padx=18, pady=(0, 12))
-    root_window.update_idletasks()
-    root_window.update()
-    try:
+    if not has_project_config(project):
         prepare_portable_project(project)
-        loader_handle = root_window.winfo_id()
-        _hide_loader_window(loader_handle)
-        return _open_dashboard(project, refresh_seconds)
-    finally:
-        if root_window.winfo_exists():
-            root_window.destroy()
+    return _open_dashboard(project, refresh_seconds)
 
 
 def main(argv: list[str] | None = None) -> int:

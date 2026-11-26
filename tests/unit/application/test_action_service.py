@@ -9,13 +9,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from project_hooks.application.action_service import (
-    AI_FORM_SCHEMA,
     ActionProtocolError,
-    ActionRequest,
     WorkflowActionService,
-    ai_form_template,
     lifecycle_step,
-    parse_ai_form,
     state_token,
 )
 from project_hooks.composition import build_action_service
@@ -23,9 +19,9 @@ from project_hooks.core.lifecycle import finish_preflight
 from project_hooks.infrastructure.system.finish_preflight import assemble_finish_preflight
 
 
-def action_service(project_root: Path, *, state_provider, executor) -> WorkflowActionService:
+def action_service(project_root: Path, *, state_provider) -> WorkflowActionService:
     return build_action_service(
-        project_root, state_provider=state_provider, executor=executor,
+        project_root, state_provider=state_provider,
     )
 
 
@@ -55,9 +51,7 @@ def stable_state(**updates):
 class WorkflowActionTests(unittest.TestCase):
     def test_folder_index_structured_action_remains_readonly_without_active_task(self):
         with tempfile.TemporaryDirectory() as directory:
-            calls = []
-            service = action_service(Path(directory), state_provider=lambda: stable_state(),
-                                     executor=lambda action, fields: calls.append((action, fields)) or {"folders": [], "entries": {}})
+            service = action_service(Path(directory), state_provider=lambda: stable_state())
             self.assertTrue(service.availability("catalog.folder.index", {}).enabled)
             self.assertFalse(service.availability("catalog.folder.add", {"path": "resources/theory/new", "name": "New", "purpose": "Test"}).enabled)
     def test_blocked_result_keeps_hard_gates_and_reconcile_apply_requires_active_task(self):
@@ -68,7 +62,7 @@ class WorkflowActionTests(unittest.TestCase):
         facts["health_errors"] = ["database inconsistent"]
         self.assertEqual(finish_preflight(facts)["status"], "blocked")
         with tempfile.TemporaryDirectory() as directory:
-            service = action_service(Path(directory), state_provider=lambda: stable_state(), executor=lambda *_args: {})
+            service = action_service(Path(directory), state_provider=lambda: stable_state())
             self.assertTrue(service.availability("catalog.reconcile", {"apply": False}).enabled)
             self.assertFalse(service.availability("catalog.reconcile", {"apply": True}).enabled)
 
@@ -82,7 +76,7 @@ class WorkflowActionTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             service = action_service(
-                Path(directory), state_provider=provider, executor=lambda *_args: {},
+                Path(directory), state_provider=provider,
             )
             service.snapshot(force=True)
             service.snapshot()
@@ -97,45 +91,16 @@ class WorkflowActionTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             service = action_service(
-                Path(directory), state_provider=provider, executor=lambda *_args: {},
+                Path(directory), state_provider=provider,
             )
             matrix = service.availability_matrix(force=True)
             self.assertEqual(len(calls), 1)
             statuses = {item.action_id: item.status for item in matrix.actions}
             self.assertEqual(statuses["task.start"], "needs_input")
-            self.assertEqual(statuses["state.update"], "blocked")
+            self.assertEqual(statuses["task.finish"], "blocked")
+            self.assertNotIn("state.update", statuses)
             self.assertNotIn("workbench.external.add", statuses)
             self.assertEqual(len({item.availability.state_token for item in matrix.actions}), 1)
-
-    def test_ai_template_only_allows_natural_text_fields(self) -> None:
-        template = json.loads(ai_form_template("task.finish"))
-        self.assertEqual(template["schema"], AI_FORM_SCHEMA)
-        self.assertEqual(template["action"], "task.finish")
-        self.assertIn("note", template["fields"])
-        self.assertIn("evidence", template["fields"])
-        self.assertNotIn("result", template["fields"])
-        self.assertNotIn("writer_stopped", template["fields"])
-
-        parsed = parse_ai_form(json.dumps({
-            "schema": AI_FORM_SCHEMA,
-            "action": "task.finish",
-            "fields": {"note": "完成验证", "evidence": ["96 tests"]},
-        }), "task.finish")
-        self.assertEqual(parsed["note"], "完成验证")
-        with self.assertRaisesRegex(ActionProtocolError, "不允许填写字段"):
-            parse_ai_form(json.dumps({
-                "schema": AI_FORM_SCHEMA,
-                "action": "task.finish",
-                "fields": {"result": "completed"},
-            }), "task.finish")
-
-    def test_ai_protocol_rejects_wrong_action_unknown_and_invalid_json(self) -> None:
-        with self.assertRaisesRegex(ActionProtocolError, "动作与当前表单"):
-            parse_ai_form(json.dumps({
-                "schema": AI_FORM_SCHEMA, "action": "state.update", "fields": {},
-            }), "task.finish")
-        with self.assertRaisesRegex(ActionProtocolError, "合法 JSON"):
-            parse_ai_form("not-json", "task.finish")
 
     def test_lifecycle_step_maps_sidecar_and_progress(self) -> None:
         self.assertEqual(lifecycle_step({})["key"], "idle")
@@ -242,7 +207,6 @@ class WorkflowActionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             service = action_service(
                 Path(directory), state_provider=lambda: dict(state),
-                executor=lambda *_args: {"status": "ok"},
             )
             self.assertTrue(service.availability("task.start").enabled)
             state["active_task"] = {
@@ -252,13 +216,13 @@ class WorkflowActionTests(unittest.TestCase):
             blocked = service.availability("task.start", force=True)
             self.assertIn("ACTIVE_TASK_EXISTS", {item.code for item in blocked.blockers})
             state["project_version"] = "1.4.1"
-            mismatch = service.availability("state.update", force=True)
+            mismatch = service.availability("task.finish", force=True)
             self.assertIn("VERSION_MISMATCH", {item.code for item in mismatch.blockers})
 
     def test_availability_reports_writer_install_recovery_and_branch_rules(self) -> None:
         state = stable_state(
             installed=False,
-            writer_lock={"status": "active", "pid": 999999, "command": "state.update"},
+            writer_lock={"status": "active", "pid": 999999, "command": "report"},
             classification={"kind": "exploration", "track": "research", "topic": "x"},
             branch="research/x",
             active_task={
@@ -268,7 +232,7 @@ class WorkflowActionTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as directory:
             service = action_service(
-                Path(directory), state_provider=lambda: dict(state), executor=lambda *_args: {},
+                Path(directory), state_provider=lambda: dict(state),
             )
             blocked = service.availability("project.update", force=True)
             codes = {item.code for item in blocked.blockers}
@@ -288,12 +252,11 @@ class WorkflowActionTests(unittest.TestCase):
             health_errors=["database mismatch"],
         )
         fields = {
-            "result": "completed", "methods_action": "updated",
-            "main_goal": "unchanged", "note": "done", "writer_stopped": False,
+            "result": "completed", "note": "done", "writer_stopped": False,
         }
         with tempfile.TemporaryDirectory() as directory:
             service = action_service(
-                Path(directory), state_provider=lambda: dict(state), executor=lambda *_args: {},
+                Path(directory), state_provider=lambda: dict(state),
             )
             blocked = service.availability("task.finish", fields, force=True)
             codes = {item.code for item in blocked.blockers}
@@ -310,20 +273,17 @@ class WorkflowActionTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as directory:
             service = action_service(
-                Path(directory), state_provider=lambda: dict(state), executor=lambda *_args: {},
+                Path(directory), state_provider=lambda: dict(state),
             )
-            blocked = service.availability("update.apply", force=True)
-            codes = {item.code for item in blocked.blockers}
-            self.assertTrue({
-                "FROZEN_EXE_REQUIRED", "STABLE_BRANCH_REQUIRED", "UPDATE_MAIN_REQUIRED",
-                "DIRTY_WORKTREE", "UPSTREAM_NOT_SYNCED",
-            }.issubset(codes))
-            self.assertIn("UPDATE_NOT_CHECKED", {item.code for item in blocked.warnings})
+            with self.assertRaises(ActionProtocolError):
+                service.availability("update.apply", force=True)
+            check = service.availability("update.check", force=True)
+            self.assertTrue(check.enabled)
 
     def test_field_validation_normalizes_lists_booleans_choices_and_limits(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             service = action_service(
-                Path(directory), state_provider=lambda: stable_state(), executor=lambda *_args: {},
+                Path(directory), state_provider=lambda: stable_state(),
             )
             fields = service.validate_fields("task.start", {
                 "kind": "code", "scope": " goal ", "acceptance": "one\n\ntwo",
@@ -343,84 +303,15 @@ class WorkflowActionTests(unittest.TestCase):
     def test_removed_workbench_action_is_not_public(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             service = action_service(
-                Path(directory), state_provider=lambda: stable_state(), executor=lambda *_args: {},
+                Path(directory), state_provider=lambda: stable_state(),
             )
             with self.assertRaises(ActionProtocolError):
                 service.availability("workbench.external.add", force=True)
-
-    def test_blocked_request_does_not_execute_or_write_diagnostics(self) -> None:
-        calls = []
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            service = action_service(
-                root, state_provider=lambda: stable_state(active_task={
-                    "task_id": "active", "branch": "main", "state_updated": False,
-                }), executor=lambda *args: calls.append(args),
-            )
-            availability = service.availability("task.start", force=True)
-            result = service.execute(ActionRequest("task.start", {
-                "kind": "code", "scope": "x", "acceptance": ["y"], "track": "stable",
-            }, availability.state_token))
-            self.assertEqual(result.status, "blocked")
-            self.assertFalse(calls)
-            self.assertFalse((root / ".project_hooks/diagnostics/events.jsonl").exists())
-
-    def test_state_token_rejects_stale_form_and_success_uses_writer_lock(self) -> None:
-        state = stable_state()
-        calls = []
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            service = action_service(
-                root, state_provider=lambda: dict(state),
-                executor=lambda action, fields, _progress: calls.append((action, fields)) or {"changed": ["x"]},
-            )
-            token = service.snapshot(force=True)["state_token"]
-            state["git"] = {**state["git"], "head": "def"}
-            stale = service.execute(ActionRequest(
-                "health.check", {}, token,
-            ))
-            self.assertEqual(stale.code, "ACTION_STATE_CHANGED")
-            self.assertFalse(calls)
-            fresh = service.availability("health.check", force=True)
-            result = service.execute(ActionRequest("health.check", {}, fresh.state_token))
-            self.assertEqual(result.status, "success")
-            self.assertEqual(result.changed, ["x"])
-
-    def test_high_risk_requires_confirmation_and_failures_get_incident(self) -> None:
-        state = stable_state()
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            service = action_service(
-                root, state_provider=lambda: dict(state),
-                executor=lambda *_args: (_ for _ in ()).throw(RuntimeError("unexpected failure")),
-            )
-            availability = service.availability("db.rebuild", force=True)
-            unconfirmed = service.execute(ActionRequest("db.rebuild", {}, availability.state_token, False))
-            self.assertEqual(unconfirmed.code, "CONFIRMATION_REQUIRED")
-            failed = service.execute(ActionRequest("db.rebuild", {}, availability.state_token, True))
-            self.assertEqual(failed.status, "failed")
-            self.assertTrue(failed.incident_id)
-            self.assertTrue((root / ".project_hooks/diagnostics/events.jsonl").is_file())
-
-    def test_expected_action_validation_failure_has_no_incident(self) -> None:
-        state = stable_state()
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            service = action_service(
-                root, state_provider=lambda: dict(state),
-                executor=lambda *_args: (_ for _ in ()).throw(ValueError("bad input")),
-            )
-            availability = service.availability("health.check", force=True)
-            result = service.execute(ActionRequest("health.check", {}, availability.state_token))
-            self.assertEqual(result.status, "failed")
-            self.assertIsNone(result.incident_id)
-            self.assertFalse((root / ".project_hooks/diagnostics/events.jsonl").exists())
 
     def test_worktree_requires_three_second_quiet_window(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             service = action_service(
                 Path(directory), state_provider=lambda: stable_state(),
-                executor=lambda *_args: {},
             )
             self.assertFalse(service.snapshot(force=True)["worktree_quiet"])
             service._worktree_changed_at -= 4
@@ -433,7 +324,7 @@ class WorkflowActionTests(unittest.TestCase):
 
 
 class WorkflowActionIntegrationTests(unittest.TestCase):
-    def test_dashboard_service_runs_real_stable_lifecycle_without_cli_subprocess(self) -> None:
+    def test_dashboard_action_service_reports_readonly_availability_across_lifecycle(self) -> None:
         from project_hooks import __version__, cli
         from project_hooks.infrastructure.system.project_manager import initialize_project
 
@@ -448,47 +339,12 @@ class WorkflowActionIntegrationTests(unittest.TestCase):
             try:
                 cli.set_project_root(root)
                 service = cli.dashboard_action_service()
-                start = service.availability("task.start", force=True)
-                started = service.execute(ActionRequest("task.start", {
-                    "kind": "analysis",
-                    "scope": "dashboard lifecycle",
-                    "acceptance": ["events recorded"],
-                    "task_size": "small",
-                    "git_commit": "auto",
-                    "track": "stable",
-                }, start.state_token))
-                self.assertEqual(started.status, "success")
-                progress = service.availability("state.update", force=True)
-                updated = service.execute(ActionRequest("state.update", {
-                    "status": "ready", "judgment": "validated", "breakpoint": "done",
-                    "next": ["finish"], "blocker": "none",
-                }, progress.state_token))
-                self.assertEqual(updated.status, "success")
-
-                finish_fields = {
-                    "result": "completed",
-                    "methods_action": "reviewed-no-change", "main_goal": "unchanged",
-                    "note": "dashboard lifecycle complete", "evidence": ["integration test"],
-                    "writer_stopped": True,
-                }
-                service.snapshot(force=True)
-                service._worktree_changed_at -= 4
-                finish = service.availability("task.finish", finish_fields, force=True)
-                self.assertTrue(finish.enabled, [item.message for item in finish.blockers])
-                finished = service.execute(ActionRequest(
-                    "task.finish", finish_fields, finish.state_token, True,
-                ))
-                self.assertEqual(finished.status, "success", finished.summary)
-                self.assertEqual(finished.data["git"]["status"], "not-requested")
-                events = [
-                    json.loads(line) for line in (root / "maintenance/events.jsonl").read_text(encoding="utf-8").splitlines()
-                ]
-                types = [event["event_type"] for event in events]
-                self.assertIn("task.started", types)
-                self.assertIn("task.checkpointed", types)
-                self.assertIn("task.finished", types)
-                self.assertFalse(service.snapshot(force=True)["active_task"])
-                self.assertEqual(service.snapshot()["lifecycle_step"]["key"], "completed")
+                idle = service.availability_matrix(force=True)
+                self.assertEqual(
+                    {item.action_id: item.status for item in idle.actions}["task.start"],
+                    "needs_input",
+                )
+                self.assertEqual(service.snapshot()["lifecycle_step"]["key"], "idle")
             finally:
                 cli.set_project_root(original_root)
 

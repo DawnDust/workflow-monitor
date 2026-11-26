@@ -175,21 +175,6 @@ class WebDashboardBridge:
     def bootstrap(self) -> dict:
         return self.refresh(None, True)
 
-    def get_project_snapshot(self) -> dict:
-        return self.refresh(None, True)
-
-    def get_workflow_snapshot(self, workflow_id: str, task_id: str | None = None) -> dict:
-        try:
-            return self._ok(self.provider.workflow(workflow_id, task_id))
-        except (OSError, ValueError, RuntimeError) as exc:
-            return self._error(exc, code="workflow_unavailable")
-
-    def get_workflow_content(self, workflow_id: str) -> dict:
-        try:
-            return self._ok(self.provider.workflow_content(workflow_id))
-        except (OSError, ValueError, RuntimeError) as exc:
-            return self._error(exc, code="workflow_unavailable")
-
     def refresh_view(self, view: str, state_token: str | None = None, force: bool = False) -> dict:
         from ...infrastructure.system.dashboard_views import DASHBOARD_VIEWS
         if not isinstance(view, str) or view not in DASHBOARD_VIEWS:
@@ -200,7 +185,7 @@ class WebDashboardBridge:
             previous, previous_token, previous_time = self._views.get(view, ({}, None, None))
             try:
                 loaded = self.provider.load_view(view, force=force)
-                if view in {"workflow", "workspaces", "settings"}:
+                if view in {"workspaces", "settings"}:
                     matrix = self._action_matrix()
                     if matrix is not None:
                         loaded["action_matrix"] = matrix
@@ -391,20 +376,6 @@ class WebDashboardBridge:
         """Open one registered resource file or bundle directory with the OS default handler."""
         from ...infrastructure.system.external_navigation import open_directory, open_file_default
         return self._execute_resource_item(item_id, open_directory, open_file_default)
-
-    def copy_context(self, item_ids: list[str] | None = None) -> dict:
-        from ...core.catalog import render_context_markdown
-        if item_ids is not None and (not isinstance(item_ids, list)
-                                     or any(not isinstance(value, str) for value in item_ids)):
-            return self._error("item_ids must be a string array", code="invalid_parameters")
-        snapshot = self._resource_snapshot()
-        requested = set(item_ids or [])
-        items = [item for item in snapshot.get("catalog_items") or []
-                 if not requested or item.get("item_id") in requested]
-        relations = [relation for relation in snapshot.get("catalog_relations") or []
-                     if not requested or relation.get("source_id") in requested
-                     or relation.get("target_id") in requested]
-        return self._ok({"text": render_context_markdown(items, relations)})
 
 def launch_web_dashboard(
     provider, refresh_seconds: float = 3.0,

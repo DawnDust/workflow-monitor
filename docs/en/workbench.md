@@ -4,11 +4,10 @@ The Dashboard is an observation and navigation surface. Lifecycle writes are per
 
 ## Main views
 
-- **Workflow:** active and historical tasks, action availability, Research Chapters, and research attempts.
-- **Overview:** project description, current Research Chapter, judgment, breakpoint, blockers, next steps, delivery state, and resource summary; it also offers an on-demand roadmap link when the maintenance guide is present.
-- **Search:** searches tasks, attempts, and registered resources without translating their content.
-- **Resources:** navigates the standard resource directories and lazily loads registered entries.
-- **Research Chapters:** groups chapter goals, completed work, related attempts, and resources.
+- **Overview:** issues and pending decisions, resource/workspace/health metrics, current Research Chapter with on-demand roadmap and understanding guide links, project direction, judgment, breakpoint, and next steps.
+- **Workspaces:** live workflow cycles, task status, uncommitted changes, branch details, and conflict sources across all open or archived worktrees.
+- **Resources:** navigates the standard and custom resource directories and lazily loads registered entries.
+- **History & Search:** filters registered resources, Research Chapters, and historical task receipts by workspace or branch without translating content.
 - **Settings:** language, status explanations, advanced delivery or diagnostic views, and product information.
 
 ## Settings
@@ -41,7 +40,7 @@ Resources is a lightweight folder guide and registration list. The left tree sho
 
 Before every resource create, edit, import, move, rename or delete, the AI rereads the read-only `catalog folder index` (`catalog.folder.index` structured action; `--format json` for JSON). It lists presets, registered, unregistered and missing folders with purposes, hierarchy and counts. Create and register new folders with a name and purpose, then refresh the guide; ask when placement is unclear. Registration guides file management without replacing the filesystem. Import outputs intended for resource management with `catalog ingest <source> --kind output --folder <resources destination>`. Put program code, dependencies and runtime output under the root `program/` folder; do not register them as resources.
 
-New presets are `resources/tutorials/` for literature tutorials, `resources/translations/` for translations and `resources/plans/` for next steps from Sparks. The shared `resources/outputs/` directory is optional and is no longer created by default. Existing entries remain. Put program output under the root `program/` folder. Directory kinds provide defaults; move repairs preserve original material kinds. Existing projects can preview migration from `resources/analysis/` with `program migrate-analysis`.
+New presets are `resources/tutorials/` for literature tutorials, `resources/translations/` for translations and `resources/plans/` for next steps from Sparks. The shared `resources/outputs/` directory is optional and is no longer created by default. Existing entries remain. Put program output under the root `program/` folder. Directory kinds provide defaults; move repairs preserve original material kinds.
 
 When a registered path is missing, first run `catalog reconcile` for a read-only project search. `catalog reconcile --apply` repairs uniquely identified SHA-256 matches while preserving IDs, metadata and relationships. Scan performs reconciliation before creating entries and reserves unresolved candidates. Names and sizes only suggest candidates. Missing historical hashes, multiple identical copies and unknown destinations require user input. An explicitly confirmed location uses `catalog reconcile --apply --item-id <ID> --path <path>`. Locations outside resources must first be moved back. Files are never automatically moved, deleted or archived.
 

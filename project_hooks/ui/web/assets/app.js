@@ -480,7 +480,7 @@ function render() {
   const scope = viewName(), previous = snapshots.get(scope);
   const s = state.snapshot = previous?.snapshot || null, p = pages.find(x => x[0] === state.page);
   $("#page-title").textContent = state.page === "settings" ? l("设置", "Settings") : (p ? pageLabel(p) : l("总览", "Overview"));
-  if (!["workspaces", "workflow"].includes(state.page)) workspaces.leave?.();
+  if (state.page !== "workspaces") workspaces.leave?.();
   if (!s) {
     const strip = $("#status-strip");
     if (strip) {
@@ -499,11 +499,11 @@ function render() {
     return;
   }
   statusStrip(s);
-  if (state.page === "workspaces" || state.page === "workflow") {
+  if (state.page === "workspaces") {
     workspaces.show(s.project_monitor, s.action_matrix, s.branch);
     return;
   }
-  const views = { overview, search, resources, "research-stages": overview, settings };
+  const views = { overview, search, resources, settings };
   $("#content").innerHTML = (views[state.page] || overview)(s);
   bindDynamic(s);
   if (preserveInput) {
@@ -952,7 +952,7 @@ function initialize() {
     connected = true;
     $("#runtime-version").textContent = `v${ready.data.version} · bridge ready`;
     await refresh(true);
-    if (ready.data.refresh_seconds > 0) setInterval(() => refresh(false), ready.data.refresh_seconds * 1000);
+    if (ready.data.refresh_seconds > 0) setInterval(() => { if (!document.hidden) refresh(false); }, ready.data.refresh_seconds * 1000);
   });
 }
 initialize();

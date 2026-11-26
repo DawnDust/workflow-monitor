@@ -17,7 +17,6 @@ from ...infrastructure.system.resource_reconciliation import file_sha256, reconc
 from ...infrastructure.system.folder_index import folder_index, render_folder_index
 
 from ...infrastructure.system.resource_layout import (
-    LEGACY_BY_PATH,
     LEGACY_PROGRAM_RESOURCE_PATH,
     OPTIONAL_CATALOG_KINDS,
     PROGRAM_DIRECTORY,
@@ -26,7 +25,6 @@ from ...infrastructure.system.resource_layout import (
     RESOURCE_KINDS,
     RESOURCE_KIND_LABELS,
     bundle_contains,
-    files_under,
     is_simulation_bundle,
     is_legacy_program_resource,
     is_indexable_resource_file,
@@ -105,8 +103,7 @@ def normalize_project_path(root: Path, value: str, *, require_file: bool = False
 def validate_resource_path(relative: str, kind: str) -> str:
     if is_legacy_program_resource(relative):
         raise CatalogError(
-            f"{LEGACY_PROGRAM_RESOURCE_PATH} 已退出资料管理；请将程序放在 {PROGRAM_DIRECTORY}/，"
-            "或运行 `program migrate-analysis` 迁移旧目录"
+            f"{LEGACY_PROGRAM_RESOURCE_PATH} 已退出资料管理；请将程序放在 {PROGRAM_DIRECTORY}/"
         )
     resource = resource_for_path(relative)
     if resource is None:
@@ -303,9 +300,17 @@ def add_item(args: argparse.Namespace, runtime: CatalogRuntime) -> dict:
     absolute_path = None
     if args.path:
         item_path, absolute_path = _existing_catalog_path(runtime.root, args.path)
+    kind = args.kind
+    if kind is None:
+        if absolute_path is not None and absolute_path.is_dir():
+            kind = "simulation"
+        elif item_path:
+            kind = resource_for_path(item_path).kind
+        else:
+            raise CatalogError("无文件路径的资料必须显式指定 --kind")
     if item_path:
-        validate_resource_path(item_path, args.kind)
-    item_id = validate_identifier(args.id) if args.id else generated_item_id(args.kind, item_path)
+        validate_resource_path(item_path, kind)
+    item_id = validate_identifier(args.id) if args.id else generated_item_id(kind, item_path)
     connection = runtime.database()
     try:
         if connection.catalog_item_exists(item_id):
@@ -313,7 +318,7 @@ def add_item(args: argparse.Namespace, runtime: CatalogRuntime) -> dict:
         existing_items = [decode_item(row) for row in connection.catalog_items()]
         if item_path:
             is_bundle = bool(absolute_path and absolute_path.is_dir())
-            if is_bundle and args.kind != "simulation":
+            if is_bundle and kind != "simulation":
                 raise CatalogError("只有 simulation 类型可以登记目录资料包")
             if args.entrypoint and not is_bundle:
                 raise CatalogError("--entrypoint 只能用于模拟目录资料包")
@@ -327,7 +332,7 @@ def add_item(args: argparse.Namespace, runtime: CatalogRuntime) -> dict:
         metadata.update(file_metadata(absolute_path))
     payload = {
         "item_id": item_id,
-        "kind": args.kind,
+        "kind": kind,
         "title": args.title.strip(),
         "summary": args.summary or "",
         "path": item_path,
@@ -552,7 +557,12 @@ def folder_command(args: argparse.Namespace, runtime: CatalogRuntime):
     try:
         folders = connection.catalog_folders()
         if args.folder_command == "index":
-            index = folder_index(runtime.root, [decode_item(row) for row in connection.catalog_items()], folders)
+            index = folder_index(
+                runtime.root,
+                [decode_item(row) for row in connection.catalog_items()],
+                folders,
+                include_entries=args.format == "json",
+            )
             return index if args.format == "json" else render_folder_index(index)
     finally:
         connection.close()
@@ -939,273 +949,6 @@ def ingest_item(args: argparse.Namespace, runtime: CatalogRuntime) -> dict:
     return {"dry_run": False, **preview, "item": payload, "task": task}
 
 
-def migrate_layout(args: argparse.Namespace, runtime: CatalogRuntime) -> dict:
-    root = runtime.root.resolve()
-    connection = runtime.database()
-    try:
-        existing = {
-            item["path"].casefold(): item
-            for item in (decode_item(row) for row in connection.catalog_items())
-            if item.get("path")
-        }
-    finally:
-        connection.close()
-
-    moves: list[dict] = []
-    conflicts: list[dict] = []
-    planned_targets: set[str] = set()
-    for legacy_name, resource in LEGACY_BY_PATH.items():
-        for source in files_under(root, legacy_name):
-            relative_tail = source.relative_to(root / legacy_name)
-            target = root / resource.relative_path / relative_tail
-            source_path = source.relative_to(root).as_posix()
-            target_path = target.relative_to(root).as_posix()
-            folded_target = target_path.casefold()
-            conflict = target.exists() or folded_target in planned_targets
-            entry = {
-                "source": source_path,
-                "target": target_path,
-                "kind": resource.kind,
-                "item_id": existing.get(source_path.casefold(), {}).get("item_id"),
-            }
-            if conflict:
-                conflicts.append(entry)
-            else:
-                moves.append(entry)
-                planned_targets.add(folded_target)
-
-    preview = {
-        "dry_run": bool(args.dry_run),
-        "moves": moves,
-        "conflicts": conflicts,
-        "move_count": len(moves),
-        "conflict_count": len(conflicts),
-    }
-    if args.dry_run:
-        return preview
-    if conflicts:
-        raise CatalogError(
-            "旧布局迁移存在目标冲突，未移动任何文件: "
-            + ", ".join(item["target"] for item in conflicts)
-        )
-    record, branch = runtime.write_context()
-    if branch != "main" or record.get("git", {}).get("track") != "stable":
-        raise CatalogError("旧布局迁移只能在 main 的 stable 活动任务中执行")
-    if not moves:
-        return {**preview, "dry_run": False, "migrated": 0, "indexed": 0}
-
-    moved: list[tuple[Path, Path]] = []
-    payloads: list[dict] = []
-    try:
-        for move in moves:
-            source = root / move["source"]
-            target = root / move["target"]
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(source), str(target))
-            moved.append((source, target))
-            current = existing.get(move["source"].casefold())
-            metadata = dict(current.get("metadata", {})) if current else {}
-            metadata.update(file_metadata(target))
-            item = current or {
-                "item_id": generated_item_id(move["kind"], move["target"]),
-                "title": target.stem,
-                "summary": "",
-                "tags": [],
-                "source": "",
-                "created_at": runtime.timestamp(),
-            }
-            item.update({
-                "kind": move["kind"],
-                "path": move["target"],
-                "status": "active",
-                "metadata": metadata,
-            })
-            move["item_id"] = item["item_id"]
-            payloads.append(catalog_item_payload(item))
-        runtime.persist([
-            runtime.emit(
-                "catalog.item_upserted",
-                branch=branch,
-                task_id=record["task_id"],
-                payload=payload,
-            )
-            for payload in payloads
-        ])
-    except Exception as exc:
-        rollback_errors: list[str] = []
-        for source, target in reversed(moved):
-            try:
-                source.parent.mkdir(parents=True, exist_ok=True)
-                if target.exists() and not source.exists():
-                    shutil.move(str(target), str(source))
-            except OSError as rollback_exc:
-                rollback_errors.append(f"{target} -> {source}: {rollback_exc}")
-        if rollback_errors:
-            raise CatalogError(
-                f"迁移失败且文件回滚不完整: {exc}; " + "; ".join(rollback_errors)
-            ) from exc
-        raise
-
-    for legacy_name in LEGACY_BY_PATH:
-        directory = root / legacy_name
-        if not directory.is_dir():
-            continue
-        for candidate in sorted(
-            (path for path in directory.rglob("*") if path.is_dir()),
-            key=lambda path: len(path.parts),
-            reverse=True,
-        ):
-            try:
-                candidate.rmdir()
-            except OSError:
-                pass
-        try:
-            directory.rmdir()
-        except OSError:
-            pass
-    return {
-        **preview,
-        "dry_run": False,
-        "moves": moves,
-        "migrated": len(moved),
-        "indexed": len(payloads),
-    }
-
-
-def migrate_analysis(args: argparse.Namespace, runtime: CatalogRuntime) -> dict:
-    """Move the legacy analysis directory into unmanaged program/ and archive its catalog records."""
-    root = runtime.root.resolve()
-    source_dir = root / LEGACY_PROGRAM_RESOURCE_PATH
-    target_dir = root / PROGRAM_DIRECTORY
-    if source_dir.is_symlink() or (hasattr(source_dir, "is_junction") and source_dir.is_junction()):
-        raise CatalogError(f"拒绝迁移链接目录: {LEGACY_PROGRAM_RESOURCE_PATH}")
-    if source_dir.exists() and not source_dir.is_dir():
-        raise CatalogError(f"旧 analysis 路径不是目录: {LEGACY_PROGRAM_RESOURCE_PATH}")
-    if target_dir.exists() and (not target_dir.is_dir() or target_dir.is_symlink()
-                                or (hasattr(target_dir, "is_junction") and target_dir.is_junction())):
-        raise CatalogError(f"程序目录不是安全的普通目录: {PROGRAM_DIRECTORY}")
-
-    connection = runtime.database()
-    try:
-        items = [decode_item(row) for row in connection.catalog_items()]
-        folders = connection.catalog_folders()
-    finally:
-        connection.close()
-    legacy_items = [item for item in items if is_legacy_program_resource(item.get("path") or "")
-                    and item.get("status") != "archived"]
-    legacy_folders = [folder for folder in folders if is_legacy_program_resource(folder["path"])
-                      and folder.get("status") != "archived"]
-
-    conflicts: list[dict] = []
-    moves: list[dict] = []
-    source_children = list(source_dir.iterdir()) if source_dir.is_dir() else []
-    existing_names = {path.name.casefold() for path in target_dir.iterdir()} if target_dir.is_dir() else set()
-    planned_names: set[str] = set()
-    placeholder = None
-    for child in source_children:
-        if child.name.casefold() == ".gitkeep" and child.is_file() and child.read_bytes() == b"\n":
-            placeholder = child
-            continue
-        entry = {"source": child.relative_to(root).as_posix(),
-                 "target": (Path(PROGRAM_DIRECTORY) / child.name).as_posix()}
-        unsafe_link = child.is_symlink() or (hasattr(child, "is_junction") and child.is_junction())
-        if unsafe_link or child.name.casefold() in existing_names or child.name.casefold() in planned_names:
-            entry["reason"] = "链接目录不支持迁移" if unsafe_link else "目标名称冲突"
-            conflicts.append(entry)
-        else:
-            moves.append(entry)
-            planned_names.add(child.name.casefold())
-
-    preview = {
-        "dry_run": not args.apply,
-        "source": LEGACY_PROGRAM_RESOURCE_PATH,
-        "destination": PROGRAM_DIRECTORY,
-        "moves": moves,
-        "conflicts": conflicts,
-        "items_to_archive": [item["item_id"] for item in legacy_items],
-        "folders_to_archive": [folder["folder_id"] for folder in legacy_folders],
-        "move_count": len(moves),
-        "conflict_count": len(conflicts),
-    }
-    if not args.apply:
-        return preview
-    if conflicts:
-        raise CatalogError(
-            "analysis 迁移存在冲突，未移动文件或更新目录记录: "
-            + ", ".join(item["target"] for item in conflicts)
-        )
-
-    record, branch = runtime.write_context()
-    if branch != "main" or record.get("git", {}).get("track") != "stable":
-        raise CatalogError("analysis 迁移只能在 main 的 stable 活动任务中执行")
-    if not moves and not legacy_items and not legacy_folders and not source_dir.exists():
-        return {**preview, "dry_run": False, "already_migrated": True}
-
-    events = [runtime.emit(
-        "catalog.item_archived", branch=branch, task_id=record["task_id"],
-        payload={"item_id": item["item_id"]},
-    ) for item in legacy_items]
-    events.extend(runtime.emit(
-        "catalog.folder_upserted", branch=branch, task_id=record["task_id"],
-        payload={
-            "folder_id": folder["folder_id"], "path": folder["path"],
-            "name": folder["name"], "purpose": folder.get("purpose", ""),
-            "status": "archived", "created_at": folder.get("created_at"),
-        },
-    ) for folder in legacy_folders)
-
-    moved: list[tuple[Path, Path]] = []
-    removed_placeholder = False
-    created_target = False
-    try:
-        if moves and not target_dir.exists():
-            target_dir.mkdir(parents=True)
-            created_target = True
-        for move in moves:
-            source = root / move["source"]
-            target = root / move["target"]
-            shutil.move(str(source), str(target))
-            moved.append((source, target))
-        if placeholder is not None and placeholder.exists():
-            placeholder.unlink()
-            removed_placeholder = True
-        if source_dir.is_dir():
-            source_dir.rmdir()
-        if events:
-            runtime.persist(events)
-    except Exception as exc:
-        rollback_errors: list[str] = []
-        try:
-            if removed_placeholder:
-                source_dir.mkdir(parents=True, exist_ok=True)
-                (source_dir / ".gitkeep").write_bytes(b"\n")
-        except OSError as rollback_exc:
-            rollback_errors.append(f"恢复 {LEGACY_PROGRAM_RESOURCE_PATH}/.gitkeep: {rollback_exc}")
-        for source, target in reversed(moved):
-            try:
-                source.parent.mkdir(parents=True, exist_ok=True)
-                if target.exists() and not source.exists():
-                    shutil.move(str(target), str(source))
-            except OSError as rollback_exc:
-                rollback_errors.append(f"{target} -> {source}: {rollback_exc}")
-        if created_target:
-            try:
-                target_dir.rmdir()
-            except OSError:
-                pass
-        if rollback_errors:
-            raise CatalogError(f"迁移失败且文件回滚不完整: {exc}; " + "; ".join(rollback_errors)) from exc
-        raise
-
-    return {
-        **preview,
-        "dry_run": False,
-        "moved": len(moves),
-        "archived_items": len(legacy_items),
-        "archived_folders": len(legacy_folders),
-    }
-
-
 def bulk_update(args: argparse.Namespace, runtime: CatalogRuntime) -> dict:
     selectors = any((
         args.id, args.kind, args.status, args.tag, args.query, args.related_to,
@@ -1322,7 +1065,7 @@ def configure_catalog_parser(subparsers) -> None:
             command.add_argument("--purpose")
     add_parser = catalog_sub.add_parser("add")
     add_parser.add_argument("--id")
-    add_parser.add_argument("--kind", required=True, choices=RESOURCE_KINDS)
+    add_parser.add_argument("--kind", choices=CATALOG_KINDS)
     add_parser.add_argument("--title", required=True)
     add_parser.add_argument("--summary")
     add_parser.add_argument("--path")
@@ -1359,8 +1102,6 @@ def configure_catalog_parser(subparsers) -> None:
     scan_parser.add_argument("--root")
     scan_parser.add_argument("--kind", choices=RESOURCE_KINDS)
     scan_parser.add_argument("--dry-run", action="store_true")
-    migrate_parser = catalog_sub.add_parser("migrate-layout")
-    migrate_parser.add_argument("--dry-run", action="store_true")
     list_parser = catalog_sub.add_parser("list")
     add_catalog_filters(list_parser)
     show_parser = catalog_sub.add_parser("show")
@@ -1416,8 +1157,6 @@ def catalog_command(args: argparse.Namespace, runtime: CatalogRuntime) -> str | 
         return unlink_items(args, runtime)
     if args.catalog_command == "scan":
         return scan_items(args, runtime)
-    if args.catalog_command == "migrate-layout":
-        return migrate_layout(args, runtime)
     if args.catalog_command == "ingest":
         return ingest_item(args, runtime)
     if args.catalog_command == "bulk-update":

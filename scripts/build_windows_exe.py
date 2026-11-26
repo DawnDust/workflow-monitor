@@ -85,6 +85,21 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _filter_webview_arch_binaries(spec_path: Path) -> None:
+    text = spec_path.read_text(encoding="utf-8")
+    marker = "exe = EXE("
+    if marker not in text or "win-arm64" in text:
+        return
+    filter_block = (
+        "a.binaries = [\n"
+        "    item for item in a.binaries\n"
+        "    if not any(tag in item[0].lower() or tag in str(item[1]).lower() "
+        "for tag in ('win-arm64', 'win-x86'))\n"
+        "]\n"
+    )
+    spec_path.write_text(text.replace(marker, filter_block + marker, 1), encoding="utf-8")
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     root = ROOT
@@ -97,44 +112,53 @@ def main(argv: list[str] | None = None) -> int:
     physics_roadmap = root / "maintenance" / "PHYSICS_RESEARCH_ROADMAP.md"
     understanding_guide = root / "maintenance" / "RESEARCH_UNDERSTANDING_GUIDE.md"
     notes_data = ["--add-data", f"{root / 'build' / 'test-build-notes.json'}{os.pathsep}."] if args.channel == "test" else []
+    excludes = [
+        "PyQt5", "PyQt6", "PySide2", "PySide6", "qtpy",
+        "webview.platforms.qt", "webview.platforms.gtk", "webview.platforms.cef",
+        "webview.platforms.cocoa", "webview.platforms.android",
+        # pywebview's generic server hook collects TLS/template helpers even
+        # though this build loads a file:// application with ssl=False.
+        "cryptography", "bcrypt", "jinja2",
+        "tkinter", "_tkinter", "tzdata", "setuptools", "pkg_resources", "packaging",
+        "asyncio", "pydoc", "pydoc_data", "unittest", "xmlrpc", "pyreadline3",
+        "win32api", "win32evtlog", "win32con", "winerror", "_decimal", "_lzma", "_bz2",
+    ]
+    exclude_args: list[str] = []
+    for mod in excludes:
+        exclude_args.extend(["--exclude-module", mod])
+    workpath = root / "build" / "pyinstaller"
+    workpath.mkdir(parents=True, exist_ok=True)
+    spec_path = workpath / "workflow-monitor.spec"
+    from PyInstaller.building import makespec
+    makespec.main(
+        [str(root / "project_hooks" / "windows_entry.py")],
+        name="workflow-monitor",
+        onefile=True,
+        console=True,
+        hide_console="hide-early",
+        python_options=["O"],
+        specpath=str(workpath),
+        pathex=[str(root)],
+        icon_file=str(icon_ico),
+        version_file=str(version_info),
+        datas=[
+            f"{build_info}{os.pathsep}.",
+            f"{icon_png}{os.pathsep}project_hooks/ui/windows/assets",
+            f"{web_assets}{os.pathsep}project_hooks/ui/web/assets",
+            f"{physics_roadmap}{os.pathsep}maintenance",
+            f"{understanding_guide}{os.pathsep}maintenance",
+            *([f"{root / 'build' / 'test-build-notes.json'}{os.pathsep}."] if args.channel == "test" else []),
+        ],
+        hiddenimports=["webview", "webview.platforms.edgechromium", "clr"],
+        excludes=excludes,
+    )
+    _filter_webview_arch_binaries(spec_path)
     PyInstaller.__main__.run([
-        str(root / "project_hooks" / "windows_entry.py"),
-        "--name", "workflow-monitor",
-        "--onefile",
-        "--console",
-        "--hide-console", "hide-early",
         "--clean",
         "--noconfirm",
         "--distpath", str(root / "dist"),
-        "--workpath", str(root / "build" / "pyinstaller"),
-        "--specpath", str(root / "build" / "pyinstaller"),
-        "--paths", str(root),
-        "--icon", str(icon_ico),
-        "--version-file", str(version_info),
-        "--add-data", f"{build_info}{os.pathsep}.",
-        "--add-data", f"{icon_png}{os.pathsep}project_hooks/ui/windows/assets",
-        "--add-data", f"{web_assets}{os.pathsep}project_hooks/ui/web/assets",
-        "--add-data", f"{physics_roadmap}{os.pathsep}maintenance",
-        "--add-data", f"{understanding_guide}{os.pathsep}maintenance",
-        *notes_data,
-        "--hidden-import", "webview",
-        "--hidden-import", "webview.platforms.edgechromium",
-        "--hidden-import", "clr",
-        "--exclude-module", "PyQt5",
-        "--exclude-module", "PyQt6",
-        "--exclude-module", "PySide2",
-        "--exclude-module", "PySide6",
-        "--exclude-module", "qtpy",
-        "--exclude-module", "webview.platforms.qt",
-        "--exclude-module", "webview.platforms.gtk",
-        "--exclude-module", "webview.platforms.cef",
-        "--exclude-module", "webview.platforms.cocoa",
-        "--exclude-module", "webview.platforms.android",
-        # pywebview's generic server hook collects TLS/template helpers even
-        # though this build loads a file:// application with ssl=False.
-        "--exclude-module", "cryptography",
-        "--exclude-module", "bcrypt",
-        "--exclude-module", "jinja2",
+        "--workpath", str(workpath),
+        str(spec_path),
     ])
     executable = root / "dist" / EXECUTABLE_NAME
     if not executable.is_file():

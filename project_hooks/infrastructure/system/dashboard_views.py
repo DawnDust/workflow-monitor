@@ -11,7 +11,7 @@ from ..persistence.store import load_events
 from .workflow_views import _branch_ref_exists, _main_journal_events, primary_root, project_snapshot
 
 
-DASHBOARD_VIEWS = frozenset({"overview", "workflow", "workspaces", "search", "resources", "research-stages", "settings"})
+DASHBOARD_VIEWS = frozenset({"overview", "workspaces", "search", "resources", "settings"})
 
 
 def file_revision(path):
@@ -87,8 +87,6 @@ class DashboardViews:
                 self.overview = overview
                 self.overview_revision = self.revision()
             return dict(self.overview)
-        if view == "workflow":
-            return {"branch": self.overview_branch()}
         if view == "workspaces":
             return {"branch": self.overview_branch(), "project_monitor": self.workspaces()}
         if view == "search":
@@ -295,27 +293,6 @@ class DashboardViews:
                 "branch": branch,
                 "target": "workspaces",
             })
-
-        current_stage_id = (context.get("current_stage") or {}).get("stage_id")
-        for stage in context.get("stages") or []:
-            is_active = (
-                stage.get("status") == "active"
-                or bool(stage.get("is_current"))
-                or (current_stage_id is not None and stage.get("stage_id") == current_stage_id
-                    and stage.get("status") not in {"completed", "paused", "archived"})
-            )
-            if not is_active:
-                continue
-            for rev in reversed(stage.get("revisions") or []):
-                if isinstance(rev, dict):
-                    pending.append({
-                        "kind": "revision",
-                        "title": stage.get("title") or stage.get("stage_id") or "",
-                        "revision": rev.get("revision") or "",
-                        "summary": rev.get("summary") or "",
-                        "occurred_at": rev.get("occurred_at") or "",
-                        "target": "overview",
-                    })
         return pending
 
     def _overview_signals(self, overview):

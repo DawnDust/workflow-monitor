@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import asdict, dataclass, field
-from typing import Any, Iterable
-AI_FORM_SCHEMA = "project-hooks.dashboard-form/v1"
+from dataclasses import asdict, dataclass
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -48,14 +47,6 @@ class ActionBlocker:
 
 
 @dataclass
-class ActionRequest:
-    action_id: str
-    fields: dict[str, Any] = field(default_factory=dict)
-    state_token: str | None = None
-    confirmed: bool = False
-
-
-@dataclass
 class ActionAvailability:
     enabled: bool
     blockers: list[ActionBlocker]
@@ -91,37 +82,8 @@ class ActionAvailabilityMatrix:
     state_token: str
 
 
-@dataclass(frozen=True)
-class ActionProgress:
-    action_id: str
-    phase: str
-    message: str
-    percent: int
-
-
-@dataclass
-class ActionResult:
-    status: str
-    summary: str
-    changed: list[str] = field(default_factory=list)
-    warnings: list[dict[str, Any]] = field(default_factory=list)
-    next_actions: list[str] = field(default_factory=list)
-    incident_id: str | None = None
-    data: Any = None
-    code: str | None = None
-
-    def as_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
-
 class ActionProtocolError(ValueError):
     pass
-
-
-class ActionBlockedError(RuntimeError):
-    def __init__(self, blockers: Iterable[ActionBlocker]):
-        self.blockers = list(blockers)
-        super().__init__("；".join(f"[{item.code}] {item.message}" for item in self.blockers))
 
 
 def _f(
@@ -160,41 +122,11 @@ ACTION_SPECS: dict[str, ActionSpec] = {
         ), requires_idle=True,
         description="建立活动任务、保存基线，并在需要时安全创建探索分支。",
     ),
-    "state.update": ActionSpec(
-        "state.update", "更新当前进度", "生命周期",
-        (
-            _f("current_step", "当前步骤", natural=True, maximum=500),
-            _f("status", "当前步骤（弃用别名）", natural=True, maximum=500),
-            _f("goal", "当前目标", "multiline", natural=True),
-            _f("judgment", "当前判断", "multiline", natural=True),
-            _f("breakpoint", "工作断点", "multiline", natural=True),
-            _f("next", "接下来步骤（每行一项）", "list", natural=True, maximum=500),
-            _f("blocker", "阻塞", "multiline", natural=True),
-            _f("main_goal_version", "主目标版本", "text", maximum=50),
-        ), requires_active=True,
-        description="记录当前目标、判断、断点、阻塞和最多三个下一步。",
-    ),
-    "attempt.update": ActionSpec(
-        "attempt.update", "更新探索记录", "生命周期",
-        (
-            _f("hypothesis", "假设", "multiline", natural=True),
-            _f("evidence", "证据（每行一项）", "list", natural=True, maximum=1000),
-            _f("conclusion", "结论", "multiline", natural=True),
-            _f("current_step", "当前步骤", "multiline", natural=True, maximum=500),
-            _f("progress", "进展", "multiline", natural=True),
-            _f("next_step", "下一步", "multiline", natural=True, maximum=500),
-        ), requires_active=True, requires_exploration=True,
-        description="保存探索假设、证据、进展和下一步。",
-    ),
     "task.finish": ActionSpec(
         "task.finish", "完成工作周期", "生命周期",
         (
             _f("result", "结果", "choice", required=True,
                choices=("completed", "blocked", "failed", "indeterminate"), default="completed"),
-            _f("methods_action", "方法资料（兼容参数）", "choice",
-               choices=("", "updated", "reviewed-no-change"), default=""),
-            _f("main_goal", "主目标（兼容参数）", "choice",
-               choices=("", "unchanged", "changed"), default=""),
             _f("note", "完成说明", "multiline", required=True, natural=True),
             _f("depends_on", "资料直接依赖", "list", maximum=1000),
             _f("deliverable", "交付物", "list", maximum=1000),
@@ -268,15 +200,6 @@ ACTION_SPECS: dict[str, ActionSpec] = {
     "exploration.prepare_pr": ActionSpec(
         "exploration.prepare_pr", "准备本地 Squash PR", "探索",
         (), confirmation_level="preview", requires_idle=True, requires_exploration=True,
-    ),
-    "exploration.archive": ActionSpec(
-        "exploration.archive", "归档探索分支", "探索",
-        (), confirmation_level="high", requires_idle=True, requires_exploration=True,
-    ),
-    "exploration.import": ActionSpec(
-        "exploration.import", "导入探索结论", "探索",
-        (_f("archive_branch", "归档分支", required=True, maximum=300),),
-        confirmation_level="preview", requires_idle=True, requires_stable=True,
     ),
     "catalog.add": ActionSpec(
         "catalog.add", "添加资料记录", "科研资料",
@@ -366,11 +289,6 @@ ACTION_SPECS: dict[str, ActionSpec] = {
             _f("dry_run", "仅预览", "bool", default=True),
         ), confirmation_level="preview", requires_active=True,
     ),
-    "catalog.migrate": ActionSpec(
-        "catalog.migrate", "迁移旧资料目录", "科研资料",
-        (_f("dry_run", "仅预览", "bool", default=True),),
-        confirmation_level="high", requires_active=True, requires_stable=True,
-    ),
     "health.check": ActionSpec(
         "health.check", "运行项目检查", "健康与更新", (), read_only=True,
     ),
@@ -381,21 +299,12 @@ ACTION_SPECS: dict[str, ActionSpec] = {
         "db.rebuild", "从事件日志重建数据库", "高级维护", (),
         confirmation_level="high", requires_idle=True,
     ),
-    "db.migrate": ActionSpec(
-        "db.migrate", "迁移旧数据库", "高级维护",
-        (_f("delete_legacy", "迁移后删除旧数据库", "bool"),),
-        confirmation_level="high", requires_idle=True,
-    ),
     "install": ActionSpec(
         "install", "安装到当前项目", "健康与更新",
         (_f("force", "强制接管已有 Hook", "bool"),), confirmation_level="high",
     ),
     "update.check": ActionSpec(
         "update.check", "检查软件更新", "健康与更新", (), read_only=True,
-    ),
-    "update.apply": ActionSpec(
-        "update.apply", "一键安装更新", "健康与更新", (), confirmation_level="high",
-        requires_idle=True, requires_stable=True, requires_frozen=True,
     ),
 }
 
@@ -475,42 +384,6 @@ def _normalized_fields(spec: ActionSpec, fields: dict[str, Any]) -> dict[str, An
         if value not in (None, "", [], False) or field_spec.kind == "bool":
             normalized[name] = value
     return normalized
-
-
-def ai_form_template(action_id: str) -> str:
-    spec = action_spec(action_id)
-    fields: dict[str, Any] = {}
-    for item in spec.fields:
-        if not item.natural_text:
-            continue
-        fields[item.name] = [] if item.kind == "list" else ""
-    return json.dumps(
-        {"schema": AI_FORM_SCHEMA, "action": action_id, "fields": fields},
-        ensure_ascii=False, indent=2,
-    )
-
-
-def parse_ai_form(text: str, expected_action: str) -> dict[str, Any]:
-    try:
-        value = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise ActionProtocolError(f"AI 内容不是合法 JSON：{exc.msg}") from exc
-    if not isinstance(value, dict) or value.get("schema") != AI_FORM_SCHEMA:
-        raise ActionProtocolError(f"AI JSON 的 schema 必须是 {AI_FORM_SCHEMA}")
-    if value.get("action") != expected_action:
-        raise ActionProtocolError(f"AI JSON 动作与当前表单 {expected_action} 不一致")
-    fields = value.get("fields")
-    if not isinstance(fields, dict):
-        raise ActionProtocolError("AI JSON fields 必须是对象")
-    spec = action_spec(expected_action)
-    natural = {item.name: item for item in spec.fields if item.natural_text}
-    unknown = sorted(set(fields) - set(natural))
-    if unknown:
-        raise ActionProtocolError("AI 不允许填写字段：" + ", ".join(unknown))
-    partial = _normalized_fields(
-        ActionSpec(spec.action_id, spec.label, spec.category, tuple(natural.values())), fields
-    )
-    return partial
 
 
 def _token_material(state: dict[str, Any]) -> dict[str, Any]:

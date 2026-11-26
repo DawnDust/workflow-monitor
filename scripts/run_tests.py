@@ -50,7 +50,6 @@ FAST_CLASSES = (
     "tests.unit.test_privacy.PrivacyTests",
     "tests.unit.test_transaction.MutationLockTests",
     "tests.unit.test_reviews.ReviewTests",
-    "tests.integration.persistence.test_reviews.ReviewIntegrationTests",
     "tests.unit.test_automation.AutomationTests",
     "tests.unit.test_agent_output.AgentOutputTests",
     "tests.integration.system.test_diagnostics.DiagnosticsTests",
@@ -130,10 +129,18 @@ def fast_ids() -> list[str]:
 
 
 def chunks(items: list[str], count: int) -> list[list[str]]:
-    result = [[] for _ in range(max(1, min(count, len(items))))]
-    for index, item in enumerate(items):
-        result[index % len(result)].append(item)
-    return [chunk for chunk in result if chunk]
+    if not items:
+        return []
+    groups: dict[str, list[str]] = {}
+    for item in items:
+        cls = item.rsplit(".", 1)[0]
+        groups.setdefault(cls, []).append(item)
+    worker_count = max(1, min(count, len(items)))
+    buckets: list[list[str]] = [[] for _ in range(worker_count)]
+    for cls_items in sorted(groups.values(), key=len, reverse=True):
+        target = min(buckets, key=len)
+        target.extend(cls_items)
+    return [bucket for bucket in buckets if bucket]
 
 
 def run_chunk(test_ids: list[str], coverage: bool) -> tuple[int, float, str]:

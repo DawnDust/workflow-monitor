@@ -45,12 +45,15 @@ class ProjectTemplateTests(unittest.TestCase):
         guard = hooks["workflow-monitor-guard"]
         self.assertIn("SessionStart", session)
         self.assertEqual(session["SessionStart"][0]["timeout"], 30)
+        self.assertIn("hooks\\session-start.ps1", session["SessionStart"][0]["command"])
         self.assertIn("PreToolUse", guard)
         for group in guard["PreToolUse"]:
             self.assertEqual(len(group["hooks"]), 1)
             self.assertIn("hooks\\pre-tool-guard.ps1", group["hooks"][0]["command"])
             self.assertEqual(group["hooks"][0]["timeout"], 10)
+        session_ps1 = files[".agents/plugins/workflow-monitor/hooks/session-start.ps1"]
         guard_ps1 = files[".agents/plugins/workflow-monitor/hooks/pre-tool-guard.ps1"]
+        self.assertTrue(session_ps1.isascii())
         self.assertTrue(guard_ps1.isascii())
         for skill_name in ("workflow-lifecycle", "research-catalog", "multi-worktree-review"):
             skill_text = files[f".agents/plugins/workflow-monitor/skills/{skill_name}/SKILL.md"]
@@ -77,7 +80,7 @@ class ProjectTemplateTests(unittest.TestCase):
 
     def test_phase2_review_streamlining_defaults_and_templates(self):
         files = template_files()
-        self.assertEqual(TEMPLATE_VERSION, 24)
+        self.assertEqual(TEMPLATE_VERSION, 25)
         self.assertEqual(default_config()["review_interval_days"], 0)
         self.assertLessEqual(len(AGENTS_BLOCK), 1060)
         self.assertLessEqual(len(MAINTENANCE_CORE), 900)

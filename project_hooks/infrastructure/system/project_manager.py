@@ -37,7 +37,7 @@ from ..persistence.database import integrity_check, latest_active_task_id
 from .runtime import write_pointer, cached_executable, legacy_runtime_root
 
 
-TEMPLATE_VERSION = 24
+TEMPLATE_VERSION = 25
 INSTALLATION_PATH = PRIMARY_INSTALLATION_PATH
 CONFIG_PATH = PRIMARY_CONFIG_PATH
 AGENTS_BEGIN = "<!-- project-maintenance-hooks:begin -->"
@@ -119,7 +119,7 @@ MAINTENANCE_CORE = """# Workflow Monitor 核心契约
 2. `main` 用 `--track stable`，探索用 `research|experiment|sandbox --topic <slug>`；不确定时询问用户。
 3. 单批改动可直接 `start --compact` → `end --compact`（探索默认自动提交）；多批中途按需 `report --verify fast --compact`，受阻用 `end --result blocked --blocker ... --next ...`。
 4. `end` 按软件指纹补齐门禁回执（软件改动 `fast/full`，`release` 为 `fast/release`；纯文档走内置检查）。
-5. 关联篇章无改动时 `end` 默认 `reviewed-no-change`（不额外写冗余 `review.recorded`），有篇章事件记 `updated`；判断变化用 `stage update --revision ... --summary ... --evidence ...`。
+5. 关联篇章无改动时 `end` 默认 `reviewed-no-change`（不额外写冗余 `review.recorded`），有篇章事件记 `updated`；判断变化用 `report --stage-update ...` 或 `stage update --revision ... --summary ... --evidence ...`。
 6. 资料操作首次或目录变动查 `catalog folder index`，移动保原 ID，失效用 `catalog reconcile`；程序与输出放 `program/`，不登记。
 7. 禁改 `maintenance/events.jsonl`、SQLite、活动 sidecar；push、PR、合并、重建、升级、`task abandon` 须用户确认。
 8. 组合启动、验证与按需审阅见 [AUTOMATION.md](AUTOMATION.md)（`review_interval_days` 默认 `0`）。
@@ -131,11 +131,11 @@ MAINTENANCE_RESEARCH = """# 科研与研究篇章规范
 
 篇章允许反复推进和关联多轮探索。进入 `paused` 时必须记录 `interruption`（暂时中断）或 `temporary-closure`（暂时收束）及说明；暂停后可插入另一篇章，待其不再 active 后恢复旧篇章。`completed` 与 `cancelled` 永久封存，不得重开。
 
-新证据改变当前判断时，使用 `stage update --revision ... --summary ... --evidence ...` 追加判断修订。修订必须同步最新篇章概况并引用至少一项证据；它属于篇章历史，不恢复独立决策体系。
+新证据改变当前判断时，使用 `stage update --revision ... --summary ... --evidence ...` 或 `report --stage-update` 追加判断修订，并引用至少一项证据。
 
-探索启动使用 `--stage auto|new|none|篇章ID`；新篇章通过 `--new-stage` 同次创建，无需额外维护周期。已有活动篇章时必须明确暂停原因，不自动替换。维护默认不关联篇章，探索不关联时须填写 `--without-stage-reason`。
+探索启动使用 `--stage auto|new|none|篇章ID`；新篇章通过 `--new-stage` 同次创建，无需额外维护周期。已有活动篇章时必须明确暂停原因，不自动替换。维护默认不关联篇章。
 
-科研资料放在 `resources/` 的资料预设或已登记自定义文件夹。新建程序、实验代码、Notebook、依赖和运行输出统一放在仓库根目录 `program/`；不登记为资料，也不纳入资料页、catalog、资料完整性检查或资料审阅，程序仍由 Git 跟踪。旧项目可用 `program migrate-analysis` 预览迁移 `resources/analysis/`，确认后加 `--apply`；迁移保留旧资料 ID 和关联历史，冲突时不覆盖。灵感和未成形问题放入 `sparks`，形成下一步行动或研究方案后放入 `plans`，成型的来源解读和学习材料放入 `tutorials`。顶层 `outputs` 仅兼容保留，不默认创建。移动已登记资料时保留 catalog ID 并更新路径；操作前刷新 `catalog folder index`，分类不明确时先询问用户。Sparks 可自由保存 Markdown，登记到 `catalog` 是可选的；其他资料通过 `catalog` 登记。Markdown 公式使用 Markdown/LaTeX 语法。
+科研资料放在 `resources/` 的资料预设或已登记自定义文件夹。新建程序、实验代码、Notebook、依赖和运行输出统一放在仓库根目录 `program/`；不登记为资料，也不纳入资料页、catalog、资料完整性检查或资料审阅，程序仍由 Git 跟踪。灵感和未成形问题放入 `sparks`，形成下一步行动或研究方案后放入 `plans`，成型的来源解读和学习材料放入 `tutorials`。移动已登记资料时保留 catalog ID 并更新路径；操作前刷新 `catalog folder index`，分类不明确时先询问用户。Sparks 可自由保存 Markdown，登记到 `catalog` 是可选的；其他资料通过 `catalog` 登记。Markdown 公式使用 Markdown/LaTeX 语法。
 
 只有证据完整且状态为 `validated` 的探索可准备 Squash PR；合并等待用户明确确认。成功合入 `main` 后，使用 `exploration archive-validated <分支>` 记录归档。
 """
@@ -143,80 +143,14 @@ MAINTENANCE_RESEARCH = """# 科研与研究篇章规范
 MAINTENANCE_OPERATIONS = """# 安装、恢复与交付
 
 - 新 clone：在主目录放置唯一 EXE，运行 `.\\workflow-monitor.exe install`。
-- 升级：在无活动任务、干净且同步的 main 上运行 `.\\workflow-monitor.exe update`。首次写入 Schema v6 后不可降级到仅支持 v1-v5 的版本。
+- 升级：在无活动任务、干净且同步的 main 上运行 `.\\workflow-monitor.exe update --from-exe <路径>`。首次写入 Schema v6 后不可降级到仅支持 v1-v5 的版本。
 - 恢复：异常中断运行 `task recover`；明确放弃运行 `task abandon --reason <原因>`。
 - 诊断：使用 `diagnostics status/export`；诊断不自动上传。
-- 验证：完成一批相关代码修改后使用 report --verify fast；结束时自动补齐同一软件输入指纹的回执（软件改动 fast/full，release profile 为 fast/release；纯文档和治理改动使用内置检查），正常收尾使用 `end` 内置检查，不重复运行独立 `check`；专项诊断可按需检查，涉及持久化或本机交付时运行 `db verify`。
+- 验证：完成一批相关代码修改后使用 `report --verify fast --compact`；结束时自动补齐同一软件输入指纹的回执（软件改动 `fast/full`，`release` 为 `fast/release`；纯文档和治理改动使用内置检查），持久化与完整性检查可按需运行 `db verify`。
 - 交付：Dashboard 只读。提交、推送、PR、合并、正式 EXE 构建和发布分别等待用户确认。
 """
 
-LEGACY_MAINTENANCE_README = """# 项目维护规范
-
-本项目使用 Workflow Monitor 保存项目资料、研究篇章、任务生命周期、研究尝试、交接和科研资料索引。
-`maintenance/events.jsonl` 是追加式永久事件源；`.project_hooks/maintenance.sqlite3`
-是可从事件源重建的本地查询投影。
-
-## 日常流程
-
-所有命令使用主项目的 `.\\workflow-monitor.exe`。
-
-1. 运行 `.\\workflow-monitor.exe context --format markdown`。
-2. 首次写入前运行 `.\\workflow-monitor.exe start ...`。
-3. 使用 `.\\workflow-monitor.exe state update` 更新断点；探索证据使用 `attempt update`。
-4. 最后运行 `.\\workflow-monitor.exe end ...`，不得删除活动状态或绕过收尾。
-
-项目说明和长期大目标通过 `.\\workflow-monitor.exe project update` 记录。全项目同一时间最多
-一个 active 研究篇章，使用内部 `stage start` 和 `stage update` 推进。探索分支自动关联创建时的
-当前篇章，并通过 `attempt update --current-step ... --progress ... --next-step ...` 保存进度。
-Dashboard 是只读观察台：“工作流”页合并当前任务、当前研究篇章、探索、动作可用性和历史记录，
-顶部近实时显示当前周期、文件变化、进度、写锁和阻塞原因。用户只需在 AI 对话中描述任务，
-AI 按受管理规则调用结构化服务；搜索集中在搜索页，诊断页显示故障、导出覆盖和清理回执，解释页说明中英文状态。Dashboard 不执行业务写入、push、创建 PR、合并或发布。
-
-稳定维护只在 `main` 使用 `--track stable`。新理论、算法、实验和不确定改动使用
-`--track research|experiment|sandbox --topic <slug>`。只有 `validated` 尝试可以准备
-Squash PR，合并必须等待用户明确确认。分支名是稳定的探索身份；同一探索分支内可以有多个任务和提交，但只投影为一条探索记录。
-
-## 项目目录
-
-| 路径 | 内容 |
-|:---|:---|
-| `resources/source/` | 外部资料和来源证据 |
-| `resources/data/` | 原始、过程和处理后数据 |
-| `resources/theory/` | 理论、假设、定义和推导 |
-| `program/` | 程序、实验代码、Notebook、依赖和运行输出；不纳入资料管理 |
-| `resources/outputs/` | 兼容旧登记，不默认创建 |
-| `resources/others/` | 暂时无法可靠分类的资料 |
-| `resources/reports/` | 面向外部受众的项目总结与报告 |
-| `resources/sparks/` | 自由 Markdown 灵感；可选择性登记 |
-| `resources/tutorials/` | 文献教程、解读和学习材料 |
-| `resources/translations/` | 文献翻译及对照材料 |
-| `resources/plans/` | 灵感的下一步行动计划 |
-
-原始资料不覆盖；过程与成果分开。Markdown 文件中的公式使用 Markdown/LaTeX 语法。
-`catalog scan` 扫描 resources 内的预设和自定义目录，Sparks 默认不强制登记。根目录 `program/` 不扫描、不登记、不参与资料完整性或审阅；程序输出留在对应程序目录。旧项目可运行 `program migrate-analysis` 预览迁移旧 `resources/analysis/`，确认后加 `--apply`。
-`check` 会报告缺失目录、错位条目和未索引文件。旧项目先运行
-`.\\workflow-monitor.exe catalog migrate-layout --dry-run`，确认无冲突后再执行实际迁移。
-事件日志只追加，不得手工修改既有行；SQLite 不纳入 Git，也不是唯一备份。
-
-## 故障反馈
-
-运行 `.\\workflow-monitor.exe diagnostics status` 查看本地故障摘要，运行
-`.\\workflow-monitor.exe diagnostics export` 导出脱敏 ZIP。诊断记录位于被 Git 忽略的
-`.project_hooks/diagnostics/`，不包含项目文件、完整事件日志、环境变量或 Git 远程地址，且不会自动上传。
-
-Dashboard 只读显示诊断状态，并对不可执行动作提前显示稳定原因代码、证据和安全下一步；用户点击后可向所选位置导出脱敏诊断 ZIP，也可由 AI 或 CLI 执行导出。
-
-诊断导出保存不含绝对路径的本地回执，以便确认每个事件是否进入诊断包。参数错误、工作流前置条件和普通冲突只显示提示，不持久化为 Bug 诊断；内部异常、数据完整性和外部依赖故障保留待复查。用户可在诊断页确认解决后原子删除对应指纹，故障再次出现时会重新记录。
-
-## Sparks 灵感池
-
-`resources/sparks/` 保存低约束的自由 Markdown 灵感，不要求模板、状态或登记。需要跨记录检索时可选择性使用 `catalog` 登记；未登记 Sparks 不触发目录一致性警告。
-
-## 崩溃恢复
-
-活动任务异常中断后运行 `.\\workflow-monitor.exe task recover`。确认放弃时运行
-`.\\workflow-monitor.exe task abandon --reason <原因>`；命令保留科研文件、暂存区和分支。
-"""
+LEGACY_MAINTENANCE_README = ""
 
 
 class ProjectManagerError(RuntimeError):
@@ -285,10 +219,66 @@ PLUGIN_JSON = (
 )
 
 _SESSION_START_HOOK_CMD = (
-    "if exist ..\\..\\..\\workflow-monitor.exe (..\\..\\..\\workflow-monitor.exe agent-hook) "
-    "else if exist ..\\..\\..\\..\\..\\workflow-monitor.exe (..\\..\\..\\..\\..\\workflow-monitor.exe agent-hook) "
-    "else (echo {})"
+    "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File hooks\\session-start.ps1"
 )
+
+PLUGIN_SESSION_START_PS1 = r"""$ErrorActionPreference = 'Stop'
+function Get-Prop($obj, [string]$name) {
+    if ($null -eq $obj) { return $null }
+    $prop = $obj.PSObject.Properties[$name]
+    if ($null -eq $prop) { return $null }
+    return $prop.Value
+}
+function Find-Root([object]$payload) {
+    $candidates = New-Object System.Collections.Generic.List[string]
+    $cwd = Get-Prop $payload 'cwd'
+    if ($cwd -is [string] -and -not [string]::IsNullOrWhiteSpace($cwd)) { $candidates.Add($cwd) }
+    $wp = Get-Prop $payload 'workspacePaths'
+    if ($wp -is [System.Collections.IEnumerable] -and -not ($wp -is [string])) {
+        foreach ($item in $wp) { if ($item -is [string] -and -not [string]::IsNullOrWhiteSpace($item)) { $candidates.Add($item) } }
+    }
+    foreach ($raw in $candidates) {
+        try { $dir = New-Object System.IO.DirectoryInfo ([System.IO.Path]::GetFullPath($raw)) } catch { continue }
+        while ($null -ne $dir) {
+            if ((Test-Path -LiteralPath (Join-Path $dir.FullName '.workflow-monitor\workflow.json') -PathType Leaf) -or
+                (Test-Path -LiteralPath (Join-Path $dir.FullName '.codex\project-maintenance-workflow.json') -PathType Leaf)) {
+                return $dir.FullName
+            }
+            $dir = $dir.Parent
+        }
+    }
+    return $null
+}
+try {
+    $rawInput = [Console]::In.ReadToEnd()
+    if ([string]::IsNullOrWhiteSpace($rawInput)) { Write-Output '{}'; exit 0 }
+    $payload = $rawInput | ConvertFrom-Json
+    $root = Find-Root $payload
+    if ($null -eq $root) { Write-Output '{}'; exit 0 }
+    $cache = Join-Path $root '.project_hooks\session-brief.md'
+    if (Test-Path -LiteralPath $cache -PathType Leaf) {
+        $text = [System.IO.File]::ReadAllText($cache, [System.Text.Encoding]::UTF8).Trim()
+        if ($text) {
+            $out = @{ injectSteps = @(@{ systemMessage = @{ systemMessage = $text } }) } | ConvertTo-Json -Depth 5 -Compress
+            Write-Output $out
+            exit 0
+        }
+    }
+    foreach ($rel in @('workflow-monitor.exe', '..\..\workflow-monitor.exe')) {
+        $exe = [System.IO.Path]::GetFullPath((Join-Path $root $rel))
+        if (Test-Path -LiteralPath $exe -PathType Leaf) {
+            $res = $rawInput | & $exe --project $root agent-hook 2>$null
+            if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($res)) {
+                Write-Output $res.Trim()
+                exit 0
+            }
+        }
+    }
+    Write-Output '{}'
+} catch {
+    Write-Output '{}'
+}
+"""
 
 _PRE_TOOL_GUARD_PS1_CMD = (
     "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File hooks\\pre-tool-guard.ps1"
@@ -393,14 +383,27 @@ try {
             [System.IO.Path]::GetFullPath([System.IO.Path]::Combine([string]$baseDir, $rawPath))
         }
         $rootFull = [System.IO.Path]::GetFullPath($projectRoot).Replace('\', '/').TrimEnd('/')
+        $roots = @($rootFull)
+        $parentDir = [System.IO.Path]::GetDirectoryName($projectRoot)
+        if ($parentDir -and ([System.IO.Path]::GetFileName($parentDir) -ieq '.worktrees')) {
+            $primaryDir = [System.IO.Path]::GetDirectoryName($parentDir)
+            if ($primaryDir) {
+                $roots += [System.IO.Path]::GetFullPath($primaryDir).Replace('\', '/').TrimEnd('/')
+            }
+        }
         $targetNorm = $targetFull.Replace('\', '/').TrimEnd('/')
-        $rootPrefix = $rootFull + '/'
         $rel = $null
-        if ($targetNorm.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-            $rel = $targetNorm.Substring($rootPrefix.Length)
-        } elseif ($targetNorm.Equals($rootFull, [System.StringComparison]::OrdinalIgnoreCase)) {
-            $rel = ''
-        } else {
+        foreach ($candRoot in $roots) {
+            $rootPrefix = $candRoot + '/'
+            if ($targetNorm.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $rel = $targetNorm.Substring($rootPrefix.Length)
+                break
+            } elseif ($targetNorm.Equals($candRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $rel = ''
+                break
+            }
+        }
+        if ($null -eq $rel) {
             Write-Output $ask
             exit 0
         }
@@ -420,13 +423,20 @@ try {
             Write-Output $ask
             exit 0
         }
-        $wfRe = '\bworkflow-monitor(?:\.exe)?\b'
+        $wfRe = '^\s*(?:[''"]?(?:\.[\\/])?(?:[^\s''"]*[\\/])?workflow-monitor(?:\.exe)?[''"]?)\b'
         $targetRe = '(?:maintenance[\\/]events\.jsonl|\.project_hooks[\\/]active-task(?:\.json)?|\.project_hooks[\\/]maintenance\.sqlite3(?:-wal|-shm)?|\.git[\\/]workflow-monitor[\\/]registry\.sqlite3(?:-wal|-shm)?)'
-        $opRe = '(?:\b(?:rm|rmdir|del|erase|remove-item|ri|clear-content|set-content|out-file|truncate)\b|(?<!\.)\bsqlite3\b|>>?)'
-        $highRiskRe = '(?:\bgit\s+(?:push|merge)\b|\bgh\s+pr\s+merge\b|\btask\s+abandon\b|\bdb\s+rebuild\b)'
-        if ((-not ($command -match $wfRe)) -and ($command -match $targetRe) -and ($command -match $opRe)) {
-            Write-Output '{"decision":"deny","reason":"\u7981\u6b62\u901a\u8fc7\u7ec8\u7aef\u547d\u4ee4\u76f4\u63a5\u5220\u9664\u6d3b\u52a8\u72b6\u6001\u6216\u6539\u5199\u4e8b\u4ef6\u65e5\u5fd7/SQLite\uff1b\u8bf7\u4f7f\u7528 workflow-monitor.exe \u547d\u4ee4\u3002"}'
-            exit 0
+        $opRe = '(?:\b(?:rm|rmdir|del|erase|remove-item|ri|clear-content|set-content|out-file|truncate)\b|(?<!\.)\bsqlite3(?:\.exe)?\b)'
+        $redirRe = '(?:^|[\s''"])(?:\d?>>?)\s*[''"]?[^\s;&|]*?' + $targetRe
+        $highRiskRe = '(?:\bgit\s+(?:push|merge)(?![\w-])\b|\bgh\s+pr\s+merge(?![\w-])\b|\btask\s+abandon(?![\w-])\b|\bdb\s+rebuild(?![\w-])\b)'
+        $segments = $command -split '\s*(?:&&|\|\||[;\r\n|])\s*'
+        foreach ($seg in $segments) {
+            $trimmed = $seg.Trim()
+            if (-not $trimmed) { continue }
+            if ($trimmed -match $wfRe) { continue }
+            if (($trimmed -match $redirRe) -or (($trimmed -match $targetRe) -and ($trimmed -match $opRe))) {
+                Write-Output '{"decision":"deny","reason":"\u7981\u6b62\u901a\u8fc7\u7ec8\u7aef\u547d\u4ee4\u76f4\u63a5\u5220\u9664\u6d3b\u52a8\u72b6\u6001\u6216\u6539\u5199\u4e8b\u4ef6\u65e5\u5fd7/SQLite\uff1b\u8bf7\u4f7f\u7528 workflow-monitor.exe \u547d\u4ee4\u3002"}'
+                exit 0
+            }
         }
         if ($command -match $highRiskRe) {
             Write-Output '{"decision":"force_ask","reason":"\u8be5\u547d\u4ee4\u6d89\u53ca\u5916\u90e8\u4ea4\u4ed8\u6216\u9ad8\u98ce\u9669\u7ef4\u62a4\u64cd\u4f5c\uff0c\u6309 Workflow Monitor \u89c4\u8303\u5fc5\u987b\u83b7\u5f97\u7528\u6237\u660e\u786e\u786e\u8ba4\u3002"}'
@@ -551,6 +561,7 @@ def template_files() -> dict[str, str]:
         "maintenance/OPERATIONS.md": MAINTENANCE_OPERATIONS,
         ".agents/plugins/workflow-monitor/plugin.json": PLUGIN_JSON,
         ".agents/plugins/workflow-monitor/hooks.json": PLUGIN_HOOKS_JSON,
+        ".agents/plugins/workflow-monitor/hooks/session-start.ps1": PLUGIN_SESSION_START_PS1,
         ".agents/plugins/workflow-monitor/hooks/pre-tool-guard.ps1": PLUGIN_PRE_TOOL_GUARD_PS1,
         ".agents/plugins/workflow-monitor/skills/workflow-lifecycle/SKILL.md": SKILL_LIFECYCLE,
         ".agents/plugins/workflow-monitor/skills/research-catalog/SKILL.md": SKILL_CATALOG,

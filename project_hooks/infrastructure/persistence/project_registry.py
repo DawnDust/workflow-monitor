@@ -408,7 +408,24 @@ class ProjectRegistry:
 
     def finalize(self, task_id):
         with self.transaction() as connection:
-            connection.execute("UPDATE tasks SET status='completed',updated_at=? WHERE task_id=? AND status='finishing'", (now(), task_id))
+            row = connection.execute(
+                "SELECT workflow_id, state_json FROM tasks WHERE task_id=? AND status='finishing'",
+                (task_id,),
+            ).fetchone()
+            if not row:
+                return
+            state = json.loads(row["state_json"] or "{}")
+            record = state.get("record")
+            if isinstance(record, dict):
+                for transient in ("pending_report", "pending_start", "finish"):
+                    record.pop(transient, None)
+                if row["workflow_id"] == "main":
+                    record.pop("baseline", None)
+            state.pop("finish", None)
+            connection.execute(
+                "UPDATE tasks SET status='completed',updated_at=?,state_json=? WHERE task_id=? AND status='finishing'",
+                (now(), canonical_json(state), task_id),
+            )
 
     def import_task(self, root: Path, state: dict):
         context = repository_context(root)

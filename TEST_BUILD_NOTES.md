@@ -2,6 +2,11 @@
 
 ## 待测变化
 
+- **Phase 6 全面清理、Bug 修复与瘦身提速**：
+  - 修复工作区假冲突检测（跳过非活动 `main` 基线对比、增量哈希变更文件、`workflow_id` 标识）、概览「待拍板」移除历史 `stage.revisions` 堆积、概览健康状态按真实完整度计算而非硬编码「待检查」、移除已下线的 `"workflow"` / `"research-stages"` 死视图。
+  - 修复 `PreToolUse` 护栏 4 处缺陷（`2>&1` 与 `git merge-base` 误拦；命令串联与子工作树写回主仓库绕过）。
+  - 提速与瘦身：`SessionStart` 接入 `.project_hooks/session-brief.md` 缓存与 `session-start.ps1`；`context --view brief|verification` 跳过全历史 Git 补丁扫描；CLI 默认输出紧凑单行 JSON（保留 `--pretty`）；SQLite 增加 `events` 索引并移除只写无读表；Dashboard 隐藏时停止轮询；EXE 剔除 Tcl/Tk、`tzdata` 及非 x64 WebView2 二进制，删除 7 MB+ 无引用海报图与 Pillow 构建依赖。
+  - 退役冗余写执行层、过时单树别名（`state update`/`attempt update` 等）与历史迁移命令及远程清单下载，保留事件日志只追加重放与本地 `--from-exe` 升级。
 - 工作流与搜索按页面独立加载，慢搜索不阻塞其他页面。搜索复用同一 Git 引用快照的合并证据，跳过无需判定合并的探索；历史分支读取告警短暂缓存并自动重试，手动刷新及资料、分支变化立即重新检查。
 
 - 新版按页面加载数据，概览首屏延后读取搜索、历史和完整健康检查。「工作区」集中显示状态和异常，「搜索」按工作区和分支查任务、回执、篇章及已登记资料。项目工作区收进 `.worktrees/` 并共享运行程序。同一探索可先后承接多次任务。

@@ -13,13 +13,7 @@ from .application.action_service import WorkflowActionService
 from .application.query_service import WorkbenchQueryService
 from . import __version__
 from .infrastructure.persistence.store import SCHEMA_VERSION
-from .infrastructure.persistence.transaction import mutation_lock
-from .infrastructure.system.diagnostics import (
-    diagnostics_overview,
-    execution_mode,
-    format_failure,
-    record_failure,
-)
+from .infrastructure.system.diagnostics import diagnostics_overview
 from .infrastructure.system.updater import (
     check_latest_update,
     refresh_software_delivery,
@@ -34,18 +28,12 @@ from .infrastructure.system.workflow_views import primary_root, project_snapshot
 def build_action_service(
     project_root: Path,
     *,
-    state_provider: Callable[[], dict],
-    executor: Callable,
+        state_provider: Callable[[], dict],
 ) -> WorkflowActionService:
-    """Wire the workflow action use case to host-system adapters."""
+    """Wire the read-only workflow action availability projection."""
     return WorkflowActionService(
         project_root,
         state_provider=state_provider,
-        executor=executor,
-        mutation_lock_factory=mutation_lock,
-        failure_recorder=record_failure,
-        failure_formatter=format_failure,
-        execution_mode_provider=execution_mode,
         application_version=__version__,
         schema_version=SCHEMA_VERSION,
     )

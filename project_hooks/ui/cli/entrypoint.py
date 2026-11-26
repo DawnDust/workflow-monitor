@@ -17,13 +17,19 @@ from ...infrastructure.system.updater import validate_project_event_schema
 from ...infrastructure.system.updater import run_local_update
 from ...infrastructure.system.build_notes import read_build_notes
 
+def _json_dumps(value: object, args: argparse.Namespace | None = None, raw_args: list[str] | None = None) -> str:
+    pretty = bool(getattr(args, "pretty", False)) or ("--pretty" in (raw_args or ()))
+    if pretty:
+        return json.dumps(value, ensure_ascii=False, indent=2)
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
 def main(argv: list[str] | None = None) -> int:
     global ROOT
     raw_args = list(os.sys.argv[1:] if argv is None else argv)
     args: argparse.Namespace | None = None
     root: Path | None = None
     writer_context = None
-    shared_action: tuple[str, dict] | None = None
     receipt_task_id = None
     before_events = None
     expanded_args = raw_args
@@ -36,22 +42,28 @@ def main(argv: list[str] | None = None) -> int:
 
             def _hook_context(project_path: Path) -> str:
                 set_project_root(project_path)
-                return markdown_view(brief_context(context_data()), view="brief")
+                rendered = markdown_view(brief_context(brief_data()), view="brief")
+                try:
+                    target = state_dir() / "session-brief.md"
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(rendered, encoding="utf-8")
+                except OSError:
+                    pass
+                return rendered
 
             print(
                 json.dumps(
                     handle_stdin(project_finder=discover_project_root, context_loader=_hook_context),
                     ensure_ascii=False,
+                    separators=(",", ":"),
                 )
             )
             return 0
         if args.command == "events-merge":
             return multi_worktree.merge_driver_main([args.base, args.ours, args.theirs])
-        if args.command == "update" and args.from_exe and args.manifest_url:
-            raise WorkflowError("--from-exe 不能与远程版本选择参数 --manifest-url 同时使用")
         if args.command == "build-notes":
             notes = read_build_notes()
-            print(notes["markdown"] if args.format == "markdown" else json.dumps(notes, ensure_ascii=False, indent=2))
+            print(notes["markdown"] if args.format == "markdown" else _json_dumps(notes, args, raw_args))
             return 0
         if args.command == "init":
             root = (args.project or args.path).resolve()
@@ -69,9 +81,8 @@ def main(argv: list[str] | None = None) -> int:
                     if getattr(args, "compact", False):
                         print(json.dumps(compact_result(launched), ensure_ascii=False, separators=(",", ":")))
                     else:
-                        print(json.dumps(launched, ensure_ascii=False, indent=2))
+                        print(_json_dumps(launched, args, raw_args))
                     return 0
-            shared_action = cli_shared_action(args)
             if command_requires_project_lock(args):
                 lock_state_dir = root / ".project_hooks" if args.command == "init" else state_dir()
                 pending_writer_context = mutation_lock(
@@ -100,21 +111,10 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif (multi_result := _multi_dispatch(args))[0]:
             output = multi_result[1]
-        elif args.command == "update" and args.from_exe:
-            output = run_local_update(ROOT, args.from_exe, check_only=args.check)
-        elif shared_action is not None:
-            if getattr(args, "compact", False) and args.command != "start":
-                receipt_task_id = read_active()["task_id"]
-            output = dashboard_execute_action(
-                shared_action[0], shared_action[1], lambda _progress: None,
-            )
         elif args.command == "update":
-            output = run_update(
-                ROOT,
-                target_version=args.to,
-                check_only=args.check,
-                manifest_url=args.manifest_url,
-            )
+            if not args.from_exe:
+                raise WorkflowError("请使用本地 EXE 升级：.\\workflow-monitor.exe update --from-exe <路径>")
+            output = run_local_update(ROOT, args.from_exe, check_only=args.check)
         elif args.command == "_apply-update":
             if args.target_version != __version__:
                 raise WorkflowError(
@@ -140,7 +140,6 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "status": output = task_status()
         elif args.command == "branch-status": output = branch_status()
         elif args.command == "prepare-pr": output = prepare_pr()
-        elif args.command == "archive-attempt": output = archive_attempt()
         elif args.command == "check":
             check_repository(raise_on_error=True); output = {"status": "passed"}
         elif args.command == "install":
@@ -149,11 +148,14 @@ def main(argv: list[str] | None = None) -> int:
                 output["worktree_migration"] = multi_worktree.enable(root, apply=False)
         elif args.command == "pre-commit": pre_commit_check(); output = {"status": "passed"}
         elif args.command == "context":
-            data = context_data()
             if args.view == "full":
+                data = context_data()
                 output = data if args.format == "json" else markdown_context(data)
+            elif args.view == "brief":
+                data = brief_context(brief_data())
+                output = data if args.format == "json" else markdown_view(data, view=args.view)
             else:
-                data = brief_context(data) if args.view == "brief" else verification_view(data)
+                data = verification_view(verification_data())
                 output = data if args.format == "json" else markdown_view(data, view=args.view)
         elif args.command == "diagnostics": output = diagnostics_command(args)
         elif args.command == "review":
@@ -170,25 +172,27 @@ def main(argv: list[str] | None = None) -> int:
                 verification = task_finish_preflight(record)["verification"]
                 verification["problems"] = [item for item in verification["problems"] if item["suite"] == "fast"]
                 output["logs"] = run_missing(root, record["task_id"], config(), verification)
-        elif args.command == "state": output = state_update(args)
         elif args.command == "project": output = project_command(args)
         elif args.command == "stage": output = stage_command(args)
-        elif args.command == "attempt": output = get_attempt(current_branch()) if args.attempt_command == "show" else attempt_update(args)
+        elif args.command == "attempt": output = get_attempt(current_branch())
         elif args.command in {"history", "explorations"}:
             output = render_records(query_output(args.command, args.limit), args.format)
-        elif args.command == "exploration" and args.exploration_command == "import": output = exploration_import(args)
         elif args.command == "exploration" and args.exploration_command == "archive-validated":
             output = archive_validated_exploration(args.branch)
-        elif args.command == "program": output = program_command(args)
         elif args.command == "privacy" and args.privacy_command == "sanitize-events":
             output = sanitize_uncommitted_events(args.base_ref, apply=args.apply)
         elif args.command == "catalog": output = catalog_command(args, catalog_runtime())
         elif args.command == "db": output = db_command(args)
-        else: output = finish_task(args)
+        else:
+            if not getattr(args, "check_only", False) and getattr(args, "compact", False):
+                receipt_task_id = read_active()["task_id"]
+            output = finish_task(args)
         if args.command == "start" and isinstance(output, dict):
-            review_summary = context_data().get("review_summary") or {}
+            review_summary = brief_data().get("review_summary") or {}
             if review_summary.get("hard_issue_count"):
                 output["review_summary"] = review_summary
+        if root is not None and not command_is_read_only(args) and args.command not in {"_apply-update", "events-merge", "pre-commit"}:
+            refresh_session_brief_cache()
         if getattr(args, "compact", False) and isinstance(output, dict) and not getattr(args, "check_only", False):
             if args.command == "version":
                 output = {key: value for key, value in output.items() if key != "template_hashes"}
@@ -199,7 +203,7 @@ def main(argv: list[str] | None = None) -> int:
         if isinstance(output, str): print(output, end="")
         elif getattr(args, "compact", False):
             print(json.dumps(output, ensure_ascii=False, separators=(",", ":")))
-        else: print(json.dumps(output, ensure_ascii=False, indent=2))
+        else: print(_json_dumps(output, args, raw_args))
         return 0
     except Exception as exc:
         command_parts = [str((args.command if args is not None else (raw_args[0] if raw_args else None)) or "overview")]
