@@ -128,6 +128,10 @@ def fast_ids() -> list[str]:
     return list(dict.fromkeys(ids))
 
 
+def _is_heavy_test(test_id: str) -> bool:
+    return test_id.startswith(("tests.integration.persistence.", "tests.distribution."))
+
+
 def chunks(items: list[str], count: int) -> list[list[str]]:
     if not items:
         return []
@@ -136,10 +140,20 @@ def chunks(items: list[str], count: int) -> list[list[str]]:
         cls = item.rsplit(".", 1)[0]
         groups.setdefault(cls, []).append(item)
     worker_count = max(1, min(count, len(items)))
+    slices: list[list[str]] = []
+    max_group = 16
+    for cls_items in groups.values():
+        if len(cls_items) > max_group and worker_count > 1:
+            size = (len(cls_items) + worker_count - 1) // worker_count
+            for start in range(0, len(cls_items), size):
+                slices.append(cls_items[start:start + size])
+        else:
+            slices.append(cls_items)
     buckets: list[list[str]] = [[] for _ in range(worker_count)]
-    for cls_items in sorted(groups.values(), key=len, reverse=True):
-        target = min(buckets, key=len)
-        target.extend(cls_items)
+    slices.sort(key=lambda s: (_is_heavy_test(s[0]), len(s)), reverse=True)
+    for part in slices:
+        target = min(buckets, key=lambda b: (sum(1 for x in b if _is_heavy_test(x)), len(b)))
+        target.extend(part)
     return [bucket for bucket in buckets if bucket]
 
 
