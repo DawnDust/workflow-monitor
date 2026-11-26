@@ -4,6 +4,7 @@ from project_hooks.core.events import SCHEMA_VERSION
 
 import hashlib
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -202,13 +203,26 @@ class DistributionTests(unittest.TestCase):
         self.assertEqual(result["running_build_id"], "candidate")
         self.assertEqual(result["verification"]["project"], "passed")
 
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.seed_temp = tempfile.TemporaryDirectory()
+        cls.seed_root = Path(cls.seed_temp.name) / "seed"
+        cls.seed_root.mkdir()
+        for command in (
+            ("init", "-b", "main"),
+            ("config", "user.name", "Project Hooks Test"),
+            ("config", "user.email", "hooks@example.invalid"),
+        ):
+            subprocess.run(["git", *command], cwd=cls.seed_root, check=True, capture_output=True)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.seed_temp.cleanup()
+
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name) / "research"
-        self.root.mkdir()
-        self.git("init", "-b", "main")
-        self.git("config", "user.name", "Project Hooks Test")
-        self.git("config", "user.email", "hooks@example.invalid")
+        shutil.copytree(self.seed_root, self.root)
 
     def tearDown(self) -> None:
         self.temp.cleanup()

@@ -10,7 +10,6 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from ... import EXECUTABLE_NAME
 from ..config_paths import (
     PRIMARY_CONFIG_PATH,
     PRIMARY_INSTALLATION_PATH,
@@ -24,20 +23,19 @@ from ..config_paths import (
 from ..git.build_identity import build_identity
 from ..git import client as git_client
 from .resource_layout import PROGRAM_DIRECTORY, RESOURCE_DIRECTORIES, ensure_resource_directories
+from ...core.events import canonical_json, new_event
 from ..persistence.store import (
     SCHEMA_VERSION,
     append_events,
-    canonical_json,
     ensure_database,
     load_events,
-    new_event,
     validate_projection,
 )
 from ..persistence.database import integrity_check, latest_active_task_id
 from .runtime import write_pointer, cached_executable, legacy_runtime_root
 
 
-TEMPLATE_VERSION = 25
+TEMPLATE_VERSION = 26
 INSTALLATION_PATH = PRIMARY_INSTALLATION_PATH
 CONFIG_PATH = PRIMARY_CONFIG_PATH
 AGENTS_BEGIN = "<!-- project-maintenance-hooks:begin -->"
@@ -108,6 +106,7 @@ MAINTENANCE_README = """# Workflow Monitor 项目维护索引
 - [CORE.md](CORE.md)：新会话、上下文丢失或规范变更时读取的生命周期、轨道、安全、测试和篇章契约。
 - [RESEARCH.md](RESEARCH.md)：研究篇章、探索、Catalog 与 Sparks。
 - [PHYSICS_RESEARCH_ROADMAP.md](PHYSICS_RESEARCH_ROADMAP.md)：理论物理研究路线参考；相关研究任务按需阅读，不作为门禁。
+- [RESEARCH_UNDERSTANDING_GUIDE.md](RESEARCH_UNDERSTANDING_GUIDE.md)：科研结果理解与证明阅读参考，按需使用，不作为门禁。
 - [OPERATIONS.md](OPERATIONS.md)：安装、升级、恢复、诊断、交付与发布。
 
 `maintenance/events.jsonl` 只追加且不得改写历史行；`.project_hooks/maintenance.sqlite3` 和测试回执均为本地生成物。
@@ -115,14 +114,12 @@ MAINTENANCE_README = """# Workflow Monitor 项目维护索引
 
 MAINTENANCE_CORE = """# Workflow Monitor 核心契约
 
-1. 日常规范以 `AGENTS.md` 为唯一契约；本文件供人类及异常处理时按需查阅。只读咨询不 `start`；首次写入前 `start --compact`。
-2. `main` 用 `--track stable`，探索用 `research|experiment|sandbox --topic <slug>`；不确定时询问用户。
-3. 单批改动可直接 `start --compact` → `end --compact`（探索默认自动提交）；多批中途按需 `report --verify fast --compact`，受阻用 `end --result blocked --blocker ... --next ...`。
-4. `end` 按软件指纹补齐门禁回执（软件改动 `fast/full`，`release` 为 `fast/release`；纯文档走内置检查）。
-5. 关联篇章无改动时 `end` 默认 `reviewed-no-change`（不额外写冗余 `review.recorded`），有篇章事件记 `updated`；判断变化用 `report --stage-update ...` 或 `stage update --revision ... --summary ... --evidence ...`。
-6. 资料操作首次或目录变动查 `catalog folder index`，移动保原 ID，失效用 `catalog reconcile`；程序与输出放 `program/`，不登记。
-7. 禁改 `maintenance/events.jsonl`、SQLite、活动 sidecar；push、PR、合并、重建、升级、`task abandon` 须用户确认。
-8. 组合启动、验证与按需审阅见 [AUTOMATION.md](AUTOMATION.md)（`review_interval_days` 默认 `0`）。
+日常契约以根目录 `AGENTS.md` 为唯一权威；本文件仅作人类速查与异常核对索引。
+
+- **生命周期与验证**：详见 [AUTOMATION.md](AUTOMATION.md)（单批 `start --compact → end --compact`，多批 `report --verify fast --compact`；关联篇章无改动默认 `reviewed-no-change`；`review_interval_days` 默认 `0`）。
+- **研究篇章与资料**：详见 [RESEARCH.md](RESEARCH.md)（`resources/` 与 `program/` 分离、`catalog folder index`、`catalog reconcile`）。
+- **安装、恢复与交付**：详见 [OPERATIONS.md](OPERATIONS.md)（`task recover`、本地 EXE 升级与用户确认门禁）。
+- **不可变约束**：禁止改写 `maintenance/events.jsonl`、SQLite 或活动 sidecar；push、PR、合并、重建、升级与 `task abandon` 须用户明确确认。
 """
 
 MAINTENANCE_RESEARCH = """# 科研与研究篇章规范
@@ -138,6 +135,8 @@ MAINTENANCE_RESEARCH = """# 科研与研究篇章规范
 科研资料放在 `resources/` 的资料预设或已登记自定义文件夹。新建程序、实验代码、Notebook、依赖和运行输出统一放在仓库根目录 `program/`；不登记为资料，也不纳入资料页、catalog、资料完整性检查或资料审阅，程序仍由 Git 跟踪。灵感和未成形问题放入 `sparks`，形成下一步行动或研究方案后放入 `plans`，成型的来源解读和学习材料放入 `tutorials`。移动已登记资料时保留 catalog ID 并更新路径；操作前刷新 `catalog folder index`，分类不明确时先询问用户。Sparks 可自由保存 Markdown，登记到 `catalog` 是可选的；其他资料通过 `catalog` 登记。Markdown 公式使用 Markdown/LaTeX 语法。
 
 只有证据完整且状态为 `validated` 的探索可准备 Squash PR；合并等待用户明确确认。成功合入 `main` 后，使用 `exploration archive-validated <分支>` 记录归档。
+
+审阅按篇章、探索、资料分类，优先聚焦硬完整性问题、显式判断修订及未审阅变化；周期提醒默认关闭（`review_interval_days` 默认 `0`，按需设正整数开启），稳定参考不作周期提醒，示例只检查完整性；详见 AUTOMATION.md。
 """
 
 MAINTENANCE_OPERATIONS = """# 安装、恢复与交付
@@ -148,9 +147,14 @@ MAINTENANCE_OPERATIONS = """# 安装、恢复与交付
 - 诊断：使用 `diagnostics status/export`；诊断不自动上传。
 - 验证：完成一批相关代码修改后使用 `report --verify fast --compact`；结束时自动补齐同一软件输入指纹的回执（软件改动 `fast/full`，`release` 为 `fast/release`；纯文档和治理改动使用内置检查），持久化与完整性检查可按需运行 `db verify`。
 - 交付：Dashboard 只读。提交、推送、PR、合并、正式 EXE 构建和发布分别等待用户确认。
-"""
 
-LEGACY_MAINTENANCE_README = ""
+## 本地测试 EXE 交付
+
+- 收到测试 EXE 时分别核对源码同步、实际运行构建和项目模板升级。源码仓库先比较构建指纹；一致则报告已一致，无需源码修改，不一致须有对应提交或补丁。科研项目使用 `update --from-exe <路径> --check` 预览，再在授权范围内实际升级；文件替换不等于模板升级。存在定制冲突时报告需要处理，不能笼统宣称更新完成。测试构建提供 `build-notes`，构建成功不代表功能测试通过。
+
+- 测试版说明包含待测变化、步骤与预期、已知限制、升级注意事项和源码依据；`build-notes --format markdown|json` 在项目外也可读取。正式更新日志记录功能变化，不重复记录每次构建。
+- 实际升级保留 main、无活动任务、干净且同步工作树的前置检查；先处理阻塞，不强制覆盖定制文件。
+"""
 
 
 class ProjectManagerError(RuntimeError):
@@ -193,7 +197,6 @@ def default_config() -> dict:
     }
 
 
-MAINTENANCE_RESEARCH += '\n审阅按篇章、探索、资料分类，优先聚焦硬完整性问题、显式判断修订及未审阅变化；周期提醒默认关闭（`review_interval_days` 默认 `0`，按需设正整数开启），稳定参考不作周期提醒，示例只检查完整性；详见 AUTOMATION.md。\n'
 MAINTENANCE_AUTOMATION = """# 自动填报与验证
 
 日常使用 `start --compact → end --compact`；长任务中途按需 `report --verify fast --compact`。三个入口均支持 `--input-json <文件或 ->`（`-` 从标准输入读取 JSON）。
@@ -204,11 +207,6 @@ MAINTENANCE_AUTOMATION = """# 自动填报与验证
 
 `end` 自动补齐 `verification_commands` 定义的本地测试回执；`--check-only` 只读检查门禁。失败时在 stderr 输出单行 JSON 回执及日志路径；恢复用 `task recover`。查询 `status --all`、`workflow list/show`、`conflict list`、`version --compact` 默认输出精简视图，查全量历史加 `--full`。周期提醒默认关闭（`review_interval_days` 默认 `0`），按需通过 `review list/show` 处理硬完整性问题或显式修订。
 """
-
-
-EXE_HANDOFF_HINT = "- 收到测试 EXE 时分别核对源码同步、实际运行构建和项目模板升级。源码仓库先比较构建指纹；一致则报告已一致，无需源码修改，不一致须有对应提交或补丁。科研项目使用 `update --from-exe <路径> --check` 预览，再在授权范围内实际升级；文件替换不等于模板升级。存在定制冲突时报告需要处理，不能笼统宣称更新完成。测试构建提供 `build-notes`，构建成功不代表功能测试通过。"
-MAINTENANCE_README = MAINTENANCE_README.replace("- [OPERATIONS.md]", "- [RESEARCH_UNDERSTANDING_GUIDE.md](RESEARCH_UNDERSTANDING_GUIDE.md)：科研结果理解与证明阅读参考，按需使用，不作为门禁。\n- [OPERATIONS.md]")
-MAINTENANCE_OPERATIONS += "\n## 本地测试 EXE 交付\n\n" + EXE_HANDOFF_HINT + "\n\n- 测试版说明包含待测变化、步骤与预期、已知限制、升级注意事项和源码依据；`build-notes --format markdown|json` 在项目外也可读取。正式更新日志记录功能变化，不重复记录每次构建。\n- 实际升级保留 main、无活动任务、干净且同步工作树的前置检查；先处理阻塞，不强制覆盖定制文件。\n"
 
 
 PLUGIN_JSON = (
@@ -223,6 +221,8 @@ _SESSION_START_HOOK_CMD = (
 )
 
 PLUGIN_SESSION_START_PS1 = r"""$ErrorActionPreference = 'Stop'
+[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 function Get-Prop($obj, [string]$name) {
     if ($null -eq $obj) { return $null }
     $prop = $obj.PSObject.Properties[$name]
@@ -234,7 +234,10 @@ function Find-Root([object]$payload) {
     $cwd = Get-Prop $payload 'cwd'
     if ($cwd -is [string] -and -not [string]::IsNullOrWhiteSpace($cwd)) { $candidates.Add($cwd) }
     $wp = Get-Prop $payload 'workspacePaths'
-    if ($wp -is [System.Collections.IEnumerable] -and -not ($wp -is [string])) {
+    if ($null -eq $wp) { $wp = Get-Prop $payload 'workspace_paths' }
+    if ($wp -is [string] -and -not [string]::IsNullOrWhiteSpace($wp)) {
+        $candidates.Add($wp)
+    } elseif ($wp -is [System.Collections.IEnumerable]) {
         foreach ($item in $wp) { if ($item -is [string] -and -not [string]::IsNullOrWhiteSpace($item)) { $candidates.Add($item) } }
     }
     foreach ($raw in $candidates) {
@@ -301,7 +304,10 @@ function Find-WorkflowProjectRoot([object]$payload) {
         $candidates.Add($cwd)
     }
     $workspacePaths = Get-Prop $payload 'workspacePaths'
-    if ($workspacePaths -is [System.Collections.IEnumerable] -and -not ($workspacePaths -is [string])) {
+    if ($null -eq $workspacePaths) { $workspacePaths = Get-Prop $payload 'workspace_paths' }
+    if ($workspacePaths -is [string] -and -not [string]::IsNullOrWhiteSpace($workspacePaths)) {
+        $candidates.Add($workspacePaths)
+    } elseif ($workspacePaths -is [System.Collections.IEnumerable]) {
         foreach ($item in $workspacePaths) {
             if ($item -is [string] -and -not [string]::IsNullOrWhiteSpace($item)) {
                 $candidates.Add($item)
@@ -359,6 +365,7 @@ try {
         exit 0
     }
     $toolCall = Get-Prop $payload 'toolCall'
+    if ($null -eq $toolCall) { $toolCall = Get-Prop $payload 'tool_call' }
     $name = [string](Get-Prop $toolCall 'name')
     $toolArgs = Get-Prop $toolCall 'args'
     if ($null -eq $toolArgs) {
@@ -501,16 +508,14 @@ description: >-
   Monitor repository, or when opening the standalone desktop Dashboard.
 ---
 
-# Workflow Monitor 任务生命周期
+# Workflow Monitor 命令速查
 
-1. `SessionStart` 未注入上下文时先运行 `.\\workflow-monitor.exe context --view brief --format markdown`。
-2. **只读咨询与审查**不运行 `start`/`end`。
-3. **首次写入前**运行 `start --compact`（工作区加 `--project <路径>`）：
-   - 稳定维护（`main`）：`start --track stable --scope "..." --compact`
-   - 探索/实验：`start --track experiment --topic <slug> --scope "..." --compact`（不明轨道询问用户）
-4. 单批小改动直接 `end --compact`（探索默认自动提交，关联篇章无改动默认 `reviewed-no-change`）；多批中途按需 `report --verify fast --compact`。
-5. 异常中断用 `task recover`；受阻用 `end --result blocked --blocker ... --next ...`；报错排查用 `context --view verification`。`task abandon`、`git push` 或合并须用户确认。
-6. 打开只读桌面看板：`Start-Process .\\workflow-monitor.exe`。
+- 上下文（仅在 `SessionStart` 未注入时）：`.\\workflow-monitor.exe context --view brief --format markdown`
+- 写前启动（工作区加 `--project <路径>`）：
+  - `main`：`start --track stable --scope "..." --compact`
+  - 探索：`start --track experiment --topic <slug> --scope "..." --compact`
+- 进展与收尾：中途 `report --verify fast --compact`；完成 `end --compact`（关联篇章无改动默认 `reviewed-no-change`）；受阻 `end --result blocked --blocker "..." --next "..."`。
+- 排障与看板：`context --view verification`、`task recover`、`Start-Process .\\workflow-monitor.exe`。
 """
 
 SKILL_CATALOG = """---
@@ -520,15 +525,11 @@ description: >-
   resources/ or placing code and outputs in program/.
 ---
 
-# 科研资料与目录归属
+# 科研资料命令速查
 
-1. **目录索引**：本会话首次操作资料或目录结构变动时查 `.\\workflow-monitor.exe catalog folder index`；新增目录先用 `catalog folder add` 登记，归属不明询问用户。
-2. **严格区分 `resources/` 与 `program/`**：
-   - `resources/sparks/`：自由 Markdown 灵感，可选登记。
-   - `resources/plans/`：Sparks 的可执行下一步或方案。
-   - `resources/tutorials/`、`resources/translations/`：文献加工与学习材料。
-   - `program/`：程序、实验代码、Notebook、依赖及运行输出放这里，**不要放入 `resources/`，也不要登记为资料**。
-3. **移动与修复**：移动已登记资料保留原 `catalog ID` 并更新路径；路径失效先 `catalog reconcile` 检查内容哈希，唯一匹配加 `--apply` 修复。
+- 查目录用途：`.\\workflow-monitor.exe catalog folder index`；新增目录先 `catalog folder add --path ... --name ... --purpose ...`。
+- 归属：`resources/{sparks,plans,tutorials,translations}/` 放资料（`sparks/` 可选登记）；代码与运行输出放 `program/`，不登记。
+- 移动/修复：移动保留原 `catalog ID` 并 `catalog update <id> --path ...`；失效先 `catalog reconcile`，唯一哈希匹配再加 `--apply`。
 """
 
 SKILL_WORKTREE = """---
@@ -538,10 +539,11 @@ description: >-
   conflicts, or inspecting full history on demand.
 ---
 
-# 多工作树并行与分歧处理
+# 多工作树命令速查
 
-1. **汇总与续办**：`status --all` / `workflow list` 查看活跃工作区与冲突（查全部历史加 `--full`）；同一工作流续办用 `start --workflow <workflow_id> --scope "..." --compact`，暂停/恢复用 `task pause` / `task resume`。
-2. **分歧确认**：用 `conflict list` 与 `conflict show <id>` 核对版本证据；判断取舍与正式合并须用户确认。
+- 并行状态：`status --all` / `workflow list` / `workflow show <id>`（全量历史加 `--full`）。
+- 续办与挂起：`start --workflow <id> --scope "..." --compact`、`task pause` / `task resume`。
+- 分歧核对：`conflict list`、`conflict show <id>`；内容取舍与合并须用户确认。
 """
 
 

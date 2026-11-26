@@ -11,7 +11,7 @@ from pathlib import Path
 from ...core.events import canonical_json
 from ..config_paths import has_project_config, resolve_config_path, resolve_installation_path
 from ..git import client as git
-from ..git.worktrees import list_worktrees, repository_context
+from ..git.worktrees import repository_context
 from ..persistence.active_task import atomic_write_json
 from ..persistence.project_registry import OCCUPIED, ProjectRegistry, RegistryError
 from ..persistence.transaction import mutation_lock

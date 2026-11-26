@@ -22,10 +22,6 @@ export function paginate(records, requestedPage, pageSize) {
   return {page, pages, total: records.length, items: records.slice((page - 1) * pageSize, page * pageSize)};
 }
 
-export function sectionRevision(value) {
-  return JSON.stringify(value ?? null);
-}
-
 export const DISPOSITIONS = {
   catalog_active:["有效","Available"], catalog_missing:["文件缺失","Missing file"],
   archived:["已归档","Archived"], active:["进行中","In progress"],
@@ -48,12 +44,6 @@ export function dispositionCode(record) {
   if (record.status_code) return record.status_code;
   if (record.status === "archived" || record.status === "已归档") return "archived";
   return Object.keys(DISPOSITIONS).find(code => DISPOSITIONS[code].includes(record.status)) || "unspecified";
-}
-
-export function dispositionOptions(records, kind) {
-  const typed = kind === "all" ? records : records.filter(x => x.kind === kind);
-  const codes = new Set(typed.map(dispositionCode));
-  return ["unarchived", "all", "archived", ...Object.keys(DISPOSITIONS).filter(x => x !== "archived" && codes.has(x))];
 }
 
 export function archiveStatusCode(record) {
@@ -82,7 +72,7 @@ export function mergeStatusOptions(records, kind) {
   return statusOptions(records, kind, mergeStatusCode, ["all"]);
 }
 
-export function searchRecords(records, {kind="catalog", archive="unarchived", merge="all", query="", scopeSelected=false} = {}) {
+export function searchRecords(records, {kind="catalog", archive="unarchived", merge="all", query=""} = {}) {
   const archiveOptions = archiveStatusOptions(records, kind);
   const mergeOptions = mergeStatusOptions(records, kind);
   if (!archiveOptions.includes(archive)) archive = "unarchived";

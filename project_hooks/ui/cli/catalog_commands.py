@@ -21,20 +21,16 @@ from ...infrastructure.system.resource_layout import (
     OPTIONAL_CATALOG_KINDS,
     PROGRAM_DIRECTORY,
     RESOURCE_BY_KIND,
-    RESOURCE_DIRECTORIES,
     RESOURCE_KINDS,
-    RESOURCE_KIND_LABELS,
     bundle_contains,
     is_simulation_bundle,
     is_legacy_program_resource,
     is_indexable_resource_file,
-    legacy_resource_for_path,
     resource_for_path,
     resource_directory_snapshot,
     simulation_bundle_metadata,
 )
 from ...core.catalog import (
-    CATALOG_KIND_LABELS,
     context_payload,
     decode_item,
     render_context_markdown,
@@ -54,16 +50,7 @@ CATALOG_KIND_PREFIXES = {
     "translation": "translation",
     "plan": "plan",
 }
-CATALOG_DIRECTORIES = {item.relative_path: item.kind for item in RESOURCE_DIRECTORIES}
 CATALOG_STATUSES = ("active", "missing", "archived")
-RELATION_TYPES = (
-    "supports",
-    "uses",
-    "produces",
-    "validates",
-    "contradicts",
-    "derived-from",
-)
 IDENTIFIER_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$", re.IGNORECASE)
 RELATION_TYPE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$", re.IGNORECASE)
 
@@ -107,12 +94,6 @@ def validate_resource_path(relative: str, kind: str) -> str:
         )
     resource = resource_for_path(relative)
     if resource is None:
-        legacy = legacy_resource_for_path(relative)
-        if legacy is not None:
-            raise CatalogError(
-                f"旧版资料路径不再接受登记: {relative}；"
-                "请运行 catalog migrate-layout --dry-run"
-            )
         raise CatalogError(
             "资料文件必须位于 resources/ 下的资料目录；程序请放入 program/"
         )
@@ -831,7 +812,7 @@ def ingest_plan(args: argparse.Namespace, runtime: CatalogRuntime) -> dict:
             raise CatalogError("要登记为资料的输出，请读取 catalog folder index 并用 --folder 选择 resources 内的目标目录；程序运行输出留在 program/")
         if folder:
             relative_folder = normalize_project_path(root, folder)
-            index = folder_index(root, [], _read_folders(runtime))
+            index = folder_index(root, [], _read_folders(runtime), include_entries=False)
             known = next((f for f in index["folders"] if f["path"] == relative_folder), None)
             if not known or not known["exists"] or known["registration"] not in {"preset", "registered"}:
                 raise CatalogError("目标文件夹必须是已存在的预设或已登记目录；请先 catalog folder add")

@@ -91,11 +91,19 @@ def _filter_webview_arch_binaries(spec_path: Path) -> None:
     if marker not in text or "win-arm64" in text:
         return
     filter_block = (
-        "a.binaries = [\n"
-        "    item for item in a.binaries\n"
-        "    if not any(tag in item[0].lower() or tag in str(item[1]).lower() "
-        "for tag in ('win-arm64', 'win-x86'))\n"
-        "]\n"
+        "_DROP_TAGS = (\n"
+        "    'win-arm64', 'win-x86',\n"
+        "    'python.runtime.xml', 'pywebview-android.jar', 'webbrowserinterop.x86.dll',\n"
+        ")\n"
+        "def _keep_bundle_item(item):\n"
+        "    dest = item[0].lower()\n"
+        "    src = str(item[1]).lower()\n"
+        "    name = dest.replace('\\\\', '/').rsplit('/', 1)[-1]\n"
+        "    if name == 'ucrtbase.dll' or name.startswith('api-ms-win-'):\n"
+        "        return False\n"
+        "    return not any(tag in dest or tag in src for tag in _DROP_TAGS)\n"
+        "a.binaries = [item for item in a.binaries if _keep_bundle_item(item)]\n"
+        "a.datas = [item for item in a.datas if _keep_bundle_item(item)]\n"
     )
     spec_path.write_text(text.replace(marker, filter_block + marker, 1), encoding="utf-8")
 
@@ -122,6 +130,8 @@ def main(argv: list[str] | None = None) -> int:
         "tkinter", "_tkinter", "tzdata", "setuptools", "pkg_resources", "packaging",
         "asyncio", "pydoc", "pydoc_data", "unittest", "xmlrpc", "pyreadline3",
         "win32api", "win32evtlog", "win32con", "winerror", "_decimal", "_lzma", "_bz2",
+        "decimal", "_pydecimal", "xml", "pyexpat", "_elementtree",
+        "tarfile", "statistics", "ftplib",
     ]
     exclude_args: list[str] = []
     for mod in excludes:

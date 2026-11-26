@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import subprocess
 from pathlib import Path
 
 from ...core.events import new_event
@@ -133,20 +132,6 @@ def workflow_snapshot(root, workflow_id, task_id=None):
     if selected and not result["context"]:
         result["context"] = {"verification": {"accepted": selected["verification"]}}
     return result
-
-
-def workflow_content(root, workflow_id):
-    root = primary_root(root)
-    registry = registry_for(root)
-    row = registry.workflow(workflow_id) if registry else None
-    if not row:
-        raise RegistryError("找不到已登记工作流")
-    branch = row.get("archive_branch") or row["branch"]
-    if not service.owns_checkout(root, {**row, "branch": branch}):
-        raise RegistryError("工作区暂不可用。可在任务历史中查看已保存的证据")
-    data = checkout_model(Path(row["path"]), branch).dashboard_snapshot(branch)
-    return {"branch": branch, "stages": (data.get("context") or {}).get("stages", []),
-            "catalog_items": data.get("catalog_items", []), "search_index": data.get("search_index", [])}
 
 
 def history_entry(task_id, row, events):

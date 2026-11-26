@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -98,6 +99,7 @@ class MultiWorktreeTests(unittest.TestCase):
         (cls.seed_root / "shared.txt").write_text("first\nsecond\n", encoding="utf-8")
         git(cls.seed_root, ["-c", "core.hooksPath=", "add", "."])
         git(cls.seed_root, ["-c", "core.hooksPath=", "commit", "-m", "baseline"])
+        git(cls.seed_root, ["gc", "--quiet"])
 
     @classmethod
     def tearDownClass(cls):
@@ -107,13 +109,7 @@ class MultiWorktreeTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix="workflow parallel ")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name) / "Project with spaces"
-        subprocess.run(
-            ["git", "clone", "--quiet", "--no-hardlinks", str(self.seed_root), str(self.root)],
-            check=True, capture_output=True,
-        )
-        git(self.root, ["remote", "remove", "origin"])
-        git(self.root, ["config", "user.name", "Test"])
-        git(self.root, ["config", "user.email", "test@example.invalid"])
+        shutil.copytree(self.seed_root, self.root)
 
     def command(self, root, *arguments, success=True):
         result = invoke_workflow(root, list(arguments))
@@ -714,7 +710,8 @@ class MultiWorktreeTests(unittest.TestCase):
         # Default status --all excludes completed/archived tasks; --full includes full tasks/conflicts.
         compact_status = self.command(self.root, "status", "--all")
         self.assertEqual(compact_status["tasks"], [])
-        self.assertIn("pending_conflicts", compact_status)
+        self.assertEqual(compact_status["pending_conflicts_count"], 0)
+        self.assertNotIn("pending_conflicts", compact_status)
         full_status = self.command(self.root, "status", "--all", "--full")
         self.assertTrue(any(t["task_id"] == started["task_id"] for t in full_status["tasks"]))
         self.assertIn("conflicts", full_status)

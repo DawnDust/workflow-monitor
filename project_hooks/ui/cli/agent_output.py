@@ -33,17 +33,27 @@ def verification_view(context: dict) -> dict:
     return result
 
 
+def _strip_default_tz(value: Any) -> Any:
+    if isinstance(value, str) and value.endswith("（Asia/Shanghai）"):
+        return value.removesuffix("（Asia/Shanghai）")
+    return value
+
+
+def _is_empty_blocker(value: Any) -> bool:
+    return isinstance(value, str) and value.strip() in {"", "无", "无。"}
+
+
 def brief_context(context: dict) -> dict:
     active = context.get("active_task")
     git = pick(context.get("git_state") or {}, ("relation", "upstream_ref", "ahead", "behind", "error"))
+    if (git.get("behind") or 0) == 0:
+        git.pop("behind", None)
     if (
         git.get("relation") == "synced"
         and not git.get("error")
         and (git.get("ahead") or 0) == 0
-        and (git.get("behind") or 0) == 0
     ):
         git.pop("ahead", None)
-        git.pop("behind", None)
     result = {
         "contract": pick(context.get("contract") or {}, ("application_version", "core_read_order")),
         "branch": context.get("branch"),
@@ -58,15 +68,23 @@ def brief_context(context: dict) -> dict:
         for name in ("current_step", "judgment", "breakpoint", "blocker", "next_steps"):
             source = sources.get(name) or {}
             if name in state and (not sources or source.get("task_id") == active.get("task_id")):
+                if name == "blocker" and _is_empty_blocker(state[name]):
+                    continue
                 task[name] = state[name]
         result["task"] = task
     else:
         handoffs = context.get("recent_handoffs") or []
         if handoffs:
-            result["last_completed"] = pick(handoffs[0], ("task_id", "occurred_at", "result"))
+            last = pick(handoffs[0], ("task_id", "occurred_at", "result"))
+            if "occurred_at" in last:
+                last["occurred_at"] = _strip_default_tz(last["occurred_at"])
+            result["last_completed"] = last
     stage = context.get("current_stage")
     if stage:
-        result["stage"] = pick(stage, ("stage_id", "title", "status", "goal", "blocker", "pause"))
+        stage_view = pick(stage, ("stage_id", "title", "status", "goal", "blocker", "pause"))
+        if _is_empty_blocker(stage_view.get("blocker")):
+            stage_view.pop("blocker", None)
+        result["stage"] = stage_view
     gate = verification_view(context)
     if not (
         active is None
@@ -115,8 +133,10 @@ def markdown_view(value: dict, *, view: str) -> str:
             if isinstance(item, dict):
                 parts = []
                 for field, content in item.items():
+                    if view == "brief" and key == "contract" and field == "core_read_order" and content == ["maintenance/CORE.md"]:
+                        continue
                     if content is not None and content != [] and content != {}:
-                        rendered = json.dumps(content, ensure_ascii=False, separators=(",", ":")) if isinstance(content, (dict, list)) else str(content)
+                        rendered = json.dumps(content, ensure_ascii=False, separators=(",", ":")) if isinstance(content, (dict, list)) else str(_strip_default_tz(content))
                         parts.append(f"{labels.get(field, field)}={rendered}")
                 lines.append(f"- {label}：" + "；".join(parts))
             else:

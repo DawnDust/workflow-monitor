@@ -80,7 +80,7 @@ class ProjectTemplateTests(unittest.TestCase):
 
     def test_phase2_review_streamlining_defaults_and_templates(self):
         files = template_files()
-        self.assertEqual(TEMPLATE_VERSION, 25)
+        self.assertEqual(TEMPLATE_VERSION, 26)
         self.assertEqual(default_config()["review_interval_days"], 0)
         self.assertLessEqual(len(AGENTS_BLOCK), 1060)
         self.assertLessEqual(len(MAINTENANCE_CORE), 900)

@@ -53,7 +53,11 @@ def main(argv: list[str] | None = None) -> int:
 
             print(
                 json.dumps(
-                    handle_stdin(project_finder=discover_project_root, context_loader=_hook_context),
+                    handle_stdin(
+                        project_finder=discover_project_root,
+                        context_loader=_hook_context,
+                        fallback_root=args.project,
+                    ),
                     ensure_ascii=False,
                     separators=(",", ":"),
                 )
@@ -101,7 +105,13 @@ def main(argv: list[str] | None = None) -> int:
         elif args.help_all:
             output = FULL_HELP
         elif args.command == "version":
-            output = version_report(root)
+            import inspect
+            version_kwargs = (
+                {"compact": getattr(args, "compact", False)}
+                if "compact" in inspect.signature(version_report).parameters
+                else {}
+            )
+            output = version_report(root, **version_kwargs)
         elif args.command == "init":
             output = initialize_project(root, __version__)
         elif root is None:
@@ -187,12 +197,14 @@ def main(argv: list[str] | None = None) -> int:
             if not getattr(args, "check_only", False) and getattr(args, "compact", False):
                 receipt_task_id = read_active()["task_id"]
             output = finish_task(args)
+        cached_brief = None
         if args.command == "start" and isinstance(output, dict):
-            review_summary = brief_data().get("review_summary") or {}
+            cached_brief = brief_data()
+            review_summary = cached_brief.get("review_summary") or {}
             if review_summary.get("hard_issue_count"):
                 output["review_summary"] = review_summary
         if root is not None and not command_is_read_only(args) and args.command not in {"_apply-update", "events-merge", "pre-commit"}:
-            refresh_session_brief_cache()
+            refresh_session_brief_cache(cached_brief)
         if getattr(args, "compact", False) and isinstance(output, dict) and not getattr(args, "check_only", False):
             if args.command == "version":
                 output = {key: value for key, value in output.items() if key != "template_hashes"}

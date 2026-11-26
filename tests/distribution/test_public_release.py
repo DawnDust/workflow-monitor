@@ -64,7 +64,7 @@ class PublicReleaseSurfaceTests(unittest.TestCase):
             content = (ROOT / "docs/assets" / name).read_bytes()
             self.assertTrue(content.startswith(b"\x89PNG\r\n\x1a\n"), name)
             self.assertGreater(len(content), 30_000, name)
-        for name in ("workflow-monitor-mark.svg", "workflow-monitor-wordmark.svg"):
+        for name in ("workflow-monitor-mark.svg",):
             content = (ROOT / "docs/assets" / name).read_text(encoding="utf-8")
             self.assertIn("<svg", content)
             self.assertIn("#0B8F87", content)

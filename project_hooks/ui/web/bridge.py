@@ -18,7 +18,6 @@ from .projections import web_snapshot
 
 WEBVIEW2_DOWNLOAD_URL = "https://developer.microsoft.com/microsoft-edge/webview2/"
 WEB_ASSET_PACKAGE = Path("project_hooks") / "ui" / "web" / "assets"
-ALLOWED_OPEN_ROOTS = ("resources", "diagnostics-export")
 PHYSICS_ROADMAP_PATH = Path("maintenance") / "PHYSICS_RESEARCH_ROADMAP.md"
 UNDERSTANDING_GUIDE_PATH = Path("maintenance") / "RESEARCH_UNDERSTANDING_GUIDE.md"
 
@@ -185,11 +184,11 @@ class WebDashboardBridge:
             previous, previous_token, previous_time = self._views.get(view, ({}, None, None))
             try:
                 loaded = self.provider.load_view(view, force=force)
-                if view in {"workspaces", "settings"}:
-                    matrix = self._action_matrix()
+                if view == "workspaces":
+                    matrix = self._action_matrix(force=force)
                     if matrix is not None:
                         loaded["action_matrix"] = matrix
-                loaded = web_snapshot(loaded)
+                loaded = web_snapshot(loaded, view=view)
                 snapshot_revision = _token(loaded)
                 changed = [key for key in loaded if _token(previous.get(key)) != _token(loaded.get(key))]
                 stamp = datetime.now().astimezone().isoformat(timespec="seconds")
@@ -203,17 +202,25 @@ class WebDashboardBridge:
                                  "updated_at": previous_time, "stale": True}
                 return reply
 
-    def _action_matrix(self) -> dict | None:
+    def _action_matrix(self, *, force: bool = False) -> dict | None:
         service = getattr(self.provider, "action_service", None)
         if service is None:
             return None
-        matrix = service.availability_matrix()
-        return {
-            "state_token": matrix.state_token, "state": matrix.state,
-            "actions": [{"action_id": item.action_id, "label": item.label, "category": item.category,
-                         "status": item.status, "missing_fields": list(item.missing_fields),
-                         "availability": item.availability.as_dict()} for item in matrix.actions],
-        }
+        return {"state": service.snapshot(force=force)}
+
+    def load_events(self, limit: int = 200) -> dict:
+        try:
+            capped = max(1, min(int(limit), 2000))
+        except (TypeError, ValueError):
+            return self._error("limit must be an integer", code="invalid_parameters")
+        try:
+            if hasattr(self.provider, "load_events"):
+                events = self.provider.load_events(capped)
+            else:
+                events = list(self.provider.load().get("events") or [])[:capped]
+            return self._ok({"events": events, "count": len(events)})
+        except Exception as exc:
+            return self._error(exc, code="events_load_failed")
 
     def refresh(self, state_token: str | None = None, force_full: bool = False) -> dict:
         """Coalesce concurrent refresh calls and preserve the last good snapshot."""
@@ -225,7 +232,7 @@ class WebDashboardBridge:
             self._refreshing = True
         try:
             source = self.provider.load()
-            matrix = self._action_matrix()
+            matrix = self._action_matrix(force=force_full)
             if matrix is not None:
                 source["action_matrix"] = matrix
             loaded = web_snapshot(source)

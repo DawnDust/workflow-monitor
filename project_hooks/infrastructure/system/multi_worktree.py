@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -14,7 +13,6 @@ from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 
-from ... import __version__
 from ...core.events import canonical_json, new_event, resolve_timezone, validate_event
 from ...core.branches import classify_branch
 from ..config_paths import has_project_config, read_project_config, resolve_config_path
@@ -490,26 +488,29 @@ def snapshot(root, *, sync=True, registry=None):
         tree = by_path.get(str(path.resolve()).casefold())
         state = decode_state(row)
         record = state.get("record", {})
+        workflow = workflows.get(row.get("workflow_id"), {})
+        archived = workflow.get("status") == "archived"
         issues = []
         workspace, dirty = "unknown", None
-        if not path.is_dir():
-            issues.append("路径失效")
-        elif not tree:
-            issues.append("Git 已移除或工作树已移动")
-        else:
-            try:
-                if tree["branch"] != row["branch"]:
-                    issues.append("检出分支与任务不符")
-                if path not in checked_paths:
-                    changes = git.run(path, ["status", "--porcelain", "-z", "--untracked-files=normal"], check=False)
-                    checked_paths[path] = None if changes.returncode else bool(changes.stdout)
-                dirty = checked_paths[path]
-                if dirty is None:
-                    issues.append("无法读取工作区状态")
-                else:
-                    workspace = "dirty" if dirty else "clean"
-            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-                issues.append("无法读取工作区状态: " + str(exc))
+        if not archived:
+            if not path.is_dir():
+                issues.append("路径失效")
+            elif not tree:
+                issues.append("Git 已移除或工作树已移动")
+            else:
+                try:
+                    if tree["branch"] != row["branch"]:
+                        issues.append("检出分支与任务不符")
+                    if path not in checked_paths:
+                        changes = git.run(path, ["status", "--porcelain", "-z", "--untracked-files=normal"], check=False)
+                        checked_paths[path] = None if changes.returncode else bool(changes.stdout)
+                    dirty = checked_paths[path]
+                    if dirty is None:
+                        issues.append("无法读取工作区状态")
+                    else:
+                        workspace = "dirty" if dirty else "clean"
+                except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                    issues.append("无法读取工作区状态: " + str(exc))
         if row["status"] in OCCUPIED:
             age = (datetime.now(timezone.utc) - datetime.fromisoformat(row["updated_at"])).total_seconds()
             if age > 24 * 3600:
@@ -522,8 +523,7 @@ def snapshot(root, *, sync=True, registry=None):
                 except (OSError, RuntimeError, ValueError):
                     issues.append("执行进程状态待核实")
         checkpoint = record.get("checkpoint", {})
-        workflow = workflows.get(row.get("workflow_id"), {})
-        if workflow.get("status") == "archived":
+        if archived:
             issues = []
         tasks.append({"task_id": row["task_id"], "workflow_id": row.get("workflow_id"), "kind": record.get("declaration", {}).get("kind"), "track": record.get("git", {}).get("track"), "worktree_id": row["worktree_id"], "worktree": row["path"], "branch": row["branch"], "status": row["status"], "started_at": row["started_at"], "updated_at": row["updated_at"], "current_step": checkpoint.get("current_step", ""), "checkpoint": checkpoint, "workspace": workspace, "dirty": dirty, "verification": "状态待核实" if issues else "normal", "issues": issues, "baseline_commit": record.get("git", {}).get("base_head")})
     from .worktree_conflicts import detect_conflicts

@@ -110,12 +110,14 @@ def research_stages(snapshot: dict) -> dict:
     }
 
 
-def web_snapshot(snapshot: dict) -> dict:
-    """Attach the active research views without altering the source snapshot."""
+def web_snapshot(snapshot: dict, *, view: str | None = None) -> dict:
+    """Attach only the projections needed by the requested view without altering input."""
     projected = dict(snapshot)
-    projected["research"] = {
-        "stages": research_stages(snapshot),
-    }
-    projected["status_glossary"] = glossary_snapshot()
-    projected["search_index"] = list(snapshot.get("search_index") or [])
+    if view in (None, "overview"):
+        projected["research"] = {
+            "stages": research_stages(snapshot),
+        }
+        projected["status_glossary"] = glossary_snapshot()
+    if view in (None, "search"):
+        projected["search_index"] = list(snapshot.get("search_index") or [])
     return projected

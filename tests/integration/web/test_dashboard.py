@@ -252,9 +252,30 @@ class WebProjectionTests(unittest.TestCase):
         self.assertNotIn("research", source)
         self.assertIn("research", projected)
         self.assertIn("stages", projected["research"])
+        self.assertIn("status_glossary", projected)
+        self.assertIn("search_index", projected)
         self.assertNotIn("evidence_matrix", projected["research"])
         self.assertNotIn("graph", projected["research"])
         self.assertNotIn("explorations", projected["research"])
+
+    def test_web_snapshot_scopes_projections_by_view(self) -> None:
+        source = sample_snapshot()
+        ov = web_snapshot(source, view="overview")
+        self.assertIn("research", ov)
+        self.assertIn("status_glossary", ov)
+        self.assertEqual(ov["search_index"], [])
+        ws = web_snapshot({"branch": "main"}, view="workspaces")
+        self.assertNotIn("research", ws)
+        self.assertNotIn("status_glossary", ws)
+        self.assertNotIn("search_index", ws)
+        st = web_snapshot({"branch": "main", "events": [], "events_count": 4}, view="settings")
+        self.assertNotIn("research", st)
+        self.assertNotIn("status_glossary", st)
+        self.assertNotIn("search_index", st)
+        sr = web_snapshot({"search_index": [{"id": "1"}]}, view="search")
+        self.assertNotIn("research", sr)
+        self.assertNotIn("status_glossary", sr)
+        self.assertEqual(sr["search_index"], [{"id": "1"}])
 
 class WebDashboardBridgeTests(unittest.TestCase):
     def test_slow_search_does_not_block_another_page(self):
@@ -510,12 +531,8 @@ class WebDashboardBridgeTests(unittest.TestCase):
                 return {"search_index": []}
 
         class StubActionService:
-            def availability_matrix(self):
-                class Matrix:
-                    state_token = "tok-1"
-                    state = {"branch": "main", "lifecycle_step": {"index": 2, "label": "工作中"}}
-                    actions = []
-                return Matrix()
+            def snapshot(self, *, force: bool = False):
+                return {"branch": "main", "lifecycle_step": {"index": 2, "label": "工作中"}, "state_token": "tok-1"}
 
         views = DashboardViews(self.root, StubModel(self.root), StubSearch(), lambda: {})
         monitor_payload = {
@@ -558,11 +575,29 @@ class WebDashboardBridgeTests(unittest.TestCase):
         ws_snapshot = ws_reply["data"]["snapshot"]
         self.assertEqual(ws_snapshot["branch"], "main")
         self.assertEqual(ws_snapshot["project_monitor"], monitor_payload)
-        self.assertEqual(ws_snapshot["action_matrix"]["state_token"], "tok-1")
+        self.assertEqual(ws_snapshot["action_matrix"]["state"]["state_token"], "tok-1")
+        self.assertNotIn("actions", ws_snapshot["action_matrix"])
+        self.assertNotIn("status_glossary", ws_snapshot)
+        self.assertNotIn("research", ws_snapshot)
+
+        st_reply = bridge.refresh_view("settings", force=True)
+        self.assertTrue(st_reply["ok"])
+        self.assertNotIn("action_matrix", st_reply["data"]["snapshot"])
 
         ov_reply = bridge.refresh_view("overview", force=True)
         self.assertTrue(ov_reply["ok"])
         self.assertIn("overview_signals", ov_reply["data"]["snapshot"])
+
+    def test_bridge_load_events_returns_lazy_events_and_validates_limit(self) -> None:
+        provider = FakeProvider(self.root)
+        bridge = WebDashboardBridge(provider)
+        reply = bridge.load_events(2)
+        self.assertTrue(reply["ok"])
+        self.assertEqual(reply["data"]["count"], 2)
+        self.assertEqual(len(reply["data"]["events"]), 2)
+        invalid = bridge.load_events("bad")
+        self.assertFalse(invalid["ok"])
+        self.assertEqual(invalid["error"]["code"], "invalid_parameters")
 
     def test_diagnostic_export_rejects_path_components(self) -> None:
         bridge = WebDashboardBridge(FakeProvider(self.root))
@@ -597,10 +632,10 @@ class WebDashboardIntegrationTests(unittest.TestCase):
               pending.get('workspaces')({ok:true,data:{snapshot:{branch:'main'},state_token:'workspaces-token',changed_sections:['branch']}});
               await workspacesRequest;
               assert.equal(button.disabled,false);
-              assert.equal(state.snapshotToken,'workspaces-token');
+              assert.equal(snapshots.get('workspaces').snapshot_revision,'workspaces-token');
               pending.get('search')({ok:true,data:{snapshot:{branch:'old-search'},state_token:'search-token',changed_sections:['branch']}});
               await searchRequest;
-              assert.equal(state.snapshotToken,'workspaces-token');
+              assert.equal(snapshots.get('workspaces').snapshot_revision,'workspaces-token');
               assert.equal(renders.join(','),'workspaces');
               assert.equal(snapshots.get('search').snapshot.branch,'old-search');
               state.page='search';const one=refresh();const two=refresh();
@@ -670,7 +705,6 @@ class WebDashboardIntegrationTests(unittest.TestCase):
             assert.ok(alertHtml.includes('<details class="signal-strip signal-alert" data-signal-key="pending_decisions" >'));
 
             const chapHtml = overviewChapters(populatedSnap);
-            assert.equal(state.stageExpansionInitialized, true);
             assert.equal(state.stageOpen.size, 0);
             assert.ok(chapHtml.includes('<details id="overview-current-chapter" class="stage-card current" data-stage-id="stage-2" >'));
 
@@ -789,7 +823,7 @@ class WebDashboardIntegrationTests(unittest.TestCase):
             state.page = 'overview';
             const ovHtml = overview(snap);
             assert.ok(ovHtml.includes('class="metrics metrics-three"'));
-            assert.equal((ovHtml.match(/<article >/g) || []).length, 3);
+            assert.equal((ovHtml.match(/<article>/g) || []).length, 3);
             assert.ok(ovHtml.includes('资料索引'));
             assert.ok(ovHtml.includes('开放工作区'));
             assert.ok(ovHtml.includes('全部空闲'));
@@ -1045,7 +1079,7 @@ class WebDashboardIntegrationTests(unittest.TestCase):
         self.assertIn("Research Chapters", script)
         self.assertIn("stageOpen", script)
         self.assertIn("signalOpen", script)
-        self.assertIn("stageExpansionInitialized", script)
+        self.assertNotIn("stageExpansionInitialized", script)
         self.assertIn('<details id="overview-current-chapter" class="stage-card current" data-stage-id=', script)
         self.assertNotIn("if (current?.stage_id) state.stageOpen.add(current.stage_id);", script)
         self.assertIn("details[data-stage-id]", script)
@@ -1063,7 +1097,9 @@ class WebDashboardIntegrationTests(unittest.TestCase):
         self.assertNotIn("exploration-compare", script)
         self.assertNotIn("function comparison", script)
         self.assertIn("advancedOpen", script)
-        self.assertIn("updateAdvanced", script)
+        self.assertNotIn("updateAdvanced", script)
+        self.assertNotIn('disclosure("actions"', script)
+        self.assertIn('invoke("load_events"', script)
         overview_source = script.split("function overview(s)", 1)[1].split("function dispositionLabel", 1)[0]
         advanced_source = script.split("function advanced(s)", 1)[1].split("function fillDisclosure", 1)[0]
         self.assertNotIn('l("验收门禁", "Verification gate")', overview_source)
@@ -1081,8 +1117,6 @@ class WebDashboardIntegrationTests(unittest.TestCase):
         self.assertIn("overviewChapters(s)", overview_source)
         self.assertIn('disclosure("verification", l("验收门禁", "Verification gate")', advanced_source)
         self.assertIn('disclosure("field-sources", l("字段来源", "Field sources")', advanced_source)
-        self.assertIn('verification: new Set(["context"])', script)
-        self.assertIn('"field-sources": new Set(["context"])', script)
         self.assertIn('state.settingsSection !== "advanced"', script)
         self.assertIn("selectedResourcePath", script)
         self.assertIn("resourceQuery", script)
@@ -1108,8 +1142,8 @@ class WebDashboardIntegrationTests(unittest.TestCase):
         styles = (asset_root() / "dashboard-components.css").read_text(encoding="utf-8")
         self.assertIn('href="dashboard-components.css"', html)
         for selector in (
-            ".lifecycle-steps", ".resource-grid", ".search-controls",
-            ".type-chips", ".disclosure", ".glossary", ".current-stage", ".stage-card",
+            ".lifecycle-steps", ".search-controls",
+            ".disclosure", ".glossary", ".stage-card",
             ".signal-grid", ".signal-strip", ".signal-clear", ".signal-alert",
             ".resource-health-bar", ".resource-search-bar",
             ".scope-pill", ".search-tabs", ".status-strip.hidden", ".metrics.metrics-three",

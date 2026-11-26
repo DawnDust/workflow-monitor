@@ -7,9 +7,6 @@ import json
 import os
 import subprocess
 import tempfile
-import urllib.error
-import urllib.parse
-import urllib.request
 from pathlib import Path
 
 from ... import EXECUTABLE_NAME, __version__
@@ -21,8 +18,8 @@ from ..git.build_identity import (
     display_version,
     exe_matches_repository,
 )
-from .runtime import ACTIVE_ENV, UPDATE_CHILD_ENV, is_frozen, runtime_root, cached_executable
-from .project_manager import (INSTALLATION_PATH, TEMPLATE_VERSION, apply_project_update, preflight_update,
+from .runtime import ACTIVE_ENV, UPDATE_CHILD_ENV, cached_executable
+from .project_manager import (TEMPLATE_VERSION, preflight_update,
                              template_files, AGENTS_BLOCK, GITIGNORE_BLOCK, GITATTRIBUTES_BLOCK,
                              AGENTS_BEGIN, AGENTS_END, GITIGNORE_BEGIN, GITIGNORE_END,
                              GITATTRIBUTES_BEGIN, GITATTRIBUTES_END, extract_block)
@@ -33,10 +30,6 @@ from ..persistence.store import SCHEMA_VERSION, load_events
 LATEST_MANIFEST = (
     "https://github.com/DawnDust/workflow-monitor/"
     "releases/latest/download/release-manifest.json"
-)
-VERSIONED_MANIFEST = (
-    "https://github.com/DawnDust/workflow-monitor/"
-    "releases/download/v{version}/release-manifest.json"
 )
 LATEST_RELEASE_API = (
     "https://api.github.com/repos/DawnDust/workflow-monitor/releases/latest"
@@ -66,6 +59,9 @@ def version_key(value: str) -> tuple[int, int, int]:
 
 
 def fetch_bytes(url: str) -> bytes:
+    import urllib.error
+    import urllib.request
+
     try:
         request = urllib.request.Request(url, headers={"User-Agent": "project-hooks/" + __version__})
         with urllib.request.urlopen(request, timeout=30) as response:
@@ -93,12 +89,6 @@ def load_manifest(url: str) -> dict:
             f"{download} 并替换项目根目录的 {EXECUTABLE_NAME}"
         )
     return manifest
-
-
-def asset_url(manifest_url: str, asset: dict) -> str:
-    if asset.get("url"):
-        return str(asset["url"])
-    return urllib.parse.urljoin(manifest_url, str(asset["file"]))
 
 
 def verify_digest(content: bytes, expected: str) -> None:
@@ -144,14 +134,6 @@ def project_version(root: Path) -> str | None:
         return None
 
 
-def project_template_version(root: Path) -> int | None:
-    path = resolve_installation_path(root)
-    try:
-        return int(json.loads(path.read_text(encoding="utf-8")).get("template_version"))
-    except (OSError, ValueError, TypeError):
-        return None
-
-
 def validate_project_event_schema(root: Path, minimum: int, maximum: int) -> None:
     for event in load_events(root / "maintenance/events.jsonl"):
         if not minimum <= int(event["schema_version"]) <= maximum:
@@ -194,6 +176,9 @@ def check_latest_update(root: Path, manifest_url: str | None = None) -> dict:
 
 def _load_release_api(url: str, gh_path: str) -> dict:
     """Read Release metadata, using an authenticated gh session for private repos."""
+    import urllib.error
+    import urllib.request
+
     request = urllib.request.Request(
         url,
         headers={
@@ -427,7 +412,7 @@ def run_local_update(root: Path, executable: Path, *, check_only: bool = False) 
     return result
 
 
-def version_report(root: Path | None) -> dict:
+def version_report(root: Path | None, *, compact: bool = False) -> dict:
     identity = build_identity()
     project_build_id = None
     project_build_input_fingerprint = None
@@ -456,5 +441,5 @@ def version_report(root: Path | None) -> dict:
         "build_identity": identity,
         "project_build_id": project_build_id,
         "build_warning": build_warning(project_build_id, project_build_input_fingerprint),
-        "exe_repository_match": exe_matches_repository(root, identity) if root else None,
+        "exe_repository_match": None if (compact or not root) else exe_matches_repository(root, identity),
     }

@@ -7,8 +7,7 @@ from ..config_paths import resolve_config_path
 from ..git import client as git
 from ..git.worktrees import repository_context
 from ..persistence.project_registry import registry_for
-from ..persistence.store import load_events
-from .workflow_views import _branch_ref_exists, _main_journal_events, primary_root, project_snapshot
+from .workflow_views import _branch_ref_exists, primary_root, project_snapshot
 
 
 DASHBOARD_VIEWS = frozenset({"overview", "workspaces", "search", "resources", "settings"})
@@ -133,7 +132,7 @@ class DashboardViews:
 
     def _integrity_signals(self, context):
         issues = []
-        for review in context.get("reviews") or []:
+        for review in context.pop("reviews", None) or []:
             if "integrity_issue" not in (review.get("reason_codes") or []):
                 continue
             reasons = list(review.get("issues") or review.get("reasons") or [])
@@ -202,20 +201,9 @@ class DashboardViews:
         return hard_issues
 
     def _recorded_validated_attempts(self, overview):
-        events = list(overview.get("events") or [])
-        if (self.root / ".git").exists():
-            try:
-                events.extend(_main_journal_events(primary_root(self.root)))
-            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-                pass
-        elif getattr(self.model, "journal_path", None) and self.model.journal_path.is_file():
-            try:
-                events.extend(load_events(self.model.journal_path))
-            except (OSError, RuntimeError, ValueError):
-                pass
         attempt_ids = set()
         branches = set()
-        for event in events:
+        for event in overview.get("events") or []:
             if event.get("event_type") != "exploration.recorded":
                 continue
             payload = event.get("payload") or {}
@@ -226,6 +214,13 @@ class DashboardViews:
             branch = payload.get("branch") or event.get("branch")
             if branch:
                 branches.add(branch)
+        if hasattr(self.model, "recorded_validated_attempts"):
+            try:
+                model_ids, model_branches = self.model.recorded_validated_attempts()
+                attempt_ids.update(model_ids)
+                branches.update(model_branches)
+            except (OSError, RuntimeError, ValueError):
+                pass
         return attempt_ids, branches
 
     def _pending_decisions(self, overview, workflows, monitor_active):
@@ -298,7 +293,8 @@ class DashboardViews:
     def _overview_signals(self, overview):
         """Build fast overview hard-issue and pending-decision signals without git log scans."""
         context = overview.get("context") or {}
-        hard_issues = self._integrity_signals(context)
+        precomputed = overview.pop("integrity_signals", None)
+        hard_issues = list(precomputed) if precomputed is not None else self._integrity_signals(context)
         monitor = self._safe_workspaces()
         monitor_active = bool(monitor and monitor.get("enabled") is not False)
         workflows = (monitor.get("workflows") or []) if monitor_active else []

@@ -1,4 +1,4 @@
-import { escapeHtml as esc, filterRecords, paginate, searchRecords, dispositionCode, ARCHIVE_STATUSES, DISPOSITIONS } from "./state.js";
+import { escapeHtml as esc, paginate, searchRecords, dispositionCode, ARCHIVE_STATUSES, DISPOSITIONS } from "./state.js";
 import { renderResourceView, resourceDetails } from "./resource-view.js";
 import { glossaryText, loadLanguage, saveLanguage } from "./i18n.js";
 import { createWorkspacePage, workspaceSummary } from "./workspace-view.js";
@@ -15,13 +15,11 @@ const state = {
   settingsSection: "language",
   language: loadLanguage(),
   snapshot: null,
-  snapshotToken: null,
   runtime: { version: "", build_identity: {} },
   draftQuery: "",
   committedQuery: "",
   selectedKind: "catalog",
   selectedWorkspace: "",
-  selectedBranch: "",
   selectedArchiveStatus: "unarchived",
   searchPage: 1,
   resourceQuery: "",
@@ -39,7 +37,6 @@ const state = {
   advancedOpen: new Set(),
   stageOpen: new Set(),
   signalOpen: new Set(),
-  stageExpansionInitialized: false,
   records: new Map(),
 };
 const productLinks = {
@@ -77,9 +74,9 @@ async function invoke(method, ...args) {
 function panel(title, body, kicker = "LOCAL SNAPSHOT", extra = "") {
   return `<article class="panel"><header><div><small>${kicker}</small><h2>${esc(title)}</h2></div>${extra}</header>${body}</article>`;
 }
-function cards(values, clickable = false) {
-  const layoutClass = !clickable && values.length === 3 ? "metrics-three" : "";
-  return `<div class="metrics ${clickable ? "resource-cards" : layoutClass}">${values.map(x => `<article ${clickable ? `class="resource-card" role="button" tabindex="0" data-resource-path="${esc(x[4])}"` : ""}><span>${esc(x[0])}</span><b class="${x[3] || ""}">${esc(x[1])}</b><small>${esc(x[2])}</small></article>`).join("")}</div>`;
+function cards(values) {
+  const layoutClass = values.length === 3 ? "metrics-three" : "";
+  return `<div class="metrics ${layoutClass}">${values.map(x => `<article><span>${esc(x[0])}</span><b class="${x[3] || ""}">${esc(x[1])}</b><small>${esc(x[2])}</small></article>`).join("")}</div>`;
 }
 function catalogStatusCell(record) {
   const code = dispositionCode(record);
@@ -216,9 +213,6 @@ function overviewChapters(s) {
   const c = s.context || {};
   const projection = s.research?.stages || { items: [], current: null, unassigned_materials: [], unassigned_explorations: [] };
   const current = projection.current;
-  if (!state.stageExpansionInitialized) {
-    state.stageExpansionInitialized = true;
-  }
   const currentBody = current
     ? `<details id="overview-current-chapter" class="stage-card current" data-stage-id="${esc(current.stage_id)}" ${state.stageOpen.has(current.stage_id) ? "open" : ""}><summary><span class="stage-heading"><b>${l("篇章", "Chapter")} ${esc(current.sequence)} · ${esc(current.title)}</b><small>${esc(current.started_at || "")}${current.goal ? ` · ${esc(current.goal)}` : ""}</small></span><span class="stage-counts"><em class="badge ${esc(current.status)}">${esc(current.status)}</em><em>${current.material_count ?? (current.materials || []).length} ${l("资料", "resources")}</em><em>${current.exploration_count ?? (current.explorations || []).length} ${l("探索", "explorations")}</em></span></summary>${stageDetailsBody(current)}</details>`
     : `<div class="empty compact">${l("当前没有进行中的研究篇章", "No active Research Chapter")}</div>`;
@@ -247,8 +241,7 @@ function search(s) {
   if (!SEARCH_KINDS.has(state.selectedKind)) state.selectedKind = "catalog";
   const scopes = s.search_scopes || [];
   const source = (s.search_index || []).filter(record =>
-    (!state.selectedWorkspace || record.workspaces?.includes(state.selectedWorkspace)) &&
-    (!state.selectedBranch || record.branches?.includes(state.selectedBranch)));
+    !state.selectedWorkspace || record.workspaces?.includes(state.selectedWorkspace));
   const types = [
     ["catalog", l("资料", "Resources")],
     ["stage", l("研究篇章", "Chapters")],
@@ -258,7 +251,6 @@ function search(s) {
     kind: state.selectedKind,
     archive: state.selectedArchiveStatus,
     query: state.committedQuery,
-    scopeSelected: Boolean(state.selectedWorkspace),
   });
   state.selectedArchiveStatus = result.archive;
   const counts = Object.fromEntries(types.map(([k]) => [
@@ -267,7 +259,6 @@ function search(s) {
       kind: k,
       archive: state.selectedArchiveStatus,
       query: state.committedQuery,
-      scopeSelected: Boolean(state.selectedWorkspace),
     }).items.length,
   ]));
   const page = paginate(result.items, state.searchPage, 10);
@@ -316,7 +307,6 @@ function search(s) {
 function searchWorkspace(workspaceId, archived) {
   state.page = "search";
   state.selectedWorkspace = workspaceId;
-  state.selectedBranch = "";
   state.selectedKind = "task";
   state.selectedArchiveStatus = archived ? "archived" : "all";
   state.draftQuery = state.committedQuery = "";
@@ -373,13 +363,12 @@ function disclosure(id, title, count) {
   return `<details class="panel disclosure" data-lazy="${id}" ${state.advancedOpen.has(id) ? "open" : ""}><summary><span><small>ADVANCED</small><b>${esc(title)}</b></span><em>${esc(count)}</em></summary><div class="lazy-body empty">${l("展开后读取", "Expand to load")}</div></details>`;
 }
 function advanced(s) {
-  const c = s.context || {}, issues = s.diagnostics?.issues || s.diagnostics?.active || [], actions = s.action_matrix?.actions || [], sourceCount = Object.keys(c.field_sources || {}).length;
+  const c = s.context || {}, issues = s.diagnostics?.issues || s.diagnostics?.active || [], sourceCount = Object.keys(c.field_sources || {}).length, eventsCount = s.events_count ?? (s.events || []).length;
   return disclosure("verification", l("验收门禁", "Verification gate"), esc(c.verification?.status || "not-applicable")) +
     disclosure("field-sources", l("字段来源", "Field sources"), `${sourceCount} ${l("项", "items")}`) +
     disclosure("runtime", l("版本与运行状态", "Version and runtime"), l("按需", "On demand")) +
-    disclosure("actions", l("动作可用性", "Action availability"), `${actions.length} ${l("项", "items")}`) +
     disclosure("diagnostics", l("诊断", "Diagnostics"), `${issues.length} ${l("个问题", "issues")}`) +
-    disclosure("events", l("原始事件", "Raw events"), `${(s.events || []).length} ${l("条", "records")}`);
+    disclosure("events", l("原始事件", "Raw events"), `${eventsCount} ${l("条", "records")}`);
 }
 function fillDisclosure(node, s, force = false) {
   const id = node.dataset.lazy, body = node.querySelector(".lazy-body");
@@ -398,43 +387,40 @@ function fillDisclosure(node, s, force = false) {
   if (id === "runtime") {
     body.innerHTML = `<div class="button-row"><button id="check-updates" class="primary-button">${l("检查更新", "Check for updates")}</button><button id="software-refresh">${l("刷新软件交付状态", "Refresh software delivery")}</button></div><pre>${esc(JSON.stringify({ branch: s.branch, health: s.health, classification: s.classification, active_task_warning: s.active_task_warning }, null, 2))}</pre>`;
   }
-  if (id === "actions") {
-    body.innerHTML = table(s.action_matrix?.actions || [], [["category", "类别", "Category"], ["label", "动作", "Action"], ["status", "状态", "Status"], ["missing_fields", "等待输入", "Waiting for input"]]);
-  }
   if (id === "diagnostics") {
     const d = s.diagnostics || {}, issues = d.issues || d.active || [];
     body.innerHTML = `<div class="button-row"><button id="export-diagnostics" class="primary-button">${l("导出脱敏 ZIP", "Export redacted ZIP")}</button><button id="report-bug">${l("报告 Bug", "Report bug")}</button></div>${table(issues, [["occurred_at", "时间", "Time"], ["code", "代码", "Code"], ["summary", "摘要", "Summary"]], "diagnostic")}`;
   }
   if (id === "events") {
-    const page = paginate([...(s.events || [])].reverse(), state.eventPage, 50);
-    state.eventPage = page.page;
-    body.innerHTML = `<p class="count">${l(`第 ${page.page}/${page.pages} 页`, `Page ${page.page}/${page.pages}`)}</p>${table(page.items, [["occurred_at", "时间", "Time"], ["event_type", "类型", "Type"], ["task_id", "任务", "Task"], ["branch", "分支", "Branch"]], "event")}<div class="pagination"><button id="event-prev" ${page.page <= 1 ? "disabled" : ""}>${l("上一页", "Previous")}</button><button id="event-next" ${page.page >= page.pages ? "disabled" : ""}>${l("下一页", "Next")}</button></div>`;
+    const renderEvents = list => {
+      const page = paginate([...list].reverse(), state.eventPage, 50);
+      state.eventPage = page.page;
+      body.innerHTML = `<p class="count">${l(`第 ${page.page}/${page.pages} 页`, `Page ${page.page}/${page.pages}`)}</p>${table(page.items, [["occurred_at", "时间", "Time"], ["event_type", "类型", "Type"], ["task_id", "任务", "Task"], ["branch", "分支", "Branch"]], "event")}<div class="pagination"><button id="event-prev" ${page.page <= 1 ? "disabled" : ""}>${l("上一页", "Previous")}</button><button id="event-next" ${page.page >= page.pages ? "disabled" : ""}>${l("下一页", "Next")}</button></div>`;
+      bindDynamic(s);
+    };
+    const existing = s.events || [];
+    if (existing.length || !bridge()?.load_events) {
+      renderEvents(existing);
+      return;
+    }
+    body.innerHTML = `<div class="empty">${l("正在加载原始事件…", "Loading raw events…")}</div>`;
+    invoke("load_events", 200).then(r => {
+      if (!node.isConnected) return;
+      if (!r.ok) {
+        body.dataset.loaded = "";
+        body.innerHTML = `<div class="empty">${esc(r.error?.message || l("无法加载原始事件", "Failed to load raw events"))}</div>`;
+        return;
+      }
+      s.events = r.data?.events || [];
+      renderEvents(s.events);
+    }).catch(err => {
+      if (!node.isConnected) return;
+      body.dataset.loaded = "";
+      body.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+    });
+    return;
   }
   bindDynamic(s);
-}
-const advancedDependencies = {
-  verification: new Set(["context"]),
-  "field-sources": new Set(["context"]),
-  runtime: new Set(["branch", "health", "classification", "active_task_warning", "software_delivery"]),
-  actions: new Set(["action_matrix"]),
-  diagnostics: new Set(["diagnostics"]),
-  events: new Set(["events"]),
-};
-function updateAdvanced(s, changed = [], force = false) {
-  const c = s.context || {}, issues = s.diagnostics?.issues || s.diagnostics?.active || [], counts = {
-    verification: c.verification?.status || "not-applicable",
-    "field-sources": `${Object.keys(c.field_sources || {}).length} ${l("项", "items")}`,
-    runtime: l("按需", "On demand"),
-    actions: `${(s.action_matrix?.actions || []).length} ${l("项", "items")}`,
-    diagnostics: `${issues.length} ${l("个问题", "issues")}`,
-    events: `${(s.events || []).length} ${l("条", "records")}`,
-  }, scrollY = window.scrollY;
-  document.querySelectorAll("details[data-lazy]").forEach(node => {
-    node.querySelector("summary em").textContent = counts[node.dataset.lazy];
-    const affected = force || changed.some(key => advancedDependencies[node.dataset.lazy]?.has(key));
-    if (node.open && affected) fillDisclosure(node, s, true);
-  });
-  requestAnimationFrame(() => window.scrollTo(0, scrollY));
 }
 function languageSettings() {
   return panel(l("界面语言", "Interface language"), `<p class="muted">${l("语言选择只保存在本机，不会写入项目文件、事件日志或数据库。", "The language preference is stored only on this device and never written to project files, events, or the database.")}</p><div class="language-options" role="radiogroup" aria-label="${l("界面语言", "Interface language")}"><label><input type="radio" name="language" value="zh-CN" ${state.language === "zh-CN" ? "checked" : ""}>简体中文</label><label><input type="radio" name="language" value="en" ${state.language === "en" ? "checked" : ""}>English</label></div>`, "LOCAL PREFERENCE");
@@ -500,7 +486,7 @@ function render() {
   }
   statusStrip(s);
   if (state.page === "workspaces") {
-    workspaces.show(s.project_monitor, s.action_matrix, s.branch);
+    workspaces.show(s.project_monitor, s.action_matrix);
     return;
   }
   const views = { overview, search, resources, settings };
@@ -670,7 +656,6 @@ function bindDynamic(s) {
     state.draftQuery = "";
     state.committedQuery = "";
     state.selectedWorkspace = "";
-    state.selectedBranch = "";
     state.selectedArchiveStatus = "unarchived";
     state.searchPage = 1;
     state.pendingSearchRender = false;
@@ -805,12 +790,7 @@ function bindDynamic(s) {
         openSearchRecord(record);
         return;
       }
-      if (row.dataset.kind === "catalog") {
-        const r = await invoke("reveal_resource_file", record.item_id);
-        notice(r.ok ? l(`已定位 ${r.data.path}`, `Revealed ${r.data.path}`) : r.error.message, r.ok ? "info" : "error");
-      } else {
-        openDrawer(l("记录详情", "Record details"), record);
-      }
+      openDrawer(l("记录详情", "Record details"), record);
     };
     row.onclick = open;
     row.onkeydown = e => {
@@ -898,7 +878,6 @@ async function refresh(force = false) {
     if (data.snapshot) snapshots.set(view, { snapshot: data.snapshot, snapshot_revision: data.state_token, time: data.updated_at });
     else if (previous && data.updated_at) previous.time = data.updated_at;
     if (view !== viewName()) return;
-    state.snapshotToken = data.state_token || previous?.snapshot_revision;
     if (!reply.ok) {
       const last = data.updated_at || previous?.time;
       const message = l("刷新失败", "Refresh failed") + " · " + reply.error.message +

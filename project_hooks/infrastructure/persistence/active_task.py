@@ -7,7 +7,6 @@ import json
 import os
 import sqlite3
 import tempfile
-from datetime import datetime
 from pathlib import Path
 
 
@@ -144,15 +143,3 @@ def restore_active_row(database: Path, state_dir: Path, *, force: bool = False) 
     finally:
         connection.close()
     return True
-
-
-def task_age_seconds(state: dict, now: datetime) -> float | None:
-    value = state.get("record", {}).get("started_at")
-    if not value:
-        return None
-    clean = str(value).split("（", 1)[0].split("(", 1)[0]
-    try:
-        started = datetime.strptime(clean, "%Y-%m-%d %H:%M:%S")
-    except ValueError:
-        return None
-    return max(0.0, (now.replace(tzinfo=None) - started).total_seconds())

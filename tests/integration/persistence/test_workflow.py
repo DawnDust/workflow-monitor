@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import io
 import json
 import os
 import shutil
@@ -18,6 +19,7 @@ from unittest.mock import patch
 
 from project_hooks import __version__
 from project_hooks.ui.cli import commands as cli_module
+from project_hooks.ui.cli import entrypoint as cli_entrypoint
 from project_hooks.infrastructure.persistence.active_task import load_active_state
 from project_hooks.infrastructure.persistence.database import repository
 from project_hooks.infrastructure.persistence.read_model import (
@@ -94,10 +96,12 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         cls.seed_root = Path(cls.seed_temp.name) / "seed"
         cls.seed_root.mkdir()
         for name in (".codex", ".githooks", "maintenance", "docs", "project_hooks"):
-            shutil.copytree(SOURCE_ROOT / name, cls.seed_root / name, ignore=shutil.ignore_patterns("__pycache__"))
-        worktrees_doc = cls.seed_root / "docs/zh/worktrees.md"
-        worktrees_doc.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(SOURCE_ROOT / "docs/zh/worktrees.md", worktrees_doc)
+            ignore = (
+                shutil.ignore_patterns("__pycache__", "assets")
+                if name == "docs"
+                else shutil.ignore_patterns("__pycache__")
+            )
+            shutil.copytree(SOURCE_ROOT / name, cls.seed_root / name, ignore=ignore)
         installation = cls.seed_root / ".codex/project-maintenance-installation.json"
         if installation.is_file():
             installed = json.loads(installation.read_text(encoding="utf-8"))
@@ -122,6 +126,7 @@ class ProjectHooksSqliteTests(unittest.TestCase):
             ("config", "user.email", "hooks@example.invalid"),
             ("add", "."),
             ("commit", "-m", "baseline"),
+            ("gc", "--quiet"),
         )
         for command in commands:
             subprocess.run(["git", *command], cwd=cls.seed_root, check=True, capture_output=True)
@@ -133,13 +138,7 @@ class ProjectHooksSqliteTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name) / "repo"
-        subprocess.run(
-            ["git", "clone", "--quiet", "--no-hardlinks", str(self.seed_root), str(self.root)],
-            check=True, capture_output=True,
-        )
-        self.git("remote", "remove", "origin")
-        self.git("config", "user.name", "Project Hooks Test")
-        self.git("config", "user.email", "hooks@example.invalid")
+        shutil.copytree(self.seed_root, self.root)
 
     def tearDown(self) -> None:
         self.temp.cleanup()
@@ -147,9 +146,55 @@ class ProjectHooksSqliteTests(unittest.TestCase):
     def git(self, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
         return subprocess.run(["git", *args], cwd=self.root, text=True, capture_output=True, check=check)
 
-    def hooks(self, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-        return subprocess.run([sys.executable, "-m", "project_hooks", *args], cwd=self.root,
-                              text=True, encoding="utf-8", capture_output=True, check=check)
+    def hooks(
+        self,
+        *args: str,
+        check: bool = True,
+        input_text: str | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        argv = list(args)
+        prev_cwd = os.getcwd()
+        prev_root = cli_module.ROOT
+        prev_marker = cli_module.MARKER
+        prev_entry_root = cli_entrypoint.ROOT
+        prev_stdout, prev_stderr, prev_stdin = sys.stdout, sys.stderr, sys.stdin
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        rc = 0
+        try:
+            os.chdir(self.root)
+            sys.stdout = out_buf
+            sys.stderr = err_buf
+            if input_text is not None:
+                sys.stdin = io.StringIO(input_text)
+            try:
+                rc = cli_entrypoint.main(argv)
+            except SystemExit as exc:
+                if exc.code is None:
+                    rc = 0
+                elif isinstance(exc.code, int):
+                    rc = exc.code
+                else:
+                    err_buf.write(f"{exc.code}\n")
+                    rc = 1
+        finally:
+            os.chdir(prev_cwd)
+            cli_module.ROOT = prev_root
+            cli_module.MARKER = prev_marker
+            cli_entrypoint.ROOT = prev_entry_root
+            sys.stdout = prev_stdout
+            sys.stderr = prev_stderr
+            sys.stdin = prev_stdin
+        stdout_val = out_buf.getvalue()
+        stderr_val = err_buf.getvalue()
+        if check and rc != 0:
+            raise subprocess.CalledProcessError(
+                rc, [sys.executable, "-m", "project_hooks", *argv],
+                output=stdout_val, stderr=stderr_val,
+            )
+        return subprocess.CompletedProcess(
+            [sys.executable, "-m", "project_hooks", *argv], rc, stdout_val, stderr_val,
+        )
 
     def start(self, task_id: str, *extra: str, commit: str = "never", check: bool = True) -> subprocess.CompletedProcess[str]:
         extra_args = list(extra)
@@ -239,6 +284,14 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         starts = [event for event in load_events(self.root / "maintenance/events.jsonl") if event["event_type"] == "task.started"]
         self.assertEqual(len(starts), 1)
 
+    def test_subprocess_cli_entrypoint_smoke(self) -> None:
+        completed = subprocess.run(
+            [sys.executable, "-m", "project_hooks", "context", "--view", "brief", "--format", "json"],
+            cwd=self.root, text=True, encoding="utf-8", capture_output=True, check=True,
+        )
+        payload = json.loads(completed.stdout)
+        self.assertIn("git", payload)
+
     def test_install_rebuilds_database_and_context_is_available(self) -> None:
         database = self.root / ".project_hooks/maintenance.sqlite3"
         self.assertFalse(database.exists())
@@ -262,9 +315,8 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         self.assertIn("Git 同步：", overview)
         output = self.hooks("context", "--format", "markdown").stdout
         self.assertIn("# 动态维护上下文", output)
-        self.assertIn("## 研究注意事项", output)
-        self.assertIn("- 无。", output)
-        self.assertIn("## 工作断点", output)
+        self.assertNotIn("## 研究注意事项", output)
+        self.assertNotIn("## 工作断点", output)
         self.assertIn("## 真实断点", output)
         context = json.loads(self.hooks("context", "--format", "json").stdout)
         self.assertEqual(context["git_state"]["relation"], "unavailable")
@@ -989,98 +1041,6 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         self.update_state("stage remains active")
         self.end(blocker_id)
 
-    @unittest.skip("retired Workbench surface is covered by CLI absence tests")
-    def test_external_workbench_cli_is_event_backed_and_not_in_context(self) -> None:
-        task_id = "20260802_external_tools_001"
-        self.start(task_id, "--track", "stable")
-        added = json.loads(self.hooks(
-            "workbench", "external", "add", "obsidian",
-            "--name", "Obsidian", "--kind", "notes",
-            "--purpose", "管理笔记", "--usage-hint", "整理研究笔记",
-            "--reference", "Obsidian",
-        ).stdout)
-        self.assertEqual(added["status"], "active")
-        self.hooks(
-            "workbench", "external", "update", "obsidian",
-            "--purpose", "管理科研笔记",
-        )
-        self.hooks("workbench", "external", "pause", "obsidian", "--note", "暂不使用")
-        paused = json.loads(self.hooks(
-            "workbench", "external", "show", "obsidian", "--format", "json",
-        ).stdout)
-        self.assertEqual(paused["status"], "paused")
-        self.assertEqual(paused["purpose"], "管理科研笔记")
-        self.hooks("workbench", "external", "restore", "obsidian")
-        listed = json.loads(self.hooks(
-            "workbench", "external", "list", "--format", "json",
-        ).stdout)
-        self.assertEqual(listed[0]["status"], "active")
-        context = json.loads(self.hooks("context", "--format", "json").stdout)
-        self.assertNotIn("external_tools", context)
-        self.assertNotIn("Obsidian", json.dumps(context, ensure_ascii=False))
-        events = load_events(self.root / "maintenance/events.jsonl")
-        self.assertTrue(any(item["event_type"] == "workbench.external_upserted" for item in events))
-        connection = sqlite3.connect(self.root / ".project_hooks/maintenance.sqlite3")
-        try:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 4)
-        finally:
-            connection.close()
-        self.update_state("external tools recorded")
-        self.end(task_id)
-
-    @unittest.skip("retired Workbench surface is covered by CLI absence tests")
-    def test_workbench_items_and_packages_are_indexed_but_not_in_context(self) -> None:
-        task_id = "20260809_workbench_package_001"
-        self.start(task_id, "--track", "stable")
-        markdown = self.root / "workbench/local/limit-check.md"
-        markdown.write_text("# 极限检查\n\n检查 $x \\to 0$。\n", encoding="utf-8")
-        added = json.loads(self.hooks(
-            "workbench", "item", "add", "limit-check",
-            "--kind", "checklist", "--purpose", "validation", "--title", "极限检查",
-            "--summary", "检查已知极限", "--path", "workbench/local/limit-check.md",
-            "--tag", "physics",
-        ).stdout)
-        self.assertEqual(added["origin"], "local")
-        self.assertEqual(added["kind"], "checklist")
-        self.assertEqual(added["purposes"], ["validation"])
-        listed = json.loads(self.hooks(
-            "workbench", "item", "list", "--kind", "checklist", "--purpose", "validation", "--format", "json",
-        ).stdout)
-        self.assertTrue(any(item["item_id"] == "limit-check" for item in listed))
-        context = json.loads(self.hooks("context", "--format", "json").stdout)
-        self.assertNotIn("workbench_items", context)
-        self.assertNotIn("极限检查", json.dumps(context, ensure_ascii=False))
-
-        exported = json.loads(self.hooks(
-            "workbench", "package", "export", "physics-methods",
-            "--name", "物理方法", "--version", "1.0.0", "--author", "Researcher",
-            "--item", "limit-check",
-        ).stdout)
-        archive = self.root / exported["output"]
-        self.assertTrue(archive.is_file())
-        preview = self.hooks("workbench", "package", "inspect", str(archive)).stdout
-        self.assertIn("物理方法", preview)
-        self.assertIn("检查清单", preview)
-        imported = json.loads(self.hooks("workbench", "package", "import", str(archive)).stdout)
-        self.assertEqual(imported["package_id"], "physics-methods")
-        imported_id = imported["items"][0]["item_id"]
-        reviewed = json.loads(self.hooks(
-            "workbench", "item", "update", imported_id,
-            "--purpose", "theory_derivation", "--review-state", "reviewed", "--tag", "reviewed",
-        ).stdout)
-        self.assertEqual(reviewed["origin"], "imported")
-        self.assertEqual(reviewed["purposes"], ["theory_derivation"])
-        repeated = json.loads(self.hooks("workbench", "package", "import", str(archive)).stdout)
-        self.assertEqual(repeated["status"], "unchanged")
-
-        markdown.write_text("# 极限检查\n\n内容已更新。\n", encoding="utf-8")
-        failed = self.hooks("check", check=False)
-        self.assertIn("内容哈希不一致", failed.stderr)
-        self.hooks("workbench", "item", "update", "limit-check", "--refresh-content")
-        self.hooks("check")
-        self.update_state("workbench package round trip completed")
-        self.end(task_id)
-
     def test_research_chapter_revision_pause_switch_resume_and_seal(self) -> None:
         task_id = "20260813_chapter_nonlinear_001"
         self.start(task_id)
@@ -1239,19 +1199,6 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         self.assertNotIn("main_goal", events[0]["payload"])
         history = json.loads(self.hooks("history", "--format", "json").stdout)
         self.assertEqual(history[0]["task_id"], task_id)
-
-    @unittest.skip("decision and route semantics were removed in 2.0")
-    def test_route_change_requires_decision_in_same_task(self) -> None:
-        task_id = "20260722_decision_001"
-        self.start(task_id)
-        self.update_state()
-        rejected = self.end(task_id, route="changed", check=False)
-        self.assertNotEqual(rejected.returncode, 0)
-        self.hooks("decision", "add", "--decision", "new route", "--alternatives", "old route",
-                   "--basis", "evidence", "--reopen-condition", "new evidence")
-        self.end(task_id, route="changed")
-        decisions = json.loads(self.hooks("decisions", "--format", "json").stdout)
-        self.assertEqual(decisions[0]["decision"], "new route")
 
     def test_exploration_validates_and_prepares_pr(self) -> None:
         task_id = "20260722_validated_001"

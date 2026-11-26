@@ -11,7 +11,7 @@ body:
     id: version
     attributes:
       label: Workflow Monitor version
-      placeholder: "For example: 1.6.0"
+      placeholder: "For example: 2.1.0"
     validations:
       required: true
   - type: dropdown

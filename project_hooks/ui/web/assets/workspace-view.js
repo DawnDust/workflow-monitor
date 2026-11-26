@@ -181,7 +181,6 @@ function workspaceDetail(item, monitor, l) {
 export function createWorkspacePage({container, onSearch, l, language}) {
   let monitor = {};
   let actionMatrix = null;
-  let currentBranch = null;
   let scope = "current";
   let query = "";
   let draft = "";
@@ -279,10 +278,9 @@ export function createWorkspacePage({container, onSearch, l, language}) {
   }
 
   return {
-    show(snapshot, matrix, branch) {
+    show(snapshot, matrix) {
       monitor = snapshot || {};
       actionMatrix = matrix ?? null;
-      currentBranch = branch ?? null;
       render();
     },
     leave() {

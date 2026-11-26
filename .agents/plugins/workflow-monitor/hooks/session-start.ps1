@@ -1,4 +1,6 @@
 $ErrorActionPreference = 'Stop'
+[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 function Get-Prop($obj, [string]$name) {
     if ($null -eq $obj) { return $null }
     $prop = $obj.PSObject.Properties[$name]
@@ -10,7 +12,10 @@ function Find-Root([object]$payload) {
     $cwd = Get-Prop $payload 'cwd'
     if ($cwd -is [string] -and -not [string]::IsNullOrWhiteSpace($cwd)) { $candidates.Add($cwd) }
     $wp = Get-Prop $payload 'workspacePaths'
-    if ($wp -is [System.Collections.IEnumerable] -and -not ($wp -is [string])) {
+    if ($null -eq $wp) { $wp = Get-Prop $payload 'workspace_paths' }
+    if ($wp -is [string] -and -not [string]::IsNullOrWhiteSpace($wp)) {
+        $candidates.Add($wp)
+    } elseif ($wp -is [System.Collections.IEnumerable]) {
         foreach ($item in $wp) { if ($item -is [string] -and -not [string]::IsNullOrWhiteSpace($item)) { $candidates.Add($item) } }
     }
     foreach ($raw in $candidates) {

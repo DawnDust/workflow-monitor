@@ -29,8 +29,10 @@ class ReportingTests(unittest.TestCase):
         support.ProjectHooksSqliteTests.tearDownClass.__func__(cls)
 
     def submit(self, command, data, check=True):
-        return subprocess.run([sys.executable, "-m", "project_hooks", command, "--input-json", "-", "--compact"],
-                              cwd=self.root, input=json.dumps(data, ensure_ascii=False), encoding="utf-8", capture_output=True, check=check)
+        return self.hooks(
+            command, "--input-json", "-", "--compact",
+            check=check, input_text=json.dumps(data, ensure_ascii=False),
+        )
 
     def events(self):
         return load_events(self.root / "maintenance/events.jsonl")
@@ -141,8 +143,10 @@ class ReportingTests(unittest.TestCase):
             cli.set_project_root(original)
 
     def test_json_conflict_fails_before_start(self):
-        result = subprocess.run([sys.executable, "-m", "project_hooks", "start", "--scope", "other", "--input-json", "-"],
-                                cwd=self.root, input=json.dumps(dict(scope="test")), encoding="utf-8", capture_output=True)
+        result = self.hooks(
+            "start", "--scope", "other", "--input-json", "-",
+            check=False, input_text=json.dumps(dict(scope="test")),
+        )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("不能重复", result.stderr)
 

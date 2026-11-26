@@ -273,3 +273,18 @@ class ReviewIntegrationTests(unittest.TestCase):
         self.assertEqual(len([e for e in self.events() if e["event_type"] == "review.recorded"]), before_reviews)
         finished = next(e for e in reversed(self.events()) if e["event_type"] == "task.finished")
         self.assertEqual(finished["payload"]["stage_review"]["result"], "reviewed-no-change")
+
+    def test_review_list_compacts_fields_and_hides_closed_by_default(self):
+        self.create_stage()
+        listing = json.loads(self.hooks("review", "list", "--all").stdout)["items"]
+        stage = next(item for item in listing if item["object"] == "stage:chapter")
+        self.assertNotIn("deferred", stage)
+        self.assertNotIn("last_reviewed_at", stage)
+        self.assertEqual(stage["title"], "Chapter")
+
+        self.hooks("stage", "update", "chapter", "--summary", "Done", "--evidence", "Proof", "--status", "completed")
+        default_items = json.loads(self.hooks("review", "list", "--all").stdout)["items"]
+        self.assertFalse(any(item["object"] == "stage:chapter" for item in default_items))
+        with_closed = json.loads(self.hooks("review", "list", "--all", "--include-closed").stdout)["items"]
+        closed_stage = next(item for item in with_closed if item["object"] == "stage:chapter")
+        self.assertNotIn("reasons", closed_stage)

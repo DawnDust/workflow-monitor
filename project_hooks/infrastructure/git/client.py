@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import subprocess
 from pathlib import Path
 
@@ -109,11 +108,9 @@ def dirty_paths(root: Path) -> list[str]:
 
 
 def current_branch(root: Path) -> str | None:
-    if not is_repository(root):
+    try:
+        result = run(root, ["symbolic-ref", "--quiet", "--short", "HEAD"], check=False)
+    except (OSError, subprocess.SubprocessError):
         return None
-    result = run(root, ["symbolic-ref", "--quiet", "--short", "HEAD"], check=False)
-    return result.stdout.strip() if result.returncode == 0 and result.stdout.strip() else None
-
-
-def process_environment() -> dict:
-    return os.environ.copy()
+    branch = result.stdout.strip()
+    return branch if result.returncode == 0 and branch else None

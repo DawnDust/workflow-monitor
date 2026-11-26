@@ -15,15 +15,6 @@ class WorkflowArgumentParser(argparse.ArgumentParser):
     def error(self, message: str) -> None:
         raise WorkflowError(message)
 
-def non_negative_float(value: str) -> float:
-    try:
-        number = float(value)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError("必须是数字") from exc
-    if number < 0:
-        raise argparse.ArgumentTypeError("必须大于或等于 0")
-    return number
-
 
 def add_state_arguments(parser: argparse.ArgumentParser) -> None:
     for name in ("goal", "judgment", "breakpoint", "blocker", "status", "main-goal-version"):
@@ -90,6 +81,7 @@ def build_parser() -> argparse.ArgumentParser:
     review_sub = review.add_subparsers(dest="review_command", required=True)
     review_list = review_sub.add_parser("list")
     review_list.add_argument("--all", action="store_true")
+    review_list.add_argument("--include-closed", action="store_true", help="包含已关闭、终态或示例审阅项")
     review_list.add_argument("--kind", choices=("stage", "attempt", "resource"))
     review_show = review_sub.add_parser("show")
     review_show.add_argument("object", help="list 返回的对象标识")

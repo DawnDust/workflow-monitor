@@ -6,10 +6,12 @@ from ...core.events import resolve_timezone
 from ...core.reviews import decode_token, parse_time
 
 
+_TERMINAL_STATUSES = {"paused", "completed", "cancelled", "archived", "validated", "negative", "inconclusive"}
+
+
 def coverage_completion(c, record, pending):
     """Append an audit boundary only when this batch completes exact coverage."""
     from ...core.reviews import digest, project_review
-    from ...core.events import resolve_timezone
     if not any(e["event_type"] == "review.recorded" and e["payload"].get("result") != "deferred"
                for e in pending):
         return None
@@ -20,7 +22,6 @@ def coverage_completion(c, record, pending):
     reviews = [e for e in history + pending if e["event_type"] == "review.recorded"]
     attempt_stages = {item["object"].split(":", 1)[1]: item.get("stage_id")
                       for item in items if item.get("review_kind") == "attempt"}
-    terminal = {"paused", "completed", "cancelled", "archived", "validated", "negative", "inconclusive"}
     days = c.config().get("review_interval_days") or 0
     scope = {}
     for original in items:
@@ -42,7 +43,7 @@ def coverage_completion(c, record, pending):
         result = project_review(item, reviews, now, days)
         if result["pending"] or result["deferred"] or item.get("issues"):
             return None
-        if item.get("usage") == "example" or item.get("status") in terminal:
+        if item.get("usage") == "example" or item.get("status") in _TERMINAL_STATUSES:
             continue
         if not result["exact_reviewed_at"]:
             return None
@@ -80,10 +81,31 @@ def show(c, args):
             result["message"] = "当前范围没有未审阅变化"
         return result
     kind = getattr(args, "kind", None)
-    return {"items": [{k: item.get(k) for k in ("object", "title", "review_kind", "usage", "pending", "deferred", "reasons", "last_changed_at", "last_reviewed_at")}
-                       for item in items if (not kind or item.get("review_kind") == kind)
-                       and (args.all or (item["related"] and item["pending"]))],
-            "next_action": "review show <object>"}
+    include_closed = getattr(args, "include_closed", False)
+    listed = []
+    for item in items:
+        if kind and item.get("review_kind") != kind:
+            continue
+        if not (args.all or (item["related"] and item["pending"])):
+            continue
+        if not include_closed and not item.get("issues") and (
+            item.get("usage") == "example" or item.get("status") in _TERMINAL_STATUSES
+        ):
+            continue
+        entry = {"object": item["object"]}
+        title = item.get("title")
+        if title and title != item["object"]:
+            entry["title"] = title
+        for key in ("review_kind", "usage", "pending", "last_changed_at", "last_reviewed_at"):
+            val = item.get(key)
+            if val is not None:
+                entry[key] = val
+        if item.get("deferred"):
+            entry["deferred"] = True
+        if item.get("reasons"):
+            entry["reasons"] = item["reasons"]
+        listed.append(entry)
+    return {"items": listed, "next_action": "review show <object>"}
 
 
 def prepare(c, record, submissions, pending):

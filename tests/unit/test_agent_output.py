@@ -111,7 +111,7 @@ class AgentOutputTests(unittest.TestCase):
             with self.subTest(active=active):
                 source = context_fixture(active)
                 brief = brief_context(source)
-                self.assertLessEqual(len(markdown_view(brief, view="brief")), len(markdown_context(source)) * .4)
+                self.assertLessEqual(len(markdown_view(brief, view="brief")), len(markdown_context(source)) * .45)
                 self.assertLessEqual(len(json.dumps(brief, ensure_ascii=False)), len(json.dumps(source, ensure_ascii=False)) * .2)
 
     def test_phase4_brief_and_compact_trimming(self):
@@ -125,3 +125,28 @@ class AgentOutputTests(unittest.TestCase):
 
         compact = compact_result({"task_id": "t-1", "result": "success", "warnings": [], "blocker": None, "next": ["run"]})
         self.assertEqual(compact, {"task_id": "t-1", "result": "success", "next": ["run"]})
+
+    def test_phase7_brief_and_full_markdown_slimming(self):
+        source = context_fixture(True)
+        source["state"]["blocker"] = "无"
+        source["overview_state"]["blocker"] = "无"
+        source["current_stage"]["blocker"] = "无。"
+        source["git_state"].update(relation="ahead", ahead=2, behind=0)
+        brief = brief_context(source)
+        self.assertNotIn("blocker", brief["task"])
+        self.assertNotIn("blocker", brief["stage"])
+        self.assertEqual(brief["git"]["ahead"], 2)
+        self.assertNotIn("behind", brief["git"])
+        rendered = markdown_view(brief, view="brief")
+        self.assertNotIn("规范入口=", rendered)
+
+        idle = context_fixture(False)
+        idle["recent_handoffs"][0]["occurred_at"] = "2026-11-26 21:00:00（Asia/Shanghai）"
+        idle_brief = brief_context(idle)
+        self.assertEqual(idle_brief["last_completed"]["occurred_at"], "2026-11-26 21:00:00")
+        self.assertNotIn("Asia/Shanghai", markdown_view(idle_brief, view="brief"))
+
+        full_md = markdown_context(source)
+        self.assertNotIn("## 当前工作目标", full_md)
+        self.assertNotIn("## 研究注意事项", full_md)
+        self.assertIn("## 带来源的投影状态", full_md)

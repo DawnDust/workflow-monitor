@@ -31,7 +31,7 @@ def _git(root: Path, *args: str) -> str | None:
     return completed.stdout.strip() if completed.returncode == 0 else None
 
 
-def _untracked_digests(root: Path) -> list[str]:
+def _untracked_paths(root: Path) -> list[str]:
     try:
         completed = subprocess.run(
             [
@@ -47,11 +47,17 @@ def _untracked_digests(root: Path) -> list[str]:
         return []
     if completed.returncode != 0:
         return []
+    return [
+        raw_path.decode("utf-8", errors="surrogateescape")
+        for raw_path in completed.stdout.split(b"\0")
+        if raw_path
+    ]
+
+
+def _untracked_digests(root: Path, untracked_paths: list[str] | None = None) -> list[str]:
+    paths = _untracked_paths(root) if untracked_paths is None else untracked_paths
     values: list[str] = []
-    for raw_path in completed.stdout.split(b"\0"):
-        if not raw_path:
-            continue
-        relative = raw_path.decode("utf-8", errors="surrogateescape")
+    for relative in paths:
         path = root / relative
         try:
             digest = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else "non-file"
@@ -61,13 +67,12 @@ def _untracked_digests(root: Path) -> list[str]:
     return sorted(values)
 
 
-def _build_input_fingerprint(root: Path) -> str:
+def _build_input_fingerprint(root: Path, untracked_paths: list[str] | None = None) -> str:
     """Hash build-input paths by content, independently of the current commit."""
     tracked = _git(root, "ls-files", "-z", "--", *BUILD_INPUT_PATHS)
     relative_paths = set(tracked.split("\0")) if tracked is not None else set()
     relative_paths.discard("")
-    for value in _untracked_digests(root):
-        relative_paths.add(value.split("\0", 1)[0])
+    relative_paths.update(_untracked_paths(root) if untracked_paths is None else untracked_paths)
     digest = hashlib.sha256()
     for relative in sorted(relative_paths):
         path = root / relative
@@ -80,7 +85,7 @@ def _build_input_fingerprint(root: Path) -> str:
     return digest.hexdigest()
 
 
-def repository_source_identity(root: Path) -> dict:
+def repository_source_identity(root: Path, *, include_legacy: bool = False) -> dict:
     """Fingerprint the current Git worktree, including untracked file contents."""
     root = root.resolve()
     commit = _git(root, "rev-parse", "HEAD")
@@ -88,20 +93,27 @@ def repository_source_identity(root: Path) -> dict:
         root, "status", "--porcelain=v1", "--untracked-files=all", "--",
         *BUILD_INPUT_PATHS,
     )
-    diff = _git(root, "diff", "--binary", "HEAD", "--", *BUILD_INPUT_PATHS) or ""
-    legacy_material = f"{commit or 'unknown'}\n{status or ''}\n{diff}"
-    legacy_tree = hashlib.sha256(legacy_material.encode("utf-8")).hexdigest()
-    material = legacy_material + "\nuntracked-content-v2\n" + "\n".join(_untracked_digests(root))
-    build_inputs = _build_input_fingerprint(root)
-    return {
+    untracked_paths = _untracked_paths(root)
+    build_inputs = _build_input_fingerprint(root, untracked_paths)
+    result = {
         "source_commit": commit,
         "build_input_fingerprint": build_inputs,
         "source_tree": build_inputs,
-        "legacy_source_tree": legacy_tree,
-        "worktree_v2_source_tree": hashlib.sha256(material.encode("utf-8", errors="surrogateescape")).hexdigest(),
         "source_tree_algorithm": "build-input-content-v3",
         "dirty": bool(status),
     }
+    if include_legacy:
+        diff = _git(root, "diff", "--binary", "HEAD", "--", *BUILD_INPUT_PATHS) or ""
+        legacy_material = f"{commit or 'unknown'}\n{status or ''}\n{diff}"
+        legacy_tree = hashlib.sha256(legacy_material.encode("utf-8")).hexdigest()
+        material = legacy_material + "\nuntracked-content-v2\n" + "\n".join(
+            _untracked_digests(root, untracked_paths)
+        )
+        result["legacy_source_tree"] = legacy_tree
+        result["worktree_v2_source_tree"] = hashlib.sha256(
+            material.encode("utf-8", errors="surrogateescape")
+        ).hexdigest()
+    return result
 
 
 def exe_matches_repository(root: Path, identity: dict | None = None) -> bool | None:
@@ -113,14 +125,15 @@ def exe_matches_repository(root: Path, identity: dict | None = None) -> bool | N
     expected = executable.get("build_input_fingerprint") or executable.get("source_tree")
     if not expected:
         return None
-    repository = repository_source_identity(root)
     algorithm = executable.get("source_tree_algorithm")
     if executable.get("build_input_fingerprint") or algorithm == "build-input-content-v3":
-        actual = repository["build_input_fingerprint"]
-    elif algorithm == "git-worktree-v2":
-        actual = repository["worktree_v2_source_tree"]
+        actual = _build_input_fingerprint(root.resolve())
     else:
-        actual = repository["legacy_source_tree"]
+        repository = repository_source_identity(root, include_legacy=True)
+        if algorithm == "git-worktree-v2":
+            actual = repository["worktree_v2_source_tree"]
+        else:
+            actual = repository["legacy_source_tree"]
     return str(expected) == str(actual)
 
 

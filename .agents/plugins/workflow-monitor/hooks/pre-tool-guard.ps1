@@ -15,7 +15,10 @@ function Find-WorkflowProjectRoot([object]$payload) {
         $candidates.Add($cwd)
     }
     $workspacePaths = Get-Prop $payload 'workspacePaths'
-    if ($workspacePaths -is [System.Collections.IEnumerable] -and -not ($workspacePaths -is [string])) {
+    if ($null -eq $workspacePaths) { $workspacePaths = Get-Prop $payload 'workspace_paths' }
+    if ($workspacePaths -is [string] -and -not [string]::IsNullOrWhiteSpace($workspacePaths)) {
+        $candidates.Add($workspacePaths)
+    } elseif ($workspacePaths -is [System.Collections.IEnumerable]) {
         foreach ($item in $workspacePaths) {
             if ($item -is [string] -and -not [string]::IsNullOrWhiteSpace($item)) {
                 $candidates.Add($item)
@@ -73,6 +76,7 @@ try {
         exit 0
     }
     $toolCall = Get-Prop $payload 'toolCall'
+    if ($null -eq $toolCall) { $toolCall = Get-Prop $payload 'tool_call' }
     $name = [string](Get-Prop $toolCall 'name')
     $toolArgs = Get-Prop $toolCall 'args'
     if ($null -eq $toolArgs) {

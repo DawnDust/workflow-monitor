@@ -12,19 +12,6 @@ from ...infrastructure.persistence.store import sync_registry_events
 from ...infrastructure.system import multi_worktree as service
 
 
-def start_action(root, args, requested_task_id):
-    args.task_id = requested_task_id
-    raw = ["start", *([requested_task_id] if requested_task_id else [])]
-    for name in ("kind", "scope", "out_of_scope", "acceptance", "depends_on", "deliverable", "task_size", "git_commit", "track", "topic", "verification_profile", "without_stage_reason", "stage", "new_stage", "previous_stage"):
-        value = getattr(args, name, None)
-        if value is None:
-            continue
-        option = "--" + name.replace("_", "-")
-        for item in value if isinstance(value, list) else [value]:
-            raw.extend([option, json.dumps(item, ensure_ascii=False) if isinstance(item, dict) else str(item)])
-    return service.start(root, args, raw)
-
-
 def project_markdown(data):
     lines = ["# 项目并行任务", "", "|任务|状态|工作树|分支|当前步骤|最近更新|工作区|核实状态|", "|---|---|---|---|---|---|---|---|"]
     for item in data["tasks"]:
@@ -205,14 +192,18 @@ def dispatch(runtime, args):
             _compact_conflict(item) for item in (data.get("conflicts") or [])
             if item.get("status") == "pending"
         ]
-        return True, {
+        compact = {
             "enabled": data.get("enabled"),
             "tasks": occupied,
             "worktree_count": len(data.get("worktrees") or []),
             "pending_conflicts_count": len(pending_conflicts),
-            "pending_conflicts": pending_conflicts[:5],
             "pending_events": data.get("pending_events", 0),
-            "migration_conflicts": data.get("migration_conflicts") or [],
-            "sync_failures": data.get("sync_failures") or [],
         }
+        if pending_conflicts:
+            compact["pending_conflicts"] = pending_conflicts[:5]
+        if data.get("migration_conflicts"):
+            compact["migration_conflicts"] = data["migration_conflicts"]
+        if data.get("sync_failures"):
+            compact["sync_failures"] = data["sync_failures"]
+        return True, compact
     return True, project_markdown(data) if args.command == "context" and args.format == "markdown" else data

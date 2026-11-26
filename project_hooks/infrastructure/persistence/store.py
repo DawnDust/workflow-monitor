@@ -16,10 +16,8 @@ from ...core.errors import StoreError
 from ...core.privacy import sanitize_public_payload
 from ...core.events import (
     SCHEMA_VERSION,
-    SUPPORTED_EVENT_SCHEMA_VERSIONS,
     canonical_json,
     new_event,
-    resolve_timezone,
     validate_event,
 )
 from ..config_paths import read_project_config
@@ -260,16 +258,18 @@ def validate_projection(events: Iterable[dict]) -> None:
         connection.close()
 
 
-def connect(database: Path) -> sqlite3.Connection:
+def connect(database: Path, *, initialize_schema: bool = True) -> sqlite3.Connection:
     database.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(database, timeout=10)
     try:
         connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA journal_mode=WAL")
+        if initialize_schema:
+            connection.execute("PRAGMA journal_mode=WAL")
         connection.execute("PRAGMA foreign_keys=ON")
         connection.execute("PRAGMA busy_timeout=10000")
-        connection.executescript(SCHEMA)
-        connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+        if initialize_schema:
+            connection.executescript(SCHEMA)
+            connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         return connection
     except Exception:
         connection.close()
@@ -652,7 +652,9 @@ def rebuild(database: Path, journal: Path, *, preserve_active: bool = True) -> s
     return connection
 
 
-def ensure_database(database: Path, journal: Path) -> sqlite3.Connection:
+def ensure_database_with_status(
+    database: Path, journal: Path, *, check_integrity: bool = False,
+) -> tuple[sqlite3.Connection, bool, str, str]:
     def restore_sidecar(connection: sqlite3.Connection) -> sqlite3.Connection:
         if not active_task_path(database.parent).is_file():
             return connection
@@ -667,39 +669,45 @@ def ensure_database(database: Path, journal: Path) -> sqlite3.Connection:
                 restore_active_row(database, database.parent)
         except ActiveTaskError as exc:
             raise StoreError(str(exc)) from exc
-        return connect(database)
+        return connect(database, initialize_schema=False)
 
-    def guarded_rebuild() -> sqlite3.Connection:
+    def guarded_rebuild() -> tuple[sqlite3.Connection, bool, str, str]:
         with mutation_lock(database.parent, command="database.rebuild"):
-            return restore_sidecar(rebuild(database, journal))
+            rebuilt_conn = restore_sidecar(rebuild(database, journal))
+            return rebuilt_conn, True, "ok", journal_hash(journal)
 
-    previous_version = None
-    layout_current = False
-    if database.exists():
-        probe = None
-        try:
-            probe = sqlite3.connect(database, timeout=2)
-            previous_version = probe.execute("PRAGMA user_version").fetchone()[0]
-            layout_current = schema_layout_is_current(probe)
-        except sqlite3.DatabaseError:
-            previous_version = None
-        finally:
-            if probe is not None:
-                probe.close()
-    if database.exists() and (previous_version != SCHEMA_VERSION or not layout_current):
+    expected_hash = journal_hash(journal)
+    if not database.exists():
         return guarded_rebuild()
+
     connection = None
     try:
-        connection = connect(database)
-        stored = connection.execute("SELECT value FROM meta WHERE key='journal_hash'").fetchone()
-        if stored is None or stored[0] != journal_hash(journal):
+        connection = connect(database, initialize_schema=False)
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+        if version != SCHEMA_VERSION or not schema_layout_is_current(connection):
             connection.close()
             return guarded_rebuild()
-        return restore_sidecar(connection)
+        stored = connection.execute("SELECT value FROM meta WHERE key='journal_hash'").fetchone()
+        if stored is None or stored[0] != expected_hash:
+            connection.close()
+            return guarded_rebuild()
+        integrity = "ok"
+        if check_integrity:
+            integrity_row = connection.execute("PRAGMA quick_check").fetchone()
+            integrity = str(integrity_row[0]) if integrity_row else "error"
+            if integrity != "ok":
+                connection.close()
+                return guarded_rebuild()
+        return restore_sidecar(connection), False, integrity, expected_hash
     except sqlite3.DatabaseError:
         if connection is not None:
             connection.close()
         return guarded_rebuild()
+
+
+def ensure_database(database: Path, journal: Path) -> sqlite3.Connection:
+    connection, _, _, _ = ensure_database_with_status(database, journal)
+    return connection
 
 
 def record_events(database: Path, journal: Path, state_dir: Path, events: Iterable[dict]) -> None:

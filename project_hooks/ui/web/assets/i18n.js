@@ -30,10 +30,10 @@ const STATUS_EN = {
   indeterminate:"Pending judgment", abandoned:"Abandoned", available:"Available", needs_input:"Waiting for AI text",
   running:"Running", paused:"Paused", cancelled:"Cancelled", validated:"Validated", negative:"Negative result",
   inconclusive:"Inconclusive",
-  reopen_condition:"Reopen condition", immutable:"Immutable", missing:"Missing file", archived:"Archived", ok:"OK",
+  missing:"Missing file", archived:"Archived", ok:"OK",
   attention:"Needs attention", "missing directory":"Missing directory", current:"Current issue",
   old_version:"Old-version issue", old_version_protected:"Protected old-version issue", resolved:"Resolved",
-  exported:"Exported", retired:"Retired", clean:"Clean worktree", dirty:"Dirty worktree", synced:"Synced",
+  exported:"Exported", clean:"Clean worktree", dirty:"Dirty worktree", synced:"Synced",
   ahead:"Local ahead", behind:"Local behind", diverged:"Diverged", unavailable:"Unavailable",
   "build match":"EXE matches repository", "latest release":"Latest release",
   "unreleased software":"Software changes after release",
@@ -41,8 +41,8 @@ const STATUS_EN = {
 
 const SECTION_EN = {
   "工作流 Workflow":"Workflow", "任务 Task":"Task", "动作 Action":"Action", "研究篇章 Research Chapter":"Research Chapter",
-  "探索 Exploration":"Exploration", "决策 Decision":"Decision", "资料 Resource":"Resource",
-  "诊断 Diagnostics":"Diagnostics", "外置工具 External tool":"External tool",
+  "探索 Exploration":"Exploration", "资料 Resource":"Resource",
+  "诊断 Diagnostics":"Diagnostics",
   "Git 与发布 Git / Release":"Git / Release",
 };
 

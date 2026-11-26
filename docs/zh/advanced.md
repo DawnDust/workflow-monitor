@@ -29,11 +29,11 @@
 在没有活动任务、工作区干净且 `main` 已同步时运行：
 
 ```powershell
-.\workflow-monitor.exe update --check
-.\workflow-monitor.exe update
+.\workflow-monitor.exe update --from-exe <新版EXE路径> --check
+.\workflow-monitor.exe update --from-exe <新版EXE路径>
 ```
 
-更新器读取官方 manifest、校验 SHA-256、将版本化运行时保存到 `.project_hooks/runtime/`，迁移项目模板并重建本地 SQLite 投影。它不会自动提交、推送、合并或覆盖永久事件日志。
+升级时使用 `--from-exe <路径>`，可先加 `--check` 预览改动，再实际应用本地 EXE 升级；看板中仍支持检查 GitHub Release 最新版本。更新器会核验候选 EXE、将版本化运行时保存到 `.project_hooks/runtime/`，迁移项目模板并重建本地 SQLite 投影。它不会自动提交、推送、合并或覆盖永久事件日志。
 
 ## 数据模型
 

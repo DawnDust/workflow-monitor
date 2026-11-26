@@ -14,11 +14,8 @@ from project_hooks.ui.windows.launcher import (
     is_frozen,
     run_selected_executable,
 )
-from project_hooks.infrastructure.config_paths import PRIMARY_CONFIG_PATH, has_project_config
+from project_hooks.infrastructure.config_paths import has_project_config
 from project_hooks.infrastructure.git import client as git_client
-
-
-CONFIG_PATH = PRIMARY_CONFIG_PATH
 
 
 def initialize_project(*args, **kwargs):
