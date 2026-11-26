@@ -292,7 +292,7 @@ class DistributionTests(unittest.TestCase):
         self.assertEqual(parser.parse_args([]).channel, "test")
         self.assertEqual(parser.parse_args(["--channel", "stable"]).channel, "stable")
         build_script = (SOURCE_ROOT / "scripts/build_windows_exe.py").read_text(encoding="utf-8")
-        self.assertIn('name="workflow-monitor"', build_script)
+        self.assertIn('"--name", "workflow-monitor"', build_script)
 
     def test_init_creates_project_without_copying_software_source(self) -> None:
         result = initialize_project(self.root, CURRENT_VERSION)

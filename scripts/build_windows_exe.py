@@ -128,30 +128,31 @@ def main(argv: list[str] | None = None) -> int:
         exclude_args.extend(["--exclude-module", mod])
     workpath = root / "build" / "pyinstaller"
     workpath.mkdir(parents=True, exist_ok=True)
-    spec_path = workpath / "workflow-monitor.spec"
-    from PyInstaller.building import makespec
-    makespec.main(
-        [str(root / "project_hooks" / "windows_entry.py")],
-        name="workflow-monitor",
-        onefile=True,
-        console=True,
-        hide_console="hide-early",
-        python_options=["O"],
-        specpath=str(workpath),
-        pathex=[str(root)],
-        icon_file=str(icon_ico),
-        version_file=str(version_info),
-        datas=[
-            f"{build_info}{os.pathsep}.",
-            f"{icon_png}{os.pathsep}project_hooks/ui/windows/assets",
-            f"{web_assets}{os.pathsep}project_hooks/ui/web/assets",
-            f"{physics_roadmap}{os.pathsep}maintenance",
-            f"{understanding_guide}{os.pathsep}maintenance",
-            *([f"{root / 'build' / 'test-build-notes.json'}{os.pathsep}."] if args.channel == "test" else []),
-        ],
-        hiddenimports=["webview", "webview.platforms.edgechromium", "clr"],
-        excludes=excludes,
-    )
+    from PyInstaller.utils.cliutils import makespec as makespec_cli
+    spec_argv = [
+        "--name", "workflow-monitor",
+        "--onefile",
+        "--console",
+        "--hide-console", "hide-early",
+        "--python-option", "O",
+        "--specpath", str(workpath),
+        "--paths", str(root),
+        "--icon", str(icon_ico),
+        "--version-file", str(version_info),
+        "--add-data", f"{build_info}{os.pathsep}.",
+        "--add-data", f"{icon_png}{os.pathsep}project_hooks/ui/windows/assets",
+        "--add-data", f"{web_assets}{os.pathsep}project_hooks/ui/web/assets",
+        "--add-data", f"{physics_roadmap}{os.pathsep}maintenance",
+        "--add-data", f"{understanding_guide}{os.pathsep}maintenance",
+        *notes_data,
+        "--hidden-import", "webview",
+        "--hidden-import", "webview.platforms.edgechromium",
+        "--hidden-import", "clr",
+        *exclude_args,
+        str(root / "project_hooks" / "windows_entry.py"),
+    ]
+    spec_opts = makespec_cli.generate_parser().parse_args(spec_argv)
+    spec_path = Path(PyInstaller.__main__.run_makespec(spec_opts.scriptname, **vars(spec_opts)))
     _filter_webview_arch_binaries(spec_path)
     PyInstaller.__main__.run([
         "--clean",

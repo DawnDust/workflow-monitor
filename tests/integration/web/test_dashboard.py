@@ -988,8 +988,9 @@ class WebDashboardIntegrationTests(unittest.TestCase):
         self.assertIn('"PyQt5"', build_script)
         self.assertIn('"tkinter"', build_script)
         self.assertIn('"cryptography"', build_script)
-        self.assertIn('hiddenimports=["webview", "webview.platforms.edgechromium", "clr"]', build_script)
-        self.assertIn("python_options=[\"O\"]", build_script)
+        for mod in ("webview", "webview.platforms.edgechromium", "clr"):
+            self.assertIn(f'"--hidden-import", "{mod}"', build_script)
+        self.assertIn('"--python-option", "O"', build_script)
         self.assertNotIn("_hide_loader_window", windows_entry)
         self.assertNotIn("import tkinter", windows_entry)
         self.assertNotIn("launch_dashboard_mode", windows_entry)
