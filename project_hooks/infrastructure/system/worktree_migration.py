@@ -13,6 +13,7 @@ from ..config_paths import has_project_config, resolve_config_path, resolve_inst
 from ..git import client as git
 from ..git.worktrees import repository_context
 from ..persistence.active_task import atomic_write_json
+from ..persistence.atomic_io import atomic_replace, safe_unlink
 from ..persistence.project_registry import OCCUPIED, ProjectRegistry, RegistryError
 from ..persistence.transaction import mutation_lock
 from . import multi_worktree as service
@@ -195,7 +196,7 @@ def retire_legacy_executables(context, moves):
                     raise OSError("retired executable digest collision")
                 executable.unlink()
             else:
-                os.replace(executable, destination)
+                atomic_replace(executable, destination)
         except OSError:
             retained.append(str(executable))
     return retained

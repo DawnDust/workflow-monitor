@@ -22,6 +22,7 @@ from ...core.events import (
 )
 from ..config_paths import read_project_config
 from .active_task import ActiveTaskError, active_row_matches, active_task_path, restore_active_row
+from .atomic_io import atomic_replace, safe_unlink
 from .transaction import mutation_lock
 from .project_registry import registry_for
 
@@ -118,10 +119,9 @@ def append_events(path: Path, state_dir: Path, additions: Iterable[dict]) -> lis
                     handle.write((canonical_json(event) + "\n").encode("utf-8"))
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(temp_name, path)
+            atomic_replace(temp_name, path)
         finally:
-            if os.path.exists(temp_name):
-                os.unlink(temp_name)
+            safe_unlink(temp_name, ignore_errors=True)
         return events
 
 
@@ -625,8 +625,7 @@ def rebuild(database: Path, journal: Path, *, preserve_active: bool = True) -> s
     if recreate:
         try:
             for path in (database, Path(str(database) + "-wal"), Path(str(database) + "-shm")):
-                if path.exists():
-                    path.unlink()
+                safe_unlink(path, ignore_errors=False)
         except OSError as exc:
             raise StoreError(f"无法重建维护数据库: {exc}") from exc
 

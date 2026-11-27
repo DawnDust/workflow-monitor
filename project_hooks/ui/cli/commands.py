@@ -79,6 +79,7 @@ from ...infrastructure.config_paths import (
     resolve_installation_relative,
 )
 from ...infrastructure.system.updater import version_report
+from ...infrastructure.persistence.atomic_io import atomic_replace, safe_unlink
 from ...infrastructure.persistence.transaction import mutation_lock, read_writer_lock
 from ...infrastructure.system.runtime import is_frozen
 from ...infrastructure.system.verification import (
@@ -264,6 +265,15 @@ def command_requires_project_lock(args: argparse.Namespace) -> bool:
     """The update parent stages a verified EXE; its migration child owns writes."""
     if args.command == "start" and registry_for(ROOT) and (getattr(args, "track", None) in {"research", "experiment", "sandbox"}) and not os.environ.get(multi_worktree.RESERVATION_ENV):
         return False
+    if args.command == "task" and args.task_command in {"recover", "abandon"}:
+        registry = registry_for(ROOT)
+        if registry:
+            task = registry.task(args.task_id) if getattr(args, "task_id", None) else registry.active(ROOT)
+            if task and (
+                Path(task["path"]).resolve() != ROOT.resolve()
+                or (args.task_command == "recover" and not json.loads(task["state_json"]).get("record"))
+            ):
+                return False
     return not command_is_read_only(args) and args.command not in {"update", "events-merge", "worktree"}
 
 
@@ -337,15 +347,43 @@ def sha256(path: Path) -> str:
 def snapshot() -> dict[str, dict]:
     ignored_dirs = {".git", ".project_hooks", ".worktrees", "__pycache__", ".pytest_cache", "node_modules", ".venv"}
     result: dict[str, dict] = {}
-    for base, dirs, files in os.walk(ROOT):
-        dirs[:] = [name for name in dirs if name not in ignored_dirs]
+    git_paths = git_ops.visible_paths(ROOT) if is_git_repo() else None
+    if git_paths is not None:
+        for rel in git_paths:
+            if any(part in ignored_dirs for part in Path(rel).parts):
+                continue
+            path = ROOT / rel
+            try:
+                if path.is_symlink() or not path.is_file():
+                    continue
+                stat = path.stat()
+                item = {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+                if stat.st_size <= 8 * 1024 * 1024:
+                    item["sha256"] = sha256(path)
+            except OSError:
+                continue
+            result[rel] = item
+        return result
+    for base, dirs, files in os.walk(ROOT, followlinks=False):
+        base_path = Path(base)
+        dirs[:] = [
+            name for name in dirs
+            if name not in ignored_dirs
+            and not (base_path / name).is_symlink()
+            and not (base_path / name).is_junction()
+        ]
         for name in files:
-            path = Path(base) / name
-            rel = path.relative_to(ROOT).as_posix()
-            stat = path.stat()
-            item = {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
-            if stat.st_size <= 8 * 1024 * 1024:
-                item["sha256"] = sha256(path)
+            path = base_path / name
+            try:
+                if path.is_symlink() or not path.is_file():
+                    continue
+                rel = path.relative_to(ROOT).as_posix()
+                stat = path.stat()
+                item = {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+                if stat.st_size <= 8 * 1024 * 1024:
+                    item["sha256"] = sha256(path)
+            except OSError:
+                continue
             result[rel] = item
     return result
 
@@ -1341,10 +1379,9 @@ def sanitize_uncommitted_events(base_ref: str | None = None, *, apply: bool = Fa
                 handle.write(canonical_json(event) + "\n")
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temp_name, path)
+        atomic_replace(temp_name, path)
     finally:
-        if os.path.exists(temp_name):
-            os.unlink(temp_name)
+        safe_unlink(temp_name, ignore_errors=True)
     run_git(["add", "--", relative_journal])
     return {"sanitized": True, "base_ref": ref, "event_count": len(sanitized_ids),
             "event_ids": sorted(sanitized_ids), "audit_event_added": True,
@@ -2199,8 +2236,7 @@ def db_command(args: argparse.Namespace) -> dict:
         if active_row() is not None:
             raise WorkflowError("活动任务期间不能手工重建数据库，以免丢失本地文件基线")
         for path in (database_path(), Path(str(database_path()) + "-wal"), Path(str(database_path()) + "-shm")):
-            if path.exists():
-                path.unlink()
+            safe_unlink(path, ignore_errors=False)
         connection = repository(rebuild(database_path(), journal_path()))
         count = connection.event_count()
         connection.close()

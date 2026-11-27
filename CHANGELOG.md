@@ -9,6 +9,7 @@
 - Add native Antigravity plugin hooks (`SessionStart` cached brief with camelCase/snake_case and `--project` fallback, plus hardened `PreToolUse` guardrails) and deduplicate AI guidance into Template 26 for minimal token overhead.
 - Retire redundant CLI aliases (`state update`, `attempt update`, `archive-attempt`, legacy migration commands) and unused tables while preserving append-only `events.jsonl` replay, `.codex/` fallback, and local `--from-exe` + GitHub Release update checks.
 - Slim the Windows single-file EXE (`workflow-monitor.exe`) from ~19.15 MB to ~11.39 MB (removing Tcl/Tk, `tzdata`, Win7/8 UCRT DLLs, and unused libraries/assets while preserving `pycparser`, `libssl`, and required WebView2 runtimes).
+- Harden Windows write paths with transient `PermissionError` (`WinError 5/32/33`) retry/backoff on atomic replacements, lock publishing, and cleanup; make `snapshot()` honor `.gitignore`, prune `software_input_files()`/`files_under()`, short-circuit clean `reconcile_plan()`, and support recovering or abandoning interrupted `start` reservations without self-deadlock.
 - Speed up the full test suite (982s -> ~315s, 77% branch coverage) via dynamic test-class sharding, seed copytrees, and in-process CLI persistence testing.
 - Add an optional research understanding guide with managed installation and a Dashboard entry.
 - Show archive and Git merge status independently in search, with separate filters and archived records hidden by default.

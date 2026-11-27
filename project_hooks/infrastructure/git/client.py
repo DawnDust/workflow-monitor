@@ -87,6 +87,37 @@ def is_repository(root: Path) -> bool:
         return False
 
 
+def visible_paths(root: Path) -> list[str] | None:
+    """Return tracked and non-ignored untracked relative paths using POSIX separators."""
+    try:
+        completed = subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.quotepath=false",
+                "ls-files",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "-z",
+            ],
+            cwd=root,
+            capture_output=True,
+            timeout=60,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    paths: set[str] = set()
+    for raw in completed.stdout.split(b"\0"):
+        if not raw:
+            continue
+        paths.add(raw.decode("utf-8", errors="surrogateescape").replace("\\", "/"))
+    return sorted(paths)
+
+
 def dirty_paths(root: Path) -> list[str]:
     if not is_repository(root):
         return []

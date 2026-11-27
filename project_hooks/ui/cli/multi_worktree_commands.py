@@ -139,9 +139,12 @@ def dispatch(runtime, args):
             return True, service.change_lifecycle(root, task_id, "paused" if args.task_command == "pause" else "active", reason=args.reason or "显式恢复任务", next_steps=args.next)
         if args.task_command == "recover" and not json.loads(task["state_json"]).get("record"):
             return True, service.recover_start(root, task)
-        if args.task_command == "abandon" and not path.is_dir():
-            event = new_event("task.finished", branch=task["branch"], task_id=task_id, payload={"result": "abandoned", "note": args.reason, "evidence": "工作树路径失效；保留历史记录"}, timezone=runtime.config()["timezone"])
+        if args.task_command == "abandon" and (not path.is_dir() or not json.loads(task["state_json"]).get("record")):
+            evidence = "工作树路径失效；保留历史记录" if not path.is_dir() else "启动未完成，已按用户请求放弃"
+            event = new_event("task.finished", branch=task["branch"], task_id=task_id, payload={"result": "abandoned", "note": args.reason, "evidence": evidence}, timezone=runtime.config()["timezone"])
             registry.record_events(path, [event], worktree_id=task["worktree_id"])
+            if path.is_dir():
+                sync_registry_events(registry)
             return True, {"task_id": task_id, "state": "abandoned", "pending_events": len(registry.pending())}
         if path.resolve() != root.resolve():
             forwarded = ["task", args.task_command]

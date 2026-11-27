@@ -24,6 +24,7 @@ from ..git.build_identity import build_identity
 from ..git import client as git_client
 from .resource_layout import PROGRAM_DIRECTORY, RESOURCE_DIRECTORIES, ensure_resource_directories
 from ...core.events import canonical_json, new_event
+from ..persistence.atomic_io import atomic_replace, safe_unlink
 from ..persistence.store import (
     SCHEMA_VERSION,
     append_events,
@@ -825,10 +826,9 @@ def _preserving_append(journal: Path, event: dict) -> None:
             handle.write(addition)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(name, journal)
+        atomic_replace(name, journal)
     finally:
-        if os.path.exists(name):
-            os.unlink(name)
+        safe_unlink(name, ignore_errors=True)
 
 
 def profile_authority_migration(events: list[dict], timezone: str) -> dict | None:

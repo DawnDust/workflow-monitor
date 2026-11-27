@@ -24,6 +24,7 @@ from .project_manager import (TEMPLATE_VERSION, preflight_update,
                              AGENTS_BEGIN, AGENTS_END, GITIGNORE_BEGIN, GITIGNORE_END,
                              GITATTRIBUTES_BEGIN, GITATTRIBUTES_END, extract_block)
 from .build_notes import read_build_notes
+from ..persistence.atomic_io import atomic_replace, safe_unlink
 from ..persistence.store import SCHEMA_VERSION, load_events
 
 
@@ -114,11 +115,10 @@ def cache_executable(content: bytes, version: str, project_root: Path, *, build_
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(name, target)
+        atomic_replace(name, target)
         digest_file.write_text(content_digest + "\n", encoding="ascii")
     finally:
-        if os.path.exists(name):
-            os.unlink(name)
+        safe_unlink(name, ignore_errors=True)
     return target
 
 

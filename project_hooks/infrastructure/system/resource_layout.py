@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from urllib.parse import unquote
 from dataclasses import dataclass
@@ -112,19 +113,36 @@ def files_under(root: Path, relative_directory: str) -> list[Path]:
         return []
     result: list[Path] = []
     project_root = root.resolve()
-    for path in directory.rglob("*"):
-        if not path.is_file() or not is_indexable_resource_file(path, base=directory):
-            continue
-        try:
-            if is_legacy_program_resource(path.relative_to(root)):
+    for current, names, filenames in os.walk(directory, followlinks=False):
+        base = Path(current)
+        kept: list[str] = []
+        for name in names:
+            if name.casefold() in IGNORED_DIRECTORY_NAMES:
                 continue
-        except ValueError:
-            pass
-        try:
-            path.resolve().relative_to(project_root)
-        except ValueError:
-            continue
-        result.append(path)
+            child = base / name
+            if child.is_symlink() or child.is_junction():
+                continue
+            try:
+                if is_legacy_program_resource(child.relative_to(root)):
+                    continue
+            except ValueError:
+                pass
+            kept.append(name)
+        names[:] = kept
+        for filename in filenames:
+            path = base / filename
+            if path.is_symlink() or not path.is_file() or not is_indexable_resource_file(path, base=directory):
+                continue
+            try:
+                if is_legacy_program_resource(path.relative_to(root)):
+                    continue
+            except ValueError:
+                pass
+            try:
+                path.resolve().relative_to(project_root)
+            except ValueError:
+                continue
+            result.append(path)
     return sorted(result, key=lambda value: value.as_posix().casefold())
 
 

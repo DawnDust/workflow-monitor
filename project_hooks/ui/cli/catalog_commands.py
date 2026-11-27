@@ -23,6 +23,7 @@ from ...infrastructure.system.resource_layout import (
     RESOURCE_BY_KIND,
     RESOURCE_KINDS,
     bundle_contains,
+    files_under,
     is_simulation_bundle,
     is_legacy_program_resource,
     is_indexable_resource_file,
@@ -621,8 +622,8 @@ def scan_items(args: argparse.Namespace, runtime: CatalogRuntime) -> dict:
         scanned_prefixes.append(scan_root.relative_to(runtime.root).as_posix().rstrip("/") + "/")
         if not scan_root.exists():
             continue
-        for path in scan_root.rglob("*"):
-            if path.is_file() and is_indexable_resource_file(path, base=scan_root):
+        for path in files_under(runtime.root, scan_root.relative_to(runtime.root).as_posix()):
+            if is_indexable_resource_file(path, base=scan_root):
                 try:
                     path.resolve().relative_to(runtime.root.resolve())
                 except ValueError:

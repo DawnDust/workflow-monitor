@@ -734,6 +734,77 @@ class MultiWorktreeTests(unittest.TestCase):
         self.assertIn("application_version", compact_ver)
         self.assertNotIn("template_hashes", compact_ver)
 
+    def test_interrupted_stable_start_can_recover_without_deadlock_or_abandon_cleanly(self):
+        registry = self.activate()
+        base = git(self.root, ["rev-parse", "main"]).stdout.strip()
+
+        first = registry.reserve(self.root, "20261127", track="stable")
+        registry.prepare(
+            first["task_id"],
+            [
+                "start",
+                first["task_id"],
+                "--kind",
+                "docs",
+                "--scope",
+                "recover interrupted start",
+                "--acceptance",
+                "done",
+                "--track",
+                "stable",
+                "--git-commit",
+                "never",
+            ],
+            base,
+        )
+        recovered = self.command(self.root, "task", "recover")
+        self.assertEqual(recovered["task_id"], first["task_id"])
+        self.assertTrue(recovered["recovered"])
+        self.assertEqual(registry.task(first["task_id"])["status"], "active")
+        self.command(self.root, "end", "--result", "completed", "--note", "recovered ok")
+        self.assertEqual(registry.task(first["task_id"])["status"], "completed")
+
+        second = registry.reserve(self.root, "20261127", track="stable")
+        registry.prepare(
+            second["task_id"],
+            [
+                "start",
+                second["task_id"],
+                "--kind",
+                "docs",
+                "--scope",
+                "abandon interrupted start",
+                "--acceptance",
+                "done",
+                "--track",
+                "stable",
+                "--git-commit",
+                "never",
+            ],
+            base,
+        )
+        abandoned = self.command(self.root, "task", "abandon", "--reason", "hang before sidecar")
+        self.assertEqual(abandoned["task_id"], second["task_id"])
+        self.assertEqual(abandoned["state"], "abandoned")
+        self.assertEqual(abandoned["pending_events"], 0)
+        self.assertEqual(registry.task(second["task_id"])["status"], "abandoned")
+
+        resumed = self.command(
+            self.root,
+            "start",
+            "--kind",
+            "docs",
+            "--scope",
+            "after abandon",
+            "--acceptance",
+            "done",
+            "--track",
+            "stable",
+            "--git-commit",
+            "never",
+        )
+        self.assertEqual(registry.task(resumed["task_id"])["status"], "active")
+
 
 if __name__ == "__main__":
     unittest.main()

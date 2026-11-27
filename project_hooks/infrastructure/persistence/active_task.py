@@ -9,6 +9,8 @@ import sqlite3
 import tempfile
 from pathlib import Path
 
+from .atomic_io import atomic_replace, safe_unlink
+
 
 ACTIVE_TASK_FORMAT = 3
 SUPPORTED_ACTIVE_TASK_FORMATS = (1, 2, 3)
@@ -39,12 +41,9 @@ def atomic_write_json(path: Path, value: dict) -> None:
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, path)
+        atomic_replace(temporary, path)
     finally:
-        try:
-            os.unlink(temporary)
-        except FileNotFoundError:
-            pass
+        safe_unlink(temporary, ignore_errors=True)
 
 
 def save_active_state(
@@ -87,7 +86,7 @@ def load_active_state(state_dir: Path) -> dict | None:
 
 
 def delete_active_state(state_dir: Path) -> None:
-    active_task_path(state_dir).unlink(missing_ok=True)
+    safe_unlink(active_task_path(state_dir), ignore_errors=False)
 
 
 def active_row_matches(database: Path, state_dir: Path) -> bool:

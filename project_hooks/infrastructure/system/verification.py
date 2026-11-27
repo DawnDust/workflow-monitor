@@ -42,12 +42,27 @@ def is_software_input(relative: str) -> bool:
 
 def software_input_files(root: Path) -> list[Path]:
     result: list[Path] = []
-    for directory, children, files in os.walk(root):
-        children[:] = [name for name in children if name not in EXCLUDED_PARTS | {".worktrees"}]
-        for file in files:
-            path = Path(directory) / file
-            if path.is_file() and is_software_input(path.relative_to(root).as_posix()):
-                result.append(path)
+    for rel in SOFTWARE_INPUT_FILES:
+        candidate = root / rel
+        if candidate.is_file():
+            result.append(candidate)
+    ignored = EXCLUDED_PARTS | {".worktrees"}
+    for prefix in SOFTWARE_INPUT_PREFIXES:
+        base_dir = root / prefix.rstrip("/")
+        if not base_dir.is_dir() or base_dir.is_symlink() or base_dir.is_junction():
+            continue
+        for directory, children, files in os.walk(base_dir, followlinks=False):
+            dir_path = Path(directory)
+            children[:] = [
+                name for name in children
+                if name not in ignored
+                and not (dir_path / name).is_symlink()
+                and not (dir_path / name).is_junction()
+            ]
+            for file in files:
+                path = dir_path / file
+                if not path.is_symlink() and path.is_file() and is_software_input(path.relative_to(root).as_posix()):
+                    result.append(path)
     return sorted(result, key=lambda item: item.relative_to(root).as_posix())
 
 
