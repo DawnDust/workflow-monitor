@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -804,6 +805,102 @@ class MultiWorktreeTests(unittest.TestCase):
             "never",
         )
         self.assertEqual(registry.task(resumed["task_id"])["status"], "active")
+
+    def test_concurrent_stable_start_fails_fast_with_conflict_and_no_hang(self):
+        migrate_project(self.root)
+        args = ["start", "--track", "stable", "--kind", "docs", "--scope", "concurrent stable",
+                "--acceptance", "done", "--git-commit", "never", "--compact"]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: invoke_workflow(self.root, args, timeout=20), range(2)))
+        succeeded = [r for r in results if r.returncode == 0]
+        failed = [r for r in results if r.returncode != 0]
+        self.assertEqual(len(succeeded), 1, results)
+        self.assertEqual(len(failed), 1, results)
+        payload = json.loads(failed[0].stderr)
+        self.assertIn(payload["code"], {"PH-C200", "PH-W100"})
+        self.assertEqual(payload["saved"], "not-started")
+        if payload["code"] == "PH-C200":
+            self.assertTrue(payload.get("blocking_task", {}).get("task_id"))
+
+    def test_concurrent_same_workflow_start_fails_fast_with_conflict(self):
+        migrate_project(self.root)
+        first = self.start("wf-race")
+        wt = Path(first["worktree"])
+        self.command(wt, "end", "--result", "completed", "--note", "done", "--attempt-state", "negative",
+                     "--evidence", "ev", "--conclusion", "neg")
+        args = ["start", "--workflow", first["workflow_id"], "--kind", "docs", "--scope", "second",
+                "--acceptance", "done", "--stage", "none", "--without-stage-reason", "test",
+                "--git-commit", "never", "--compact"]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: invoke_workflow(self.root, args, timeout=20), range(2)))
+        succeeded = [r for r in results if r.returncode == 0]
+        failed = [r for r in results if r.returncode != 0]
+        self.assertEqual(len(succeeded), 1, results)
+        self.assertEqual(len(failed), 1, results)
+        payload = json.loads(failed[0].stderr)
+        self.assertIn(payload["code"], {"PH-C200", "PH-W100"})
+        self.assertEqual(payload["saved"], "not-started")
+        if payload["code"] == "PH-C200":
+            self.assertTrue(payload.get("blocking_task", {}).get("task_id"))
+
+    def test_stable_start_under_held_local_lock_releases_reservation_cleanly(self):
+        registry = self.activate()
+        with mutation_lock(self.root / ".project_hooks", command="other-writer", timeout=1):
+            rejected = invoke_workflow(
+                self.root,
+                ["start", "--track", "stable", "--kind", "docs", "--scope", "locked",
+                 "--acceptance", "done", "--git-commit", "never", "--compact"],
+                timeout=15,
+            )
+        self.assertNotEqual(rejected.returncode, 0)
+        payload = json.loads(rejected.stderr)
+        self.assertEqual(payload["code"], "PH-W100")
+        self.assertEqual(payload["lock_owner"]["command"], "other-writer")
+        self.assertIsNone(registry.active(self.root))
+        self.assertEqual(registry.tasks(), [])
+
+    def test_occupied_stable_start_skips_shared_lock_wait_and_fails_immediately(self):
+        self.activate()
+        started = self.command(self.root, "start", "--track", "stable", "--kind", "docs",
+                               "--scope", "active stable", "--acceptance", "done", "--git-commit", "never")
+        shared_dir = repository_context(self.root).shared_dir
+        with mutation_lock(shared_dir, command="long-shared-op", timeout=1):
+            t0 = time.monotonic()
+            rejected = invoke_workflow(
+                self.root,
+                ["start", "--track", "stable", "--kind", "docs", "--scope", "second stable",
+                 "--acceptance", "done", "--git-commit", "never", "--compact"],
+                timeout=15,
+            )
+            elapsed = time.monotonic() - t0
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertLess(elapsed, 4.0)
+        payload = json.loads(rejected.stderr)
+        self.assertEqual(payload["code"], "PH-C200")
+        self.assertEqual(payload["blocking_task"]["task_id"], started["task_id"])
+        self.assertEqual(payload["saved"], "not-started")
+
+    def test_exploration_start_timeout_raises_registry_error_without_hanging(self):
+        from types import SimpleNamespace
+        from project_hooks.infrastructure.system import multi_worktree as mw
+
+        self.activate()
+        args = SimpleNamespace(
+            task_id=None, workflow=None, predecessor=None, track="experiment", topic="timeout-topic",
+            stage="none", without_stage_reason="test", new_stage=None, previous_stage=None,
+            kind="docs", scope="timeout", acceptance=["done"],
+        )
+        raw = ["start", "--track", "experiment", "--topic", "timeout-topic", "--kind", "docs",
+               "--scope", "timeout", "--acceptance", "done", "--stage", "none",
+               "--without-stage-reason", "test", "--git-commit", "never"]
+        with patch("project_hooks.infrastructure.system.multi_worktree.prepare_checkout"):
+            with patch(
+                "project_hooks.infrastructure.system.multi_worktree.invoke_workflow",
+                side_effect=subprocess.TimeoutExpired(cmd="workflow-monitor", timeout=120),
+            ):
+                with self.assertRaises(RegistryError) as ctx:
+                    mw.start(self.root, args, raw)
+                self.assertIn("超时", str(ctx.exception))
 
 
 if __name__ == "__main__":

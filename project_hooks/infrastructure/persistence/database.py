@@ -187,7 +187,7 @@ def integrity_check(connection: sqlite3.Connection) -> str:
 def latest_active_task_id(path: Path) -> str | None:
     if not path.is_file():
         return None
-    connection = sqlite3.connect(path)
+    connection = sqlite3.connect(path, timeout=5)
     try:
         row = connection.execute(
             "SELECT task_id FROM active_tasks ORDER BY started_at DESC LIMIT 1"

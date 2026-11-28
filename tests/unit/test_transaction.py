@@ -9,12 +9,14 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from project_hooks.infrastructure.git.worktrees import invoke_workflow
 from project_hooks.infrastructure.persistence.atomic_io import (
     atomic_replace,
     publish_exclusive_file,
     safe_unlink,
 )
-from project_hooks.infrastructure.persistence.transaction import _publish_lock, mutation_lock
+from project_hooks.infrastructure.persistence.store import event_lock
+from project_hooks.infrastructure.persistence.transaction import MutationLockError, _pid_alive, _publish_lock, mutation_lock
 from project_hooks.infrastructure.system.resource_layout import files_under
 from project_hooks.infrastructure.system.resource_reconciliation import reconcile_plan
 from project_hooks.infrastructure.system.verification import software_input_files
@@ -181,6 +183,69 @@ except MutationLockError as exc:
                        side_effect=AssertionError("should not scan repo without missing items")):
                 plan = reconcile_plan(root, [{"item_id": "d1", "path": "resources/data/real.csv", "status": "active"}])
             self.assertEqual(plan["items"], [])
+
+    def test_mutation_lock_enforces_deadline_with_repeated_stale_locks(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state_dir = Path(directory)
+            lock_path = state_dir / "mutation.lock"
+            stale_owner = {"pid": 999999, "command": "crashed", "status": "stale"}
+
+            def always_occupied(_path, _metadata):
+                lock_path.write_text('{"pid":999999,"command":"crashed"}\n', encoding="utf-8")
+                return False
+
+            with (
+                patch("project_hooks.infrastructure.persistence.transaction._publish_lock", side_effect=always_occupied),
+                patch("project_hooks.infrastructure.persistence.transaction.read_writer_lock", return_value=stale_owner),
+            ):
+                with self.assertRaises(MutationLockError):
+                    with mutation_lock(state_dir, command="test", timeout=0.05):
+                        pass
+
+    def test_pid_alive_distinguishes_current_and_missing_pid(self) -> None:
+        self.assertTrue(_pid_alive(os.getpid()))
+        self.assertFalse(_pid_alive(0))
+        self.assertFalse(_pid_alive(-1))
+        proc = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"], capture_output=True, text=True, check=True)
+        exited_pid = int(proc.stdout.strip())
+        self.assertFalse(_pid_alive(exited_pid))
+
+    def test_event_lock_reclaims_dead_pid_immediately_and_respects_deadline(self) -> None:
+        from project_hooks.core.errors import StoreError
+
+        with tempfile.TemporaryDirectory() as directory:
+            state_dir = Path(directory)
+            lock_path = state_dir / "maintenance.lock"
+            proc = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"], capture_output=True, text=True, check=True)
+            dead_pid = int(proc.stdout.strip())
+            lock_path.write_text(f"{dead_pid} 9999999999", encoding="utf-8")
+
+            with event_lock(state_dir, timeout=0.1):
+                self.assertTrue(lock_path.exists())
+            self.assertFalse(lock_path.exists())
+
+            lock_path.write_text(f"{os.getpid()} 9999999999", encoding="utf-8")
+            with self.assertRaises(StoreError):
+                with event_lock(state_dir, timeout=0.05):
+                    pass
+
+    def test_invoke_workflow_uses_devnull_stdin_and_enforces_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch(
+                "project_hooks.infrastructure.git.worktrees.workflow_command",
+                return_value=([sys.executable, "-c", "import time; time.sleep(2)"], os.environ.copy()),
+            ):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    invoke_workflow(root, ["version"], timeout=0.1)
+
+            with patch(
+                "project_hooks.infrastructure.git.worktrees.workflow_command",
+                return_value=([sys.executable, "-c", "import sys; print(len(sys.stdin.read()))"], os.environ.copy()),
+            ):
+                res = invoke_workflow(root, ["version"], timeout=5)
+                self.assertEqual(res.returncode, 0)
+                self.assertEqual(res.stdout.strip(), "0")
 
 
 if __name__ == "__main__":

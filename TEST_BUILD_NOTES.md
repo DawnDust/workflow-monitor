@@ -8,6 +8,7 @@
   - AI Tokens 与热路径提速：`AGENTS.md` ↔ Skills ↔ `maintenance/*.md` 去重升级至 Template 26；`brief`/`full`/`review list`/`status --all` 减噪；`dashboard_overview` 体积从 392.9 KB 降至 55.9 KB，`settings` 增加快路径（1.65 MB / 3.1s 降至 1.7 KB / ~116 ms）并懒加载原始事件；`version --compact` 与 `context --view brief` 跳过冗余 Git/全树扫描。
   - 只读 Dashboard 架构与 EXE 瘦身：精简 `core/actions.py` 与 `action_service.py`，清理前后端死 JS/CSS 与历史兼容命令/迁移分支（保留 `events.jsonl` 只追加重放、`.codex/` 回退、本地 `--from-exe` 升级与 GitHub Release 检查）；EXE 剔除 Tcl/Tk、`tzdata`、Win7/8 UCRT DLL 及未用标准库/废图（保留 `pycparser`、`libssl` 及 `pywebview` 所需 `win-arm64`/`win-x86` 运行时目录），单文件体积降至 ~11.39 MB；测试套路提速至 ~315s（77% 分支覆盖率）。
   - Windows 写路径稳定性修复：为原子文件替换、临时文件清理和独占锁发布补充 Windows `WinError 5/32/33` 短退避重试与无硬链回退；`snapshot()` 改为通过 `git ls-files` 尊重 `.gitignore` 并避免未提交新库挂起，同步剪枝 `software_input_files()`、`files_under()` 与 `reconcile_plan()` 扫描范围，并修复中断 `start` 后的 `task recover`/`task abandon` 死锁与异常。
+  - 同轨道并发 `start` 与锁等待加固：对同工作树/同轨道 `start` 在抢全局锁前快速判重并返回结构化 `PH-C200` / `PH-W100` 错误、在获取目标工作树写锁后再原子预留（并在写锁竞争失败时自动回滚 `starting` 预留）、为 `invoke_workflow` 与 Git 子进程禁用 stdin 继承并强制超时、修复 Windows `ctypes` PID 活性判定及过期锁循环的超时边界检查。
 - 工作流与搜索按页面独立加载，慢搜索不阻塞其他页面。搜索复用同一 Git 引用快照的合并证据，跳过无需判定合并的探索；历史分支读取告警短暂缓存并自动重试，手动刷新及资料、分支变化立即重新检查。
 
 - 新版按页面加载数据，概览首屏延后读取搜索、历史和完整健康检查。「工作区」集中显示状态和异常，「搜索」按工作区和分支查任务、回执、篇章及已登记资料。项目工作区收进 `.worktrees/` 并共享运行程序。同一探索可先后承接多次任务。

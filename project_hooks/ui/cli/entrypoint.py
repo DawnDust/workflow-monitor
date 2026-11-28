@@ -11,6 +11,8 @@ from ... import __version__
 from .commands import *
 from .parser import build_parser
 from .agent_output import brief_context, verification_view, markdown_view, compact_result
+from ...infrastructure.persistence.project_registry import registry_for
+from ...infrastructure.persistence.transaction import MutationLockError
 from ...infrastructure.system.diagnostics import create_failure_record
 from ...infrastructure.system.runtime import UPDATE_CHILD_ENV
 from ...infrastructure.system.updater import validate_project_event_schema
@@ -95,7 +97,15 @@ def main(argv: list[str] | None = None) -> int:
                     task_id=getattr(args, "task_id", None),
                     timeout=0.25,
                 )
-                pending_writer_context.__enter__()
+                try:
+                    pending_writer_context.__enter__()
+                except MutationLockError:
+                    reserved_inplace = getattr(args, "_reserved_inplace", None)
+                    if reserved_inplace:
+                        registry = registry_for(root)
+                        if registry:
+                            registry.release_unstarted_reservation(*reserved_inplace)
+                    raise
                 writer_context = pending_writer_context
                 before_events = set() if args.command == "init" else {e["event_id"] for e in load_events(journal_path())}
             elif args.command == "update" and not args.check:

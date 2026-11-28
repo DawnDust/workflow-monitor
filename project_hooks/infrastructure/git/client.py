@@ -8,7 +8,7 @@ from pathlib import Path
 
 def run(root: Path, args: list[str], *, env: dict | None = None, check: bool = True) -> subprocess.CompletedProcess:
     return subprocess.run(
-        ["git", *args], cwd=root, text=True, encoding="utf-8", errors="replace",
+        ["git", *args], cwd=root, stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
         capture_output=True, timeout=60, env=env, check=check,
     )
 
@@ -102,6 +102,7 @@ def visible_paths(root: Path) -> list[str] | None:
                 "-z",
             ],
             cwd=root,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=60,
             check=False,

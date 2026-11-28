@@ -79,7 +79,7 @@ def work_content_files(root: Path) -> list[Path]:
     """Return tracked and non-ignored untracked project content."""
     completed = subprocess.run(
         ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
-        cwd=root, capture_output=True, check=False,
+        cwd=root, stdin=subprocess.DEVNULL, capture_output=True, timeout=60, check=False,
     )
     if completed.returncode != 0:
         return []
@@ -106,8 +106,8 @@ def work_content_fingerprint(root: Path) -> str:
 
 def git_head(root: Path) -> str | None:
     completed = subprocess.run(
-        ["git", "rev-parse", "HEAD"], cwd=root, text=True, encoding="utf-8",
-        errors="replace", capture_output=True, check=False,
+        ["git", "rev-parse", "HEAD"], cwd=root, stdin=subprocess.DEVNULL, text=True, encoding="utf-8",
+        errors="replace", capture_output=True, timeout=60, check=False,
     )
     return completed.stdout.strip() if completed.returncode == 0 else None
 

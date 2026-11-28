@@ -94,7 +94,7 @@ def active_row_matches(database: Path, state_dir: Path) -> bool:
     if state is None:
         return True
     record = state["record"]
-    connection = sqlite3.connect(database)
+    connection = sqlite3.connect(database, timeout=5)
     try:
         rows = connection.execute(
             "SELECT task_id, started_at, branch, record_json, state_updated FROM active_tasks"
@@ -113,7 +113,7 @@ def restore_active_row(database: Path, state_dir: Path, *, force: bool = False) 
     if state is None:
         return False
     record = state["record"]
-    connection = sqlite3.connect(database)
+    connection = sqlite3.connect(database, timeout=5)
     try:
         with connection:
             rows = connection.execute("SELECT task_id FROM active_tasks").fetchall()

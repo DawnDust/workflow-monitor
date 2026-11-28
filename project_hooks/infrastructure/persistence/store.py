@@ -22,8 +22,8 @@ from ...core.events import (
 )
 from ..config_paths import read_project_config
 from .active_task import ActiveTaskError, active_row_matches, active_task_path, restore_active_row
-from .atomic_io import atomic_replace, safe_unlink
-from .transaction import mutation_lock
+from .atomic_io import atomic_replace, is_transient_windows_error, safe_unlink
+from .transaction import _pid_alive, mutation_lock
 from .project_registry import registry_for
 
 
@@ -56,34 +56,55 @@ def load_events(path: Path) -> list[dict]:
     return events
 
 
+def _event_lock_is_stale(lock: Path) -> bool:
+    try:
+        content = lock.read_text(encoding="ascii", errors="replace").strip()
+        pid_text = content.split(None, 1)[0] if content else ""
+        if pid_text.isdigit() and not _pid_alive(int(pid_text)):
+            return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        pass
+    try:
+        return time.time() - lock.stat().st_mtime > 60
+    except OSError:
+        return False
+
+
+def _try_acquire_event_lock(lock: Path) -> bool:
+    try:
+        descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        return False
+    except OSError as exc:
+        if is_transient_windows_error(exc) and lock.exists():
+            return False
+        raise
+    try:
+        os.write(descriptor, f"{os.getpid()} {time.time()}".encode("ascii"))
+    finally:
+        os.close(descriptor)
+    return True
+
+
 @contextmanager
 def event_lock(state_dir: Path, timeout: float = 10.0) -> Iterator[None]:
     state_dir.mkdir(parents=True, exist_ok=True)
     lock = state_dir / "maintenance.lock"
     deadline = time.monotonic() + timeout
-    while True:
-        try:
-            descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.write(descriptor, f"{os.getpid()} {time.time()}".encode("ascii"))
-            os.close(descriptor)
-            break
-        except FileExistsError:
-            try:
-                if time.time() - lock.stat().st_mtime > 60:
-                    lock.unlink()
-                    continue
-            except FileNotFoundError:
-                continue
-            if time.monotonic() >= deadline:
-                raise StoreError("维护数据正被另一个进程占用")
-            time.sleep(0.05)
+    while not _try_acquire_event_lock(lock):
+        if _event_lock_is_stale(lock):
+            safe_unlink(lock, ignore_errors=True)
+            if not lock.exists() and _try_acquire_event_lock(lock):
+                break
+        if time.monotonic() >= deadline:
+            raise StoreError("维护数据正被另一个进程占用")
+        time.sleep(0.05)
     try:
         yield
     finally:
-        try:
-            lock.unlink()
-        except FileNotFoundError:
-            pass
+        safe_unlink(lock, ignore_errors=True)
 
 
 def append_events(path: Path, state_dir: Path, additions: Iterable[dict]) -> list[dict]:

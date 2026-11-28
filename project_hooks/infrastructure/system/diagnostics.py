@@ -74,6 +74,11 @@ def classify_failure(exc: BaseException) -> tuple[str, str, str]:
             "busy", "PH-W100",
             "项目写入者仍持有锁；等待写入结束后重试。只有确认进程已退出且锁过期时才运行 task recover。",
         )
+    if getattr(exc, "blocking_task", None) or "同一工作树已有未结束任务" in str(exc):
+        return (
+            "conflict", "PH-C200",
+            "该轨道/工作树已有活动或启动中的任务；运行 `.\\workflow-monitor.exe status --all` 查看进度，不要并发重复 start。",
+        )
     message = str(exc).lower()
     name = type(exc).__name__.lower()
     if name == "updatecompatibilityerror":

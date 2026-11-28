@@ -26,6 +26,23 @@ CREATE TABLE IF NOT EXISTS workflows(
 """
 
 
+def _occupied_worktree_error(existing) -> RegistryError:
+    row = dict(existing)
+    task_id = row["task_id"]
+    branch = row["branch"]
+    status = row["status"]
+    error = RegistryError(
+        f"同一工作树已有未结束任务：{task_id}（分支={branch}，状态={status}）；"
+        "请等待当前任务完成，或运行 status --all / task recover 查看后再试"
+    )
+    error.blocking_task = {
+        key: row.get(key)
+        for key in ("task_id", "branch", "status", "workflow_id")
+        if row.get(key) is not None
+    }
+    return error
+
+
 class RegistryError(RuntimeError):
     pass
 
@@ -184,8 +201,16 @@ class ProjectRegistry:
 
     def active(self, root: Path):
         identity = repository_context(root).worktree_id
+        return self.active_for_worktree(identity)
+
+    def active_for_worktree(self, worktree_id: str) -> dict | None:
+        if not worktree_id:
+            return None
         with self.read() as connection:
-            rows = connection.execute("SELECT * FROM tasks WHERE worktree_id=? AND status IN ('starting','active','paused','blocked','finishing')", (identity,)).fetchall()
+            rows = connection.execute(
+                "SELECT * FROM tasks WHERE worktree_id=? AND status IN ('starting','active','paused','blocked','finishing') LIMIT 1",
+                (worktree_id,),
+            ).fetchall()
         return dict(rows[0]) if rows else None
 
     @property
@@ -271,9 +296,6 @@ class ProjectRegistry:
             task_id = requested_id or f"{day}-{index:03d}"
             if connection.execute("SELECT 1 FROM used_ids WHERE task_id=?", (task_id,)).fetchone():
                 raise RegistryError("任务 ID 已使用: " + task_id)
-            if not requested_id:
-                connection.execute("INSERT INTO counters VALUES (?,?) ON CONFLICT(day) DO UPDATE SET value=excluded.value", (day, index))
-            connection.execute("INSERT INTO used_ids VALUES (?)", (task_id,))
             branch = "main" if track == "stable" else f"{track}/{task_id}-{topic}"
             directory = primary / ".worktrees" if managed else primary.parent / (primary.name + ".worktrees")
             path = primary if track == "stable" else directory / f"{task_id}-{topic}"
@@ -281,7 +303,16 @@ class ProjectRegistry:
             if workflow:
                 branch, path = workflow["branch"], Path(workflow["path"])
                 identity = workflow["worktree_id"] or "reserved:" + workflow_id
-            else:
+            existing = connection.execute(
+                "SELECT * FROM tasks WHERE worktree_id=? AND status IN ('starting','active','paused','blocked','finishing') LIMIT 1",
+                (identity,),
+            ).fetchone()
+            if existing:
+                raise _occupied_worktree_error(existing)
+            if not requested_id:
+                connection.execute("INSERT INTO counters VALUES (?,?) ON CONFLICT(day) DO UPDATE SET value=excluded.value", (day, index))
+            connection.execute("INSERT INTO used_ids VALUES (?)", (task_id,))
+            if not workflow:
                 workflow_id = "main" if track == "stable" else task_id
                 connection.execute(
                     """INSERT OR IGNORE INTO workflows
@@ -297,8 +328,39 @@ class ProjectRegistry:
                        VALUES (?,?,?,?,?,?,?,?,?,?)""",
                     (task_id, identity, str(path), branch, "starting", timestamp, timestamp, "{}", reservation_id, workflow_id))
             except sqlite3.IntegrityError as exc:
+                existing = connection.execute(
+                    "SELECT * FROM tasks WHERE worktree_id=? AND status IN ('starting','active','paused','blocked','finishing') LIMIT 1",
+                    (identity,),
+                ).fetchone()
+                if existing:
+                    raise _occupied_worktree_error(existing) from exc
                 raise RegistryError("同一工作树已有未结束任务") from exc
         return self.task(task_id)
+
+    def release_unstarted_reservation(self, task_id: str, reservation_id: str) -> bool:
+        with self.transaction() as connection:
+            row = connection.execute(
+                "SELECT status, revision, token FROM tasks WHERE task_id=?",
+                (task_id,),
+            ).fetchone()
+            if (
+                not row
+                or row["status"] != "starting"
+                or row["revision"] != 0
+                or row["token"] != reservation_id
+            ):
+                return False
+            has_audit = connection.execute(
+                "SELECT 1 FROM audit WHERE json_extract(event_json,'$.task_id')=? LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            if has_audit:
+                return False
+            connection.execute(
+                "DELETE FROM tasks WHERE task_id=? AND status='starting' AND revision=0 AND token IS ?",
+                (task_id, reservation_id),
+            )
+            return True
 
     def bind(self, root: Path, task_id: str, reservation_id: str):
         context = repository_context(root)

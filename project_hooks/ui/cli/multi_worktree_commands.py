@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 from ...core.events import new_event
-from ...infrastructure.git.worktrees import invoke_workflow, repository_context
+from ...infrastructure.git.worktrees import repository_context
 from ...infrastructure.persistence.project_registry import registry_for, RegistryError
 from ...infrastructure.persistence.store import sync_registry_events
 from ...infrastructure.system import multi_worktree as service
@@ -147,15 +147,12 @@ def dispatch(runtime, args):
                 sync_registry_events(registry)
             return True, {"task_id": task_id, "state": "abandoned", "pending_events": len(registry.pending())}
         if path.resolve() != root.resolve():
-            forwarded = ["task", args.task_command]
-            if getattr(args, "reason", None):
-                forwarded.extend(["--reason", args.reason])
-            if getattr(args, "skip_auto_commit", False):
-                forwarded.append("--skip-auto-commit")
-            child = invoke_workflow(path, forwarded)
-            if child.returncode:
-                raise RegistryError(child.stderr)
-            return True, json.loads(child.stdout)
+            return True, service.forward_task_command(
+                path,
+                args.task_command,
+                reason=getattr(args, "reason", None),
+                skip_auto_commit=bool(getattr(args, "skip_auto_commit", False)),
+            )
         if args.task_command == "recover":
             return True, runtime.task_recover(args)
         return True, runtime.task_abandon(args)

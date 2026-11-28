@@ -21,7 +21,7 @@ from ..git.worktrees import invoke_workflow, list_worktrees, repository_context
 from ..persistence.active_task import load_active_state, atomic_write_json
 from ..persistence.project_registry import OCCUPIED, REGISTRY_SCHEMA, ProjectRegistry, RegistryError, registry_for, now, legacy_active_rows
 from ..persistence.store import load_events, append_events, sync_registry_events
-from ..persistence.transaction import mutation_lock, _pid_alive
+from ..persistence.transaction import MutationLockError, mutation_lock, read_writer_lock, _pid_alive
 
 
 RESERVATION_ENV = "WORKFLOW_MONITOR_RESERVATION"
@@ -254,6 +254,61 @@ def assert_write_allowed(root, *, allow_pending=False):
             raise RegistryError("本工作树有待处置迁移冲突: " + canonical_json(item))
 
 
+def _raise_occupied_worktree(existing: dict) -> None:
+    task_id = existing["task_id"]
+    branch = existing["branch"]
+    status = existing["status"]
+    error = RegistryError(
+        f"同一工作树已有未结束任务：{task_id}（分支={branch}，状态={status}）；"
+        "请等待当前任务完成，或运行 status --all / task recover 查看后再试"
+    )
+    error.blocking_task = {
+        key: existing.get(key)
+        for key in ("task_id", "branch", "status", "workflow_id")
+        if existing.get(key) is not None
+    }
+    raise error
+
+
+def _assert_target_not_busy(target_path: Path) -> None:
+    if not target_path.is_dir() or not has_project_config(target_path):
+        return
+    writer = read_writer_lock(target_path / settings(target_path).get("state_dir", ".project_hooks"))
+    if writer and writer.get("status") == "active" and int(writer.get("pid") or 0) != os.getpid():
+        raise MutationLockError(
+            f"目标工作树正被另一个写命令占用：PID={writer.get('pid')} command={writer.get('command')} "
+            f"task={writer.get('task_id') or 'none'} acquired={writer.get('acquired_at')}；请在持锁写入结束后重试。",
+            owner=writer,
+        )
+
+
+def _reserve_and_prepare(
+    registry: ProjectRegistry,
+    root: Path,
+    args,
+    raw_args,
+    *,
+    day: str,
+    track: str,
+    workflow: dict | None,
+    base: str | None,
+    predecessor: str | None,
+) -> tuple[dict, list[str]]:
+    task = registry.reserve(
+        root, day, track=track, topic=args.topic,
+        workflow_id=workflow["workflow_id"] if workflow else None,
+        requested_id=args.task_id, base_commit=base, predecessor_id=predecessor,
+    )
+    explicit_id = args.task_id
+    args.task_id = task["task_id"]
+    forwarded = strip_project_argument(raw_args)
+    index = forwarded.index("start")
+    if not explicit_id:
+        forwarded.insert(index + 1, task["task_id"])
+    registry.prepare(task["task_id"], forwarded, base)
+    return task, forwarded
+
+
 def start(root, args, raw_args):
     registry = registry_for(root)
     selected = getattr(args, "workflow", None)
@@ -297,9 +352,27 @@ def start(root, args, raw_args):
         directory = primary / ".worktrees"
         if directory.resolve().parent != primary.resolve() or directory.is_symlink() or directory.is_junction():
             raise RegistryError("工作区管理目录被重定向: " + str(directory))
+    target_identity = (
+        (workflow["worktree_id"] or ("reserved:" + workflow["workflow_id"]))
+        if workflow
+        else (identity if track == "stable" else None)
+    )
+    target_path = Path(workflow["path"]) if workflow else (primary if track == "stable" else None)
+    if target_identity:
+        existing = registry.active_for_worktree(target_identity)
+        if existing:
+            _raise_occupied_worktree(existing)
+    if target_path is not None:
+        _assert_target_not_busy(target_path)
     config = settings(root)
     day = datetime.now(resolve_timezone(config.get("timezone", "Asia/Shanghai"))).strftime("%Y%m%d")
-    with mutation_lock(repository_context(root).shared_dir, command="worktree.create", timeout=30):
+    shared_lock_timeout = 5.0 if target_identity else 30.0
+    needs_prepare = False
+    with mutation_lock(repository_context(root).shared_dir, command="worktree.create", timeout=shared_lock_timeout):
+        if target_identity:
+            existing = registry.active_for_worktree(target_identity)
+            if existing:
+                _raise_occupied_worktree(existing)
         target = Path(workflow["path"]) if workflow else root
         if workflow and not owns_checkout(root, workflow):
             raise RegistryError("工作区不可用或分支身份不符，请先恢复")
@@ -309,32 +382,45 @@ def start(root, args, raw_args):
             if not base:
                 raise RegistryError("首次探索前需要先建立 main 基线提交")
             validate_exploration_start(target, args, base, working_tree=bool(workflow))
-        task = registry.reserve(root, day, track=track, topic=args.topic,
-                                workflow_id=workflow["workflow_id"] if workflow else None,
-                                requested_id=args.task_id, base_commit=base, predecessor_id=predecessor)
-        explicit_id = args.task_id
-        args.task_id = task["task_id"]
-        forwarded = strip_project_argument(raw_args)
-        index = forwarded.index("start")
-        if not explicit_id:
-            forwarded.insert(index + 1, task["task_id"])
-        registry.prepare(task["task_id"], forwarded, base)
-        if Path(task["path"]).resolve() == root.resolve():
-            registry.bind(root, task["task_id"], task["token"])
-            return None
-        target = Path(task["path"])
-        if not workflow:
-            occupied = next((t for t in list_worktrees(root) if t["branch"] == task["branch"]), None)
-            if occupied:
-                raise RegistryError("分支已在工作树检出: " + occupied["path"])
-            refs = ["refs/heads/", "refs/remotes/origin/"]
-            if target.exists() or any(git.run(root, ["show-ref", "--verify", "--quiet", prefix + task["branch"]],
-                                              check=False).returncode == 0 for prefix in refs):
-                raise RegistryError("目标目录或分支已占用。预留任务：" + task["task_id"])
-            target.parent.mkdir(parents=True, exist_ok=True)
-            git.run(root, ["worktree", "add", "-b", task["branch"], str(target), base])
-            prepare_checkout(target)
-    child = invoke_workflow(target, forwarded, extra_env={RESERVATION_ENV: task["token"]})
+        if target_path is not None and target_path.is_dir() and has_project_config(target_path):
+            target_state_dir = target_path / settings(target_path).get("state_dir", ".project_hooks")
+            with mutation_lock(target_state_dir, command="start.preflight", timeout=0.25):
+                task, forwarded = _reserve_and_prepare(
+                    registry, root, args, raw_args,
+                    day=day, track=track, workflow=workflow, base=base, predecessor=predecessor,
+                )
+                if Path(task["path"]).resolve() == root.resolve():
+                    registry.bind(root, task["task_id"], task["token"])
+                    args._reserved_inplace = (task["task_id"], task["token"])
+                    return None
+                target = Path(task["path"])
+        else:
+            task, forwarded = _reserve_and_prepare(
+                registry, root, args, raw_args,
+                day=day, track=track, workflow=workflow, base=base, predecessor=predecessor,
+            )
+            if Path(task["path"]).resolve() == root.resolve():
+                registry.bind(root, task["task_id"], task["token"])
+                args._reserved_inplace = (task["task_id"], task["token"])
+                return None
+            target = Path(task["path"])
+            if not workflow:
+                occupied = next((t for t in list_worktrees(root) if t["branch"] == task["branch"]), None)
+                if occupied:
+                    raise RegistryError("分支已在工作树检出: " + occupied["path"])
+                refs = ["refs/heads/", "refs/remotes/origin/"]
+                if target.exists() or any(git.run(root, ["show-ref", "--verify", "--quiet", prefix + task["branch"]],
+                                                  check=False).returncode == 0 for prefix in refs):
+                    raise RegistryError("目标目录或分支已占用。预留任务：" + task["task_id"])
+                target.parent.mkdir(parents=True, exist_ok=True)
+                git.run(root, ["worktree", "add", "-b", task["branch"], str(target), base])
+                needs_prepare = True
+    if needs_prepare:
+        prepare_checkout(target)
+    try:
+        child = invoke_workflow(target, forwarded, extra_env={RESERVATION_ENV: task["token"]})
+    except subprocess.TimeoutExpired as exc:
+        raise RegistryError("目标 start 执行超时，已保留任务以便核实或 task recover") from exc
     if child.returncode:
         raise RegistryError("目标 start 中断，保留任务以便恢复: " + child.stderr)
     output = json.loads(child.stdout)
@@ -355,7 +441,10 @@ def prepare_checkout(target):
     target_config["multi_worktree"] = {"minimum_event_schema": 6}
     target_config["maintenance_store"]["schema_version"] = 6
     atomic_write_json(resolve_config_path(target), target_config)
-    installed = invoke_workflow(target, ["install"])
+    try:
+        installed = invoke_workflow(target, ["install"])
+    except subprocess.TimeoutExpired as exc:
+        raise RegistryError("目标安装超时，保留任务以便恢复") from exc
     if installed.returncode:
         raise RegistryError("目标安装中断，保留任务以便恢复: " + installed.stderr)
 
@@ -414,10 +503,35 @@ def recover_start(root, task):
             raise RegistryError("目标路径的仓库或分支不匹配")
         if task["branch"] != "main":
             prepare_checkout(path)
-    result = invoke_workflow(path, state["request_args"], extra_env={RESERVATION_ENV: task["token"]})
+    try:
+        result = invoke_workflow(path, state["request_args"], extra_env={RESERVATION_ENV: task["token"]})
+    except subprocess.TimeoutExpired as exc:
+        raise RegistryError("目标恢复启动超时，请核实后重试 task recover") from exc
     if result.returncode:
         raise RegistryError(result.stderr)
     return {**json.loads(result.stdout), "worktree": str(path), "recovered": True}
+
+
+def forward_task_command(
+    path: Path,
+    task_command: str,
+    *,
+    reason: str | None = None,
+    skip_auto_commit: bool = False,
+) -> dict:
+    """Forward a task recover/abandon command to another worktree with timeout bounds."""
+    forwarded = ["task", task_command]
+    if reason:
+        forwarded.extend(["--reason", reason])
+    if skip_auto_commit:
+        forwarded.append("--skip-auto-commit")
+    try:
+        child = invoke_workflow(path, forwarded)
+    except subprocess.TimeoutExpired as exc:
+        raise RegistryError("目标工作树子命令执行超时，请核实该工作树状态后重试") from exc
+    if child.returncode:
+        raise RegistryError(child.stderr)
+    return json.loads(child.stdout)
 
 
 def change_lifecycle(root, task_id, status, *, reason, evidence=None, next_steps=None):
