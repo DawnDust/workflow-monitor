@@ -1,39 +1,39 @@
 {
   "format": 1,
-  "application_version": "2.1.0",
+  "application_version": "3.0.0",
   "build_identity": {
-    "build_id": "294c55dfa1cc35c4",
-    "source_commit": "c88f804533fc55d74a69026863395e330ba6d4c0",
-    "build_input_fingerprint": "2a2f7576c737d2b0bae61cb243696c21752162f4c352afd0c328788fe41045b3",
-    "source_tree": "2a2f7576c737d2b0bae61cb243696c21752162f4c352afd0c328788fe41045b3",
+    "build_id": "437e5c02a88f3b42",
+    "source_commit": "fe7b25807d40b7ace7c95b886c21869757daf61e",
+    "build_input_fingerprint": "3590c055760b65cd49eb6389f8fb87de126d504192a856b629bc8aba31aa2871",
+    "source_tree": "3590c055760b65cd49eb6389f8fb87de126d504192a856b629bc8aba31aa2871",
     "source_tree_algorithm": "build-input-content-v3",
-    "built_at": "2026-11-24T04:11:07+00:00",
+    "built_at": "2026-12-03T08:41:21+00:00",
     "dirty": false,
     "mode": "frozen",
     "channel": "test",
-    "test_notes_sha256": "c2f13fffa2432c94151300791f9f0e80e56895a8ddf3e91fd29ae73db095040f"
+    "test_notes_sha256": "7dccc565243df7b743181f820022e07ec37291f8071a46855f0705483f22fa2c"
   },
-  "template_version": 21,
+  "template_version": 26,
   "managed_files": {
     ".githooks/pre-commit": {
       "hash": "8af91d4fc439a2efb3797bbd138f1a185039dda73ee4369feed97fb30b1be5f1",
       "customized": false
     },
     "maintenance/README.md": {
-      "hash": "00335b98834d5d12e4e416502467cb31c5f11cd70a576aa4a5d711ced191bb37",
-      "customized": true
+      "hash": "b771860efbdfdf832d3167ee38b1007762c33bf1606085b2850385f5d9324b2f",
+      "customized": false
     },
     "maintenance/CORE.md": {
-      "hash": "9962fd28b66f8750f9a708c07a6e4b40ad5cf1ea25f5cc70488002a591efe88a",
-      "customized": true
+      "hash": "637c628c49e81d24fe06eae2adf55cbb7b10e054bd721c12488761d165f51767",
+      "customized": false
     },
     "maintenance/AUTOMATION.md": {
-      "hash": "c89cccced12e7641b7d8e896fc6f563664e80b0113eca73a417748e9d1bc6ec1",
-      "customized": true
+      "hash": "c73e9ca46e50986425ba210e073011df3f9fa37b45529cab1a7677cf4b0201d0",
+      "customized": false
     },
     "maintenance/RESEARCH.md": {
-      "hash": "c88907131cba2aa885ee1655fbdec088894d29c93b2c849a5f8193f44e3bc6ec",
-      "customized": true
+      "hash": "475f74b6c2367948b7f455c89af4dbb4ec0206e8bb7557de0fdc2e3102cd0bc8",
+      "customized": false
     },
     "maintenance/PHYSICS_RESEARCH_ROADMAP.md": {
       "hash": "eebd7b4c1f05891153e2e5434d653a067e7de6affa64235a71d75664401d1122",
@@ -44,31 +44,35 @@
       "customized": false
     },
     "maintenance/OPERATIONS.md": {
-      "hash": "e4ed8e72b14448b3841c6770bcbb56fff8fff121bdde321bc80963a07d110e01",
-      "customized": true
+      "hash": "bd61ba29100d3dd29594eadd2f50f463acc1a135f3b7ed65942ed48fe4397350",
+      "customized": false
     },
     ".agents/plugins/workflow-monitor/plugin.json": {
       "hash": "0fbf1ac29142fffbe27277abdcfa674346d93a5320989dbe9222d66049fc921a",
       "customized": false
     },
     ".agents/plugins/workflow-monitor/hooks.json": {
-      "hash": "a4cb65ca564da4917119269cf82ad8d59b3cb0e0083180d825b1019cf15035f5",
+      "hash": "d8f423d60f6d64f30649b0e6e316640a226edc5bd28f7bf275476f757ddef1bf",
+      "customized": false
+    },
+    ".agents/plugins/workflow-monitor/hooks/session-start.ps1": {
+      "hash": "17381dd9299381e00671cc9307b59ba07b2738aa88d0d44fcf05cdb747908777",
       "customized": false
     },
     ".agents/plugins/workflow-monitor/hooks/pre-tool-guard.ps1": {
-      "hash": "52472208b911051dc97b96144d93a54342cb4a765e7b9841acaddec324548a5e",
+      "hash": "2f25878a6deeb72a5f5678bb968b71202f41348a363a08add171fd91f597c3b9",
       "customized": false
     },
     ".agents/plugins/workflow-monitor/skills/workflow-lifecycle/SKILL.md": {
-      "hash": "71259cd6b66fd2e3f3b2d61f4e32fca883c9e19900b92ad3ae885c8e6a9d15c4",
+      "hash": "687edd396befe82e07b630cdc9da8056aa239cfedde24b1cb6cfab8ca5dd9f77",
       "customized": false
     },
     ".agents/plugins/workflow-monitor/skills/research-catalog/SKILL.md": {
-      "hash": "0ed298fc4dacf9aa313546e1276befa5830d25e78090e6ae865059c37a7af077",
+      "hash": "c2443c3cee99eee0b29781dd91bc36401dc213bc6e62f2c66758bf29c5e3ad74",
       "customized": false
     },
     ".agents/plugins/workflow-monitor/skills/multi-worktree-review/SKILL.md": {
-      "hash": "b635ea2f4d443dfc7066a2add5349ca0a3c7c640c44de898bf78bf94444fab43",
+      "hash": "c9e20e0aed416f1c711f109aa8f6ac4a02e469140b0933b23fcb5eac4de6d971",
       "customized": false
     },
     "resources/source/.gitkeep": {
@@ -112,8 +116,8 @@
       "customized": false
     },
     "AGENTS.md:block": {
-      "hash": "18890d8a0fdc443b0ff58868a4b276466049ea713b1ebebbad0a672cc62f8426",
-      "customized": true
+      "hash": "966b5039dbca0e6776a31c733cee2609db492a5c1ffa943a3fc5b759642acb8c",
+      "customized": false
     },
     ".gitignore:block": {
       "hash": "52378ec379daa434b2aea5eff868587d6b05cd14792b06598c42737d039b76d7",
