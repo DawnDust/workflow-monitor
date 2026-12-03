@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -16,12 +17,27 @@ from project_hooks.ui.cli.errors import WorkflowError
 
 
 class PrivacyTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.seed_temp = tempfile.TemporaryDirectory()
+        cls.seed_root = Path(cls.seed_temp.name) / "seed"
+        cls.seed_root.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main", str(cls.seed_root)], check=True)
+        subprocess.run(["git", "-C", str(cls.seed_root), "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", str(cls.seed_root), "config", "user.email", "test@example.invalid"], check=True)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.seed_temp.cleanup()
+
+    def _clone_seed(self, directory: str) -> Path:
+        root = Path(directory) / "repo"
+        shutil.copytree(self.seed_root, root)
+        return root
+
     def test_sanitize_events_preserves_baseline_and_event_identity(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            subprocess.run(["git", "init", "-q", "-b", "main", str(root)], check=True)
-            subprocess.run(["git", "-C", str(root), "config", "user.name", "Test"], check=True)
-            subprocess.run(["git", "-C", str(root), "config", "user.email", "test@example.invalid"], check=True)
+            root = self._clone_seed(directory)
             (root / ".codex").mkdir()
             (root / ".codex/project-maintenance-workflow.json").write_text(
                 '{"timezone":"Asia/Shanghai","maintenance_store":{"journal":"maintenance/events.jsonl"},'
@@ -69,10 +85,7 @@ class PrivacyTests(unittest.TestCase):
 
     def test_sanitize_events_is_noop_when_delta_is_already_clean(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            subprocess.run(["git", "init", "-q", "-b", "main", str(root)], check=True)
-            subprocess.run(["git", "-C", str(root), "config", "user.name", "Test"], check=True)
-            subprocess.run(["git", "-C", str(root), "config", "user.email", "test@example.invalid"], check=True)
+            root = self._clone_seed(directory)
             (root / ".codex").mkdir()
             (root / ".codex/project-maintenance-workflow.json").write_text(
                 '{"timezone":"Asia/Shanghai","maintenance_store":{"journal":"maintenance/events.jsonl"},'
@@ -157,10 +170,7 @@ class PrivacyTests(unittest.TestCase):
 
     def test_staged_privacy_reports_unicode_paths_and_added_line_numbers(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            subprocess.run(["git", "init", "-q", str(root)], check=True)
-            subprocess.run(["git", "-C", str(root), "config", "user.name", "Test"], check=True)
-            subprocess.run(["git", "-C", str(root), "config", "user.email", "test@example.invalid"], check=True)
+            root = self._clone_seed(directory)
             markdown = root / "文档 含空格.md"
             data = root / "数据.json"
             markdown.write_text("# 理论\n", encoding="utf-8")
@@ -201,10 +211,7 @@ class PrivacyTests(unittest.TestCase):
 
     def test_staged_privacy_keeps_rename_destination_as_the_findings_path(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            subprocess.run(["git", "init", "-q", str(root)], check=True)
-            subprocess.run(["git", "-C", str(root), "config", "user.name", "Test"], check=True)
-            subprocess.run(["git", "-C", str(root), "config", "user.email", "test@example.invalid"], check=True)
+            root = self._clone_seed(directory)
             old = root / "old.md"
             old.write_text("baseline\n", encoding="utf-8")
             subprocess.run(["git", "-C", str(root), "add", "."], check=True)
@@ -225,10 +232,7 @@ class PrivacyTests(unittest.TestCase):
 
     def test_staged_privacy_detects_multiline_json_credentials_on_added_value_line(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            subprocess.run(["git", "init", "-q", str(root)], check=True)
-            subprocess.run(["git", "-C", str(root), "config", "user.name", "Test"], check=True)
-            subprocess.run(["git", "-C", str(root), "config", "user.email", "test@example.invalid"], check=True)
+            root = self._clone_seed(directory)
             data = root / "secret settings.json"
             data.write_text('{\n  "api_key":\n  "safe"\n}\n', encoding="utf-8")
             subprocess.run(["git", "-C", str(root), "add", "."], check=True)
@@ -263,10 +267,7 @@ class PrivacyTests(unittest.TestCase):
 
     def test_precommit_checks_added_lines_not_existing_history(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            subprocess.run(["git", "init", "-q", str(root)], check=True)
-            subprocess.run(["git", "-C", str(root), "config", "user.name", "Test"], check=True)
-            subprocess.run(["git", "-C", str(root), "config", "user.email", "test@example.invalid"], check=True)
+            root = self._clone_seed(directory)
             journal = root / "events.jsonl"
             private_path = "C:" + chr(92).join(("", "Users", "name", "private.txt"))
             private_email = "me" + "@" + "qq.com"

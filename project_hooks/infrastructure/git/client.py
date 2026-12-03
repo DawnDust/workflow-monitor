@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import os
 import subprocess
 from pathlib import Path
 
 
 def run(root: Path, args: list[str], *, env: dict | None = None, check: bool = True) -> subprocess.CompletedProcess:
     return subprocess.run(
-        ["git", *args], cwd=root, text=True, encoding="utf-8", errors="replace",
+        ["git", *args], cwd=root, stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
         capture_output=True, timeout=60, env=env, check=check,
     )
 
@@ -88,6 +87,38 @@ def is_repository(root: Path) -> bool:
         return False
 
 
+def visible_paths(root: Path) -> list[str] | None:
+    """Return tracked and non-ignored untracked relative paths using POSIX separators."""
+    try:
+        completed = subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.quotepath=false",
+                "ls-files",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "-z",
+            ],
+            cwd=root,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=60,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    paths: set[str] = set()
+    for raw in completed.stdout.split(b"\0"):
+        if not raw:
+            continue
+        paths.add(raw.decode("utf-8", errors="surrogateescape").replace("\\", "/"))
+    return sorted(paths)
+
+
 def dirty_paths(root: Path) -> list[str]:
     if not is_repository(root):
         return []
@@ -109,11 +140,9 @@ def dirty_paths(root: Path) -> list[str]:
 
 
 def current_branch(root: Path) -> str | None:
-    if not is_repository(root):
+    try:
+        result = run(root, ["symbolic-ref", "--quiet", "--short", "HEAD"], check=False)
+    except (OSError, subprocess.SubprocessError):
         return None
-    result = run(root, ["symbolic-ref", "--quiet", "--short", "HEAD"], check=False)
-    return result.stdout.strip() if result.returncode == 0 and result.stdout.strip() else None
-
-
-def process_environment() -> dict:
-    return os.environ.copy()
+    branch = result.stdout.strip()
+    return branch if result.returncode == 0 and branch else None

@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import re
+import struct
 import unittest
 from pathlib import Path
 
 import yaml
-from PIL import Image
 from project_hooks import __version__
 
 
@@ -64,16 +64,22 @@ class PublicReleaseSurfaceTests(unittest.TestCase):
             content = (ROOT / "docs/assets" / name).read_bytes()
             self.assertTrue(content.startswith(b"\x89PNG\r\n\x1a\n"), name)
             self.assertGreater(len(content), 30_000, name)
-        for name in ("workflow-monitor-mark.svg", "workflow-monitor-wordmark.svg"):
+        for name in ("workflow-monitor-mark.svg",):
             content = (ROOT / "docs/assets" / name).read_text(encoding="utf-8")
             self.assertIn("<svg", content)
             self.assertIn("#0B8F87", content)
         self.assertTrue((ROOT / "docs/assets/workflow-monitor-favicon.png").is_file())
-        with Image.open(ROOT / "project_hooks/ui/windows/assets/workflow_monitor_icon.ico") as icon:
-            self.assertEqual(
-                icon.info["sizes"],
-                {(16, 16), (20, 20), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)},
-            )
+        ico_bytes = (ROOT / "project_hooks/ui/windows/assets/workflow_monitor_icon.ico").read_bytes()
+        reserved, kind, count = struct.unpack_from("<HHH", ico_bytes, 0)
+        self.assertEqual((reserved, kind), (0, 1))
+        sizes = {
+            (ico_bytes[6 + idx * 16] or 256, ico_bytes[6 + idx * 16 + 1] or 256)
+            for idx in range(count)
+        }
+        self.assertEqual(
+            sizes,
+            {(16, 16), (20, 20), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)},
+        )
 
     def test_mkdocs_and_github_yaml_are_valid(self) -> None:
         config = yaml.safe_load((ROOT / "mkdocs.yml").read_text(encoding="utf-8"))

@@ -3,7 +3,7 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "if exist ..\\..\\..\\workflow-monitor.exe (..\\..\\..\\workflow-monitor.exe agent-hook) else if exist ..\\..\\..\\..\\..\\workflow-monitor.exe (..\\..\\..\\..\\..\\workflow-monitor.exe agent-hook) else (echo {})",
+        "command": "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File hooks\\session-start.ps1",
         "timeout": 30
       }
     ]

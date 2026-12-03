@@ -86,10 +86,67 @@ class AgentOutputTests(unittest.TestCase):
         self.assertEqual(result["verification"][0]["tests"], 103)
         self.assertNotIn("evidence", result)
 
+    def test_brief_context_suppresses_non_hard_reviews_and_surfaces_hard_issues(self):
+        source = context_fixture()
+        source["review_summary"] = {
+            "status": "review_suggested",
+            "pending_count": 2,
+            "hard_issue_count": 0,
+            "deferred_count": 0,
+        }
+        quiet_brief = brief_context(source)
+        self.assertNotIn("reviews", quiet_brief)
+
+        source["review_summary"] = {
+            "status": "action_required",
+            "pending_count": 1,
+            "hard_issue_count": 1,
+            "deferred_count": 0,
+        }
+        alert_brief = brief_context(source)
+        self.assertEqual(alert_brief["reviews"], source["review_summary"])
+
     def test_representative_context_size_budget(self):
         for active in (False, True):
             with self.subTest(active=active):
                 source = context_fixture(active)
                 brief = brief_context(source)
-                self.assertLessEqual(len(markdown_view(brief, view="brief")), len(markdown_context(source)) * .4)
+                self.assertLessEqual(len(markdown_view(brief, view="brief")), len(markdown_context(source)) * .45)
                 self.assertLessEqual(len(json.dumps(brief, ensure_ascii=False)), len(json.dumps(source, ensure_ascii=False)) * .2)
+
+    def test_phase4_brief_and_compact_trimming(self):
+        idle = context_fixture(False)
+        idle["git_state"].update(ahead=0, behind=0)
+        brief = brief_context(idle)
+        self.assertNotIn("schema_version", brief["contract"])
+        self.assertNotIn("ahead", brief["git"])
+        self.assertNotIn("behind", brief["git"])
+        self.assertNotIn("gate", brief)
+
+        compact = compact_result({"task_id": "t-1", "result": "success", "warnings": [], "blocker": None, "next": ["run"]})
+        self.assertEqual(compact, {"task_id": "t-1", "result": "success", "next": ["run"]})
+
+    def test_phase7_brief_and_full_markdown_slimming(self):
+        source = context_fixture(True)
+        source["state"]["blocker"] = "无"
+        source["overview_state"]["blocker"] = "无"
+        source["current_stage"]["blocker"] = "无。"
+        source["git_state"].update(relation="ahead", ahead=2, behind=0)
+        brief = brief_context(source)
+        self.assertNotIn("blocker", brief["task"])
+        self.assertNotIn("blocker", brief["stage"])
+        self.assertEqual(brief["git"]["ahead"], 2)
+        self.assertNotIn("behind", brief["git"])
+        rendered = markdown_view(brief, view="brief")
+        self.assertNotIn("规范入口=", rendered)
+
+        idle = context_fixture(False)
+        idle["recent_handoffs"][0]["occurred_at"] = "2026-11-26 21:00:00（Asia/Shanghai）"
+        idle_brief = brief_context(idle)
+        self.assertEqual(idle_brief["last_completed"]["occurred_at"], "2026-11-26 21:00:00")
+        self.assertNotIn("Asia/Shanghai", markdown_view(idle_brief, view="brief"))
+
+        full_md = markdown_context(source)
+        self.assertNotIn("## 当前工作目标", full_md)
+        self.assertNotIn("## 研究注意事项", full_md)
+        self.assertIn("## 带来源的投影状态", full_md)

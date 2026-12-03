@@ -22,10 +22,6 @@ export function paginate(records, requestedPage, pageSize) {
   return {page, pages, total: records.length, items: records.slice((page - 1) * pageSize, page * pageSize)};
 }
 
-export function sectionRevision(value) {
-  return JSON.stringify(value ?? null);
-}
-
 export const DISPOSITIONS = {
   catalog_active:["有效","Available"], catalog_missing:["文件缺失","Missing file"],
   archived:["已归档","Archived"], active:["进行中","In progress"],
@@ -48,12 +44,6 @@ export function dispositionCode(record) {
   if (record.status_code) return record.status_code;
   if (record.status === "archived" || record.status === "已归档") return "archived";
   return Object.keys(DISPOSITIONS).find(code => DISPOSITIONS[code].includes(record.status)) || "unspecified";
-}
-
-export function dispositionOptions(records, kind) {
-  const typed = kind === "all" ? records : records.filter(x => x.kind === kind);
-  const codes = new Set(typed.map(dispositionCode));
-  return ["unarchived", "all", "archived", ...Object.keys(DISPOSITIONS).filter(x => x !== "archived" && codes.has(x))];
 }
 
 export function archiveStatusCode(record) {
@@ -82,23 +72,123 @@ export function mergeStatusOptions(records, kind) {
   return statusOptions(records, kind, mergeStatusCode, ["all"]);
 }
 
-export function searchRecords(records, {kind="all", archive="unarchived", merge="all", query="", scopeSelected=false} = {}) {
+export function searchRecords(records, {kind="catalog", archive="unarchived", merge="all", query=""} = {}) {
   const archiveOptions = archiveStatusOptions(records, kind);
   const mergeOptions = mergeStatusOptions(records, kind);
   if (!archiveOptions.includes(archive)) archive = "unarchived";
+  if (kind !== "exploration" && kind !== "all") merge = "all";
   if (!mergeOptions.includes(merge)) merge = "all";
   const statusRows = records.filter(record => {
     const archiveCode = archiveStatusCode(record), mergeCode = mergeStatusCode(record);
     return (archive === "all" || (archive === "unarchived" ? archiveCode !== "archived" : archiveCode === archive))
       && (merge === "all" || mergeCode === merge);
   });
-  const searchable = statusRows.map(record => ({...record,search_status_text:[
+  const searchable = statusRows.map(record => ({...record, search_status_text: [
     ...(ARCHIVE_STATUSES[archiveStatusCode(record)] || []),
     ...(MERGE_STATUSES[mergeStatusCode(record)] || []),
     ...(DISPOSITIONS[dispositionCode(record)] || []),
   ].join(" ")}));
   const scoped = filterRecords(searchable, query, ["title","summary","search_text","branch","kind_label","status","status_code","archive_status","merge_status","search_status_text"]);
   const typed = kind === "all" ? scoped : scoped.filter(x => x.kind === kind);
-  const hasCriteria = scopeSelected || Boolean(query) || kind !== "all" || archive !== "unarchived" || merge !== "all";
-  return {archive, merge, archiveOptions, mergeOptions, scoped, hasCriteria, items:hasCriteria ? typed : []};
+  return {archive, merge, archiveOptions, mergeOptions, scoped, hasCriteria: true, items: typed};
+}
+
+function resourceEntryKey(entry) {
+  return entry?.path || entry?.item_id || entry?.name || "";
+}
+
+function isMissingResourceEntry(entry) {
+  return entry?.exists === false || entry?.status === "missing";
+}
+
+function isUnregisteredResourceFile(entry) {
+  // Optional spark files remain unregistered by design (OPTIONAL_CATALOG_KINDS = {"spark"}).
+  return entry?.entry_type !== "directory"
+    && entry?.registration === "unregistered"
+    && entry?.kind !== "spark"
+    && !isMissingResourceEntry(entry);
+}
+
+function isUnregisteredResourceFolder(folder) {
+  return folder?.registration === "unregistered";
+}
+
+function isResourceIssueEntry(entry) {
+  if (!entry) return false;
+  if (entry.entry_type === "directory") {
+    return isUnregisteredResourceFolder(entry)
+      || (entry.registration === "bundle" && isMissingResourceEntry(entry));
+  }
+  return isMissingResourceEntry(entry) || isUnregisteredResourceFile(entry);
+}
+
+export function collectResourceIssues(index) {
+  const unregisteredFiles = [];
+  const missingFiles = [];
+  const unregisteredFolders = [];
+  const seenFiles = new Set();
+  const seenFolders = new Set();
+
+  for (const folder of index?.folders || []) {
+    if (!folder) continue;
+    const key = folder.path || folder.folder_id || folder.name;
+    if (!key || seenFolders.has(key)) continue;
+    seenFolders.add(key);
+    if (isUnregisteredResourceFolder(folder)) unregisteredFolders.push(folder);
+  }
+
+  for (const group of Object.values(index?.entries || {})) {
+    for (const entry of group || []) {
+      if (!entry) continue;
+      if (entry.entry_type === "directory" && entry.registration !== "bundle") continue;
+      const key = resourceEntryKey(entry);
+      if (!key || seenFiles.has(key)) continue;
+      seenFiles.add(key);
+      if (isMissingResourceEntry(entry)) missingFiles.push(entry);
+      else if (isUnregisteredResourceFile(entry)) unregisteredFiles.push(entry);
+    }
+  }
+
+  return {
+    unregisteredFiles,
+    missingFiles,
+    unregisteredFolders,
+    total: unregisteredFiles.length + missingFiles.length + unregisteredFolders.length,
+  };
+}
+
+export function filterResourceEntries(index, {query="", issuesOnly=false} = {}) {
+  const needle = String(query || "").trim().toLocaleLowerCase();
+  const seen = new Set();
+  const flat = [];
+
+  for (const group of Object.values(index?.entries || {})) {
+    for (const entry of group || []) {
+      if (!entry) continue;
+      const key = resourceEntryKey(entry);
+      const dedupKey = `${entry.entry_type === "directory" ? "dir" : "file"}:${key}`;
+      if (!key || seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
+      flat.push(entry);
+    }
+  }
+
+  for (const folder of index?.folders || []) {
+    if (!folder || folder.path === "resources") continue;
+    const dedupKey = `dir:${folder.path}`;
+    if (!folder.path || seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+    flat.push({...folder, entry_type: "directory", name: folder.name || folder.label});
+  }
+
+  const fields = ["name", "title", "path", "tags", "summary", "kind_label", "description"];
+  return flat.filter(entry => {
+    if (issuesOnly && !isResourceIssueEntry(entry)) return false;
+    if (!needle) return true;
+    return fields.some(field => {
+      const value = entry?.[field];
+      if (Array.isArray(value)) return value.join(" ").toLocaleLowerCase().includes(needle);
+      return text(value, "").toLocaleLowerCase().includes(needle);
+    });
+  });
 }

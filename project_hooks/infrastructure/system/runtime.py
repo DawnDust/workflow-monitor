@@ -12,6 +12,7 @@ import tempfile
 from pathlib import Path
 
 from ... import EXECUTABLE_NAME, __version__
+from ..persistence.atomic_io import atomic_replace, safe_unlink
 
 
 ACTIVE_ENV = "PROJECT_HOOKS_EXE_ACTIVE"
@@ -78,10 +79,9 @@ def write_pointer(version: str, project_root: Path, executable: Path, *, build_i
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(name, pointer)
+        atomic_replace(name, pointer)
     finally:
-        if os.path.exists(name):
-            os.unlink(name)
+        safe_unlink(name, ignore_errors=True)
 
 
 def selected_executable(project_root: Path) -> Path | None:
@@ -162,7 +162,7 @@ def shared_entrypoint(root: Path) -> Path:
         os.close(descriptor)
         try:
             shutil.copy2(sys.executable, temporary)
-            os.replace(temporary, launcher)
+            atomic_replace(temporary, launcher)
         finally:
-            Path(temporary).unlink(missing_ok=True)
+            safe_unlink(temporary, ignore_errors=True)
     return launcher

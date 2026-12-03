@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from urllib.parse import unquote
 from dataclasses import dataclass
@@ -44,11 +45,6 @@ OPTIONAL_CATALOG_KINDS = {"spark"}
 
 RESOURCE_BY_KIND = {item.kind: item for item in RESOURCE_DIRECTORIES}
 RESOURCE_BY_PATH = {item.relative_path.casefold(): item for item in RESOURCE_DIRECTORIES}
-LEGACY_BY_PATH = {
-    item.legacy_name.casefold(): item
-    for item in RESOURCE_DIRECTORIES
-    if item.legacy_name is not None
-}
 RESOURCE_KINDS = tuple(item.kind for item in RESOURCE_DIRECTORIES)
 RESOURCE_KIND_LABELS = {item.kind: item.label for item in RESOURCE_DIRECTORIES}
 RESOURCE_KIND_LABELS["simulation"] = "分析与程序（旧版）"
@@ -98,12 +94,6 @@ def resource_for_path(relative: str | Path) -> ResourceDirectory | None:
     return None
 
 
-def legacy_resource_for_path(relative: str | Path) -> ResourceDirectory | None:
-    value = Path(relative).as_posix().strip("/").casefold()
-    first = value.split("/", 1)[0]
-    return LEGACY_BY_PATH.get(first)
-
-
 def is_indexable_resource_file(path: Path, *, base: Path) -> bool:
     try:
         relative = path.relative_to(base)
@@ -123,19 +113,36 @@ def files_under(root: Path, relative_directory: str) -> list[Path]:
         return []
     result: list[Path] = []
     project_root = root.resolve()
-    for path in directory.rglob("*"):
-        if not path.is_file() or not is_indexable_resource_file(path, base=directory):
-            continue
-        try:
-            if is_legacy_program_resource(path.relative_to(root)):
+    for current, names, filenames in os.walk(directory, followlinks=False):
+        base = Path(current)
+        kept: list[str] = []
+        for name in names:
+            if name.casefold() in IGNORED_DIRECTORY_NAMES:
                 continue
-        except ValueError:
-            pass
-        try:
-            path.resolve().relative_to(project_root)
-        except ValueError:
-            continue
-        result.append(path)
+            child = base / name
+            if child.is_symlink() or child.is_junction():
+                continue
+            try:
+                if is_legacy_program_resource(child.relative_to(root)):
+                    continue
+            except ValueError:
+                pass
+            kept.append(name)
+        names[:] = kept
+        for filename in filenames:
+            path = base / filename
+            if path.is_symlink() or not path.is_file() or not is_indexable_resource_file(path, base=directory):
+                continue
+            try:
+                if is_legacy_program_resource(path.relative_to(root)):
+                    continue
+            except ValueError:
+                pass
+            try:
+                path.resolve().relative_to(project_root)
+            except ValueError:
+                continue
+            result.append(path)
     return sorted(result, key=lambda value: value.as_posix().casefold())
 
 
@@ -328,10 +335,6 @@ def catalog_consistency_issues(root: Path, items: list[dict], folders: list[dict
             stat = path.stat()
             add("RESOURCE_UNINDEXED", f"标准资源目录存在未索引文件: {relative}；请运行 catalog scan", relative,
                 evidence={"size": stat.st_size, "mtime_ns": stat.st_mtime_ns})
-    for legacy_name in LEGACY_BY_PATH:
-        for path in files_under(root, legacy_name):
-            relative = path.relative_to(root).as_posix()
-            add("LEGACY_RESOURCE_LAYOUT", f"发现旧版根目录资料: {relative}；请运行 catalog migrate-layout --dry-run", relative)
     maintenance = root / "maintenance"
     for document in maintenance.rglob("*.md") if maintenance.is_dir() else []:
         for target in re.findall(r"\[[^\]]*\]\(([^)]+)\)", document.read_text(encoding="utf-8")):

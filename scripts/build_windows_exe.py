@@ -85,6 +85,28 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _filter_webview_arch_binaries(spec_path: Path) -> None:
+    text = spec_path.read_text(encoding="utf-8")
+    marker = "exe = EXE("
+    if marker not in text or "_DROP_TAGS" in text:
+        return
+    filter_block = (
+        "_DROP_TAGS = (\n"
+        "    'python.runtime.xml', 'pywebview-android.jar', 'webbrowserinterop.x86.dll',\n"
+        ")\n"
+        "def _keep_bundle_item(item):\n"
+        "    dest = item[0].lower()\n"
+        "    src = str(item[1]).lower()\n"
+        "    name = dest.replace('\\\\', '/').rsplit('/', 1)[-1]\n"
+        "    if name == 'ucrtbase.dll' or name.startswith('api-ms-win-'):\n"
+        "        return False\n"
+        "    return not any(tag in dest or tag in src for tag in _DROP_TAGS)\n"
+        "a.binaries = [item for item in a.binaries if _keep_bundle_item(item)]\n"
+        "a.datas = [item for item in a.datas if _keep_bundle_item(item)]\n"
+    )
+    spec_path.write_text(text.replace(marker, filter_block + marker, 1), encoding="utf-8")
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     root = ROOT
@@ -97,17 +119,32 @@ def main(argv: list[str] | None = None) -> int:
     physics_roadmap = root / "maintenance" / "PHYSICS_RESEARCH_ROADMAP.md"
     understanding_guide = root / "maintenance" / "RESEARCH_UNDERSTANDING_GUIDE.md"
     notes_data = ["--add-data", f"{root / 'build' / 'test-build-notes.json'}{os.pathsep}."] if args.channel == "test" else []
-    PyInstaller.__main__.run([
-        str(root / "project_hooks" / "windows_entry.py"),
+    excludes = [
+        "PyQt5", "PyQt6", "PySide2", "PySide6", "qtpy",
+        "webview.platforms.qt", "webview.platforms.gtk", "webview.platforms.cef",
+        "webview.platforms.cocoa", "webview.platforms.android",
+        # pywebview's generic server hook collects TLS/template helpers even
+        # though this build loads a file:// application with ssl=False.
+        "cryptography", "bcrypt", "jinja2",
+        "tkinter", "_tkinter", "tzdata", "setuptools", "pkg_resources", "packaging",
+        "asyncio", "pydoc", "pydoc_data", "unittest", "xmlrpc", "pyreadline3",
+        "win32api", "win32evtlog", "win32con", "winerror", "_decimal", "_lzma", "_bz2",
+        "decimal", "_pydecimal", "xml", "pyexpat", "_elementtree",
+        "tarfile", "statistics", "ftplib",
+    ]
+    exclude_args: list[str] = []
+    for mod in excludes:
+        exclude_args.extend(["--exclude-module", mod])
+    workpath = root / "build" / "pyinstaller"
+    workpath.mkdir(parents=True, exist_ok=True)
+    from PyInstaller.utils.cliutils import makespec as makespec_cli
+    spec_argv = [
         "--name", "workflow-monitor",
         "--onefile",
         "--console",
         "--hide-console", "hide-early",
-        "--clean",
-        "--noconfirm",
-        "--distpath", str(root / "dist"),
-        "--workpath", str(root / "build" / "pyinstaller"),
-        "--specpath", str(root / "build" / "pyinstaller"),
+        "--python-option", "O",
+        "--specpath", str(workpath),
         "--paths", str(root),
         "--icon", str(icon_ico),
         "--version-file", str(version_info),
@@ -120,21 +157,18 @@ def main(argv: list[str] | None = None) -> int:
         "--hidden-import", "webview",
         "--hidden-import", "webview.platforms.edgechromium",
         "--hidden-import", "clr",
-        "--exclude-module", "PyQt5",
-        "--exclude-module", "PyQt6",
-        "--exclude-module", "PySide2",
-        "--exclude-module", "PySide6",
-        "--exclude-module", "qtpy",
-        "--exclude-module", "webview.platforms.qt",
-        "--exclude-module", "webview.platforms.gtk",
-        "--exclude-module", "webview.platforms.cef",
-        "--exclude-module", "webview.platforms.cocoa",
-        "--exclude-module", "webview.platforms.android",
-        # pywebview's generic server hook collects TLS/template helpers even
-        # though this build loads a file:// application with ssl=False.
-        "--exclude-module", "cryptography",
-        "--exclude-module", "bcrypt",
-        "--exclude-module", "jinja2",
+        *exclude_args,
+        str(root / "project_hooks" / "windows_entry.py"),
+    ]
+    spec_opts = makespec_cli.generate_parser().parse_args(spec_argv)
+    spec_path = Path(PyInstaller.__main__.run_makespec(spec_opts.scriptname, **vars(spec_opts)))
+    _filter_webview_arch_binaries(spec_path)
+    PyInstaller.__main__.run([
+        "--clean",
+        "--noconfirm",
+        "--distpath", str(root / "dist"),
+        "--workpath", str(workpath),
+        str(spec_path),
     ])
     executable = root / "dist" / EXECUTABLE_NAME
     if not executable.is_file():

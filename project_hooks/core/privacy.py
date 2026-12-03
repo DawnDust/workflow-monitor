@@ -117,7 +117,7 @@ def sensitive_categories(
         categories.add("credential")
     if _PRIVATE_KEY.search(value):
         categories.add("private_key")
-    if _TOKEN.search(value.replace(_TEST_TOKEN, "")):
+    if _TOKEN.search(value):
         categories.add("token")
     return categories
 

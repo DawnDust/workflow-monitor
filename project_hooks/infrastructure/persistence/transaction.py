@@ -13,6 +13,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
+from .atomic_io import publish_exclusive_file, safe_unlink
+
 
 class MutationLockError(RuntimeError):
     def __init__(self, message: str, *, owner: dict | None = None, retry_after_seconds: int = 1):
@@ -44,16 +46,23 @@ def _pid_alive(pid: int) -> bool:
     if os.name == "nt":
         try:
             import ctypes
+            from ctypes import wintypes
 
             query_limited_information = 0x1000
             still_active = 259
-            kernel32 = ctypes.windll.kernel32
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
             handle = kernel32.OpenProcess(query_limited_information, False, pid)
             if not handle:
                 # Access denied means the process exists but cannot be inspected.
-                return kernel32.GetLastError() == 5
+                return ctypes.get_last_error() == 5
             try:
-                exit_code = ctypes.c_ulong()
+                exit_code = wintypes.DWORD()
                 if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
                     return True
                 return exit_code.value == still_active
@@ -86,23 +95,16 @@ def read_writer_lock(state_dir: Path) -> dict | None:
 
 def _publish_lock(path: Path, metadata: dict) -> bool:
     path.parent.mkdir(parents=True, exist_ok=True)
+    encoded = (json.dumps(metadata, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
     descriptor, temporary = tempfile.mkstemp(prefix="mutation-", suffix=".lock", dir=path.parent)
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
-            json.dump(metadata, handle, ensure_ascii=False, sort_keys=True)
-            handle.write("\n")
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(encoded)
             handle.flush()
             os.fsync(handle.fileno())
-        try:
-            os.link(temporary, path)
-            return True
-        except FileExistsError:
-            return False
+        return publish_exclusive_file(temporary, path, fallback_bytes=encoded)
     finally:
-        try:
-            os.unlink(temporary)
-        except FileNotFoundError:
-            pass
+        safe_unlink(temporary, ignore_errors=True)
 
 
 @contextmanager
@@ -142,13 +144,9 @@ def mutation_lock(
     while not _publish_lock(path, metadata):
         owner = read_writer_lock(state_dir)
         if owner and owner.get("status") == "stale" and owner.get("pid"):
-            try:
-                path.unlink()
-                continue
-            except FileNotFoundError:
-                continue
-            except OSError:
-                pass
+            safe_unlink(path, ignore_errors=True)
+            if not path.exists() and _publish_lock(path, metadata):
+                break
         if time.monotonic() >= deadline:
             detail = "无法读取持有者" if not owner else (
                 f"PID={owner.get('pid')} command={owner.get('command')} "
@@ -167,7 +165,7 @@ def mutation_lock(
         try:
             current = json.loads(path.read_text(encoding="utf-8"))
             if current.get("token") == token:
-                path.unlink()
+                safe_unlink(path, ignore_errors=True)
         except (FileNotFoundError, OSError, ValueError):
             pass
 

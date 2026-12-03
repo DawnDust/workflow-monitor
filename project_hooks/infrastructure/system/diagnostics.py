@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Callable
 from urllib.parse import urlencode
 
+from ..persistence.atomic_io import atomic_replace, safe_unlink
 from ..persistence.store import event_lock
 
 
@@ -72,6 +73,11 @@ def classify_failure(exc: BaseException) -> tuple[str, str, str]:
         return (
             "busy", "PH-W100",
             "项目写入者仍持有锁；等待写入结束后重试。只有确认进程已退出且锁过期时才运行 task recover。",
+        )
+    if getattr(exc, "blocking_task", None) or "同一工作树已有未结束任务" in str(exc):
+        return (
+            "conflict", "PH-C200",
+            "该轨道/工作树已有活动或启动中的任务；运行 `.\\workflow-monitor.exe status --all` 查看进度，不要并发重复 start。",
         )
     message = str(exc).lower()
     name = type(exc).__name__.lower()
@@ -145,10 +151,9 @@ def _atomic_jsonl(path: Path, records: list[dict]) -> None:
                 handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(name, path)
+        atomic_replace(name, path)
     finally:
-        if os.path.exists(name):
-            os.unlink(name)
+        safe_unlink(name, ignore_errors=True)
 
 
 def append_ledger(project_root: Path, record: dict) -> None:
@@ -175,12 +180,12 @@ def _rotate_if_needed(path: Path, incoming_size: int) -> None:
     if not should_rotate:
         return
     oldest = path.with_name(f"events.{HISTORY_FILES}.jsonl")
-    oldest.unlink(missing_ok=True)
+    safe_unlink(oldest, ignore_errors=True)
     for index in range(HISTORY_FILES - 1, 0, -1):
         source = path.with_name(f"events.{index}.jsonl")
         if source.exists():
-            source.replace(path.with_name(f"events.{index + 1}.jsonl"))
-    path.replace(path.with_name("events.1.jsonl"))
+            atomic_replace(source, path.with_name(f"events.{index + 1}.jsonl"))
+    atomic_replace(path, path.with_name("events.1.jsonl"))
 
 
 def append_record(project_root: Path, record: dict) -> None:

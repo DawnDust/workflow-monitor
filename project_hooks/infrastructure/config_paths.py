@@ -6,9 +6,6 @@ import json
 from pathlib import Path
 
 
-PRIMARY_CONFIG_DIR = Path(".workflow-monitor")
-LEGACY_CONFIG_DIR = Path(".codex")
-
 PRIMARY_CONFIG_PATH = Path(".workflow-monitor/workflow.json")
 LEGACY_CONFIG_PATH = Path(".codex/project-maintenance-workflow.json")
 

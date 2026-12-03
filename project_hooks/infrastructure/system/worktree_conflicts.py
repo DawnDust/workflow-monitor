@@ -24,7 +24,7 @@ def task_changes(task, row, pending_events=()):
     record = json.loads(row["state_json"]).get("record", {})
     baseline = record.get("baseline", {})
     base_commit = record.get("git", {}).get("base_head")
-    names = set(baseline)
+    names = {name for name in baseline if not (root / name).is_file()}
     if base_commit:
         result = git.run(root, ["diff", "--name-only", "-z", base_commit], check=False)
         if result.returncode:
@@ -129,7 +129,14 @@ def detect_conflicts(registry, tasks):
         workflow = workflows.get(workflow_id)
         if workflow and workflow["status"] != "open":
             continue
-        task = dict(group[-1], workflow_tasks=[item["task_id"] for item in group])
+        group = sorted(group, key=lambda item: (item.get("started_at") or "", item["task_id"]))
+        if workflow_id == "main" and not any(item.get("status") in OCCUPIED for item in group):
+            continue
+        task = dict(
+            group[-1],
+            issues=list(group[-1].get("issues") or []),
+            workflow_tasks=[item["task_id"] for item in group],
+        )
         # Completed branches remain relevant until their worktree is removed.
         if not Path(task["worktree"]).is_dir():
             continue
@@ -156,7 +163,7 @@ def detect_conflicts(registry, tasks):
         potential = any(source["version"].get("declared_write") or source["version"].get("read_dependency") for source in sources)
         hashes = {source["version"].get("content_hash", source["version"].get("hash")) for source in sources}
         identical = len(hashes) == 1 and not potential
-        conflict_id = digest([key, sorted(source["task_id"] for source in sources)])[:24]
+        conflict_id = digest([key, sorted(source.get("workflow_id") or source["task_id"] for source in sources)])[:24]
         fingerprint = digest(sources)
         resolution = registry.resolution(conflict_id)
         research = key.startswith(("stage:", "catalog:"))

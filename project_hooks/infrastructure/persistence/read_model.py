@@ -16,10 +16,10 @@ from ..config_paths import read_project_config
 from ..git import client as git_client
 from ..system.finish_preflight import assemble_finish_preflight
 from ..system.resource_layout import (
-    resource_directory_snapshot, catalog_consistency_issues, is_legacy_program_resource,
+    catalog_consistency_issues, is_legacy_program_resource,
 )
 from ..system.folder_index import folder_index
-from .store import SCHEMA_VERSION, ensure_database, journal_hash, rows, canonical_json
+from .store import SCHEMA_VERSION, ensure_database_with_status, rows, canonical_json
 from ..system.verification import changed_paths_from_baseline
 from .project_registry import registry_for
 
@@ -175,6 +175,22 @@ def is_publication_step(value: object) -> bool:
     return "发布" in text and any(token in text for token in (*artifact_tokens, "全部"))
 
 
+def extract_integrity_signals(reviews: list[dict] | None) -> list[dict]:
+    issues = []
+    for review in reviews or []:
+        if "integrity_issue" not in (review.get("reason_codes") or []):
+            continue
+        reasons = list(review.get("issues") or review.get("reasons") or [])
+        issues.append({
+            "kind": "integrity",
+            "title": review.get("title") or review.get("path") or review.get("object") or "",
+            "reasons": reasons,
+            "target": "resources",
+            "object": review.get("object"),
+        })
+    return issues
+
+
 class MaintenanceReadModel:
     def __init__(self, database: Path, journal: Path, branch_provider: Callable[[], str], repo: Path | None = None):
         self.database_path = database
@@ -189,8 +205,8 @@ class MaintenanceReadModel:
             raise ReadModelError(f"读取 Git 发布状态失败: {detail or '未知 Git 错误'}")
         return completed.stdout
 
-    def git_state(self, default_branch: str = "main") -> dict:
-        branch = self.branch_provider()
+    def git_state(self, default_branch: str = "main", *, branch: str | None = None) -> dict:
+        branch = branch or self.branch_provider()
         upstream_ref = f"origin/{default_branch}"
         result = {
             "branch": branch,
@@ -371,31 +387,37 @@ class MaintenanceReadModel:
     def attempts_across_branches(self) -> list[dict]:
         return self._branch_attempts()
 
-    def _connection(self) -> tuple[sqlite3.Connection, bool]:
-        rebuilt = not self.database_path.exists()
-        if not rebuilt:
-            probe = None
-            try:
-                probe = sqlite3.connect(self.database_path, timeout=2)
-                stored = probe.execute("SELECT value FROM meta WHERE key='journal_hash'").fetchone()
-                integrity = probe.execute("PRAGMA quick_check").fetchone()
-                version = probe.execute("PRAGMA user_version").fetchone()[0]
-                rebuilt = (
-                    version != SCHEMA_VERSION
-                    or not stored
-                    or stored[0] != journal_hash(self.journal_path)
-                    or not integrity
-                    or integrity[0] != "ok"
-                )
-            except sqlite3.DatabaseError:
-                rebuilt = True
-            finally:
-                if probe is not None:
-                    probe.close()
+    def _open(self, *, check_integrity: bool = True) -> tuple[sqlite3.Connection, bool, str, str]:
         try:
-            return ensure_database(self.database_path, self.journal_path), rebuilt
+            return ensure_database_with_status(
+                self.database_path, self.journal_path, check_integrity=check_integrity,
+            )
         except (OSError, sqlite3.DatabaseError, RuntimeError) as exc:
             raise ReadModelError(str(exc)) from exc
+
+    def _connection(self) -> tuple[sqlite3.Connection, bool]:
+        connection, rebuilt, _, _ = self._open(check_integrity=True)
+        return connection, rebuilt
+
+    def recorded_validated_attempts(self) -> tuple[set[str], set[str]]:
+        connection, _, _, _ = self._open(check_integrity=False)
+        try:
+            attempt_ids: set[str] = set()
+            branches: set[str] = set()
+            for row in connection.execute(
+                "SELECT branch, payload_json FROM events WHERE event_type='exploration.recorded'"
+            ).fetchall():
+                payload = json.loads(row["payload_json"])
+                if payload.get("result") != "validated":
+                    continue
+                if payload.get("attempt_id"):
+                    attempt_ids.add(payload["attempt_id"])
+                branch = payload.get("branch") or row["branch"]
+                if branch:
+                    branches.add(branch)
+            return attempt_ids, branches
+        finally:
+            connection.close()
 
     @staticmethod
     def _decode_attempt(connection: sqlite3.Connection, row: sqlite3.Row) -> dict:
@@ -421,7 +443,14 @@ class MaintenanceReadModel:
         ).fetchall()
         return [cls._decode_attempt(connection, row) for row in attempt_rows]
 
-    def _context(self, connection: sqlite3.Connection, branch: str, *, overview=False) -> dict:
+    def _context(
+        self,
+        connection: sqlite3.Connection,
+        branch: str,
+        *,
+        overview: bool = False,
+        include_branch_attempts: bool = True,
+    ) -> dict:
         from ...core.stage_versions import conflicting_stages
         legacy_state = connection.execute("SELECT * FROM project_state WHERE branch=?", (branch,)).fetchone()
         state_branch = branch
@@ -567,7 +596,7 @@ class MaintenanceReadModel:
             )]
             attempts.append(item)
         by_branch = {item["branch"]: item for item in attempts}
-        for item in ([] if overview else self._branch_attempts()):
+        for item in ([] if (overview or not include_branch_attempts) else self._branch_attempts()):
             current = by_branch.get(item["branch"])
             if current is None or item.get("updated_at", "") > current.get("updated_at", ""):
                 by_branch[item["branch"]] = item
@@ -576,10 +605,6 @@ class MaintenanceReadModel:
             reverse=True,
         )
         current_stage = next((item for item in stages if item["status"] == "active"), None)
-        latest_stage_review = connection.execute(
-            "SELECT * FROM stage_reviews ORDER BY occurred_at DESC, event_id DESC LIMIT 1"
-        ).fetchone()
-        stage_review_data = dict(latest_stage_review) if latest_stage_review else None
         root = self.database_path.parent.parent
         legacy = dict(legacy_state) if legacy_state else {}
         if legacy:
@@ -776,7 +801,7 @@ class MaintenanceReadModel:
             "finish_preflight": preflight,
             "checkpoint_status": checkpoint_status if active else "not-applicable",
             "required_actions": (preflight or {}).get("required_actions", []),
-            "git_state": {} if overview else self.git_state(),
+            "git_state": {} if overview else self.git_state(branch=branch),
             "recent_handoffs": handoffs,
             "active_task": active_data,
             "project_profile": profile,
@@ -784,34 +809,47 @@ class MaintenanceReadModel:
             "stage_versions": getattr(self, "_stage_variants", []),
             "stage_version_conflicts": conflicting_stages(getattr(self, "_stage_variants", [])),
             "latest_stage": stages[0] if stages else None,
-            "stage_review_status": stage_review_data,
             "stage_freshness_warning": None,
             "stages": stages,
             "attempts": attempts,
             "active_attempts": [item for item in attempts if item["state"] == "active"],
         }
 
-    def context(self, branch: str | None = None) -> dict:
+    def context(
+        self,
+        branch: str | None = None,
+        *,
+        include_publication: bool = True,
+        include_branch_attempts: bool = True,
+        include_reviews: bool = True,
+    ) -> dict:
         branch = branch or self.branch_provider()
         connection, _ = self._connection()
         try:
-            context = self._context(connection, branch)
-            try:
-                publication = self._publication_projection(connection)
-                task_details = self._task_details(connection, publication)
-            except (OSError, ReadModelError, subprocess.SubprocessError):
-                task_details = {}
-            context = self._apply_overview_state(context, task_details)
-            catalog_items = [decode_item(item) for item in rows(
-                connection, "SELECT * FROM catalog_items ORDER BY updated_at DESC, item_id",
-            )]
-            catalog_relations = rows(
-                connection, "SELECT * FROM catalog_relations ORDER BY updated_at DESC, relation_id",
+            context = self._context(
+                connection, branch, include_branch_attempts=include_branch_attempts,
             )
-            attention_items = [item for item in catalog_items
-                               if not is_legacy_program_resource(item.get("path") or "")]
-            context["research_attention"] = research_attention(context, attention_items, catalog_relations)
-            self._review_context(connection, context, catalog_items, catalog_relations)
+            task_details = {}
+            if include_publication:
+                try:
+                    publication = self._publication_projection(connection)
+                    task_details = self._task_details(connection, publication)
+                except (OSError, ReadModelError, subprocess.SubprocessError):
+                    task_details = {}
+            context = self._apply_overview_state(context, task_details)
+            if include_reviews:
+                catalog_items = [decode_item(item) for item in rows(
+                    connection, "SELECT * FROM catalog_items ORDER BY updated_at DESC, item_id",
+                )]
+                catalog_relations = rows(
+                    connection, "SELECT * FROM catalog_relations ORDER BY updated_at DESC, relation_id",
+                )
+                attention_items = [item for item in catalog_items
+                                   if not is_legacy_program_resource(item.get("path") or "")]
+                context["research_attention"] = research_attention(context, attention_items, catalog_relations)
+                self._review_context(connection, context, catalog_items, catalog_relations)
+            else:
+                context.setdefault("research_attention", [])
             return context
         finally:
             connection.close()
@@ -1233,51 +1271,63 @@ class MaintenanceReadModel:
     def dashboard_overview(self, branch: str | None = None) -> dict:
         """Project direction and counts without scanning Git history or other trees."""
         branch = branch or self.branch_provider()
-        connection, rebuilt = self._connection()
+        connection, rebuilt, integrity, _ = self._open(check_integrity=True)
         try:
             context = self._context(connection, branch, overview=True)
             catalog = [decode_item(item) for item in rows(connection, "SELECT * FROM catalog_items")]
             relations = rows(connection, "SELECT * FROM catalog_relations")
+            folders = rows(connection, "SELECT * FROM catalog_folders ORDER BY path, folder_id")
+            resource_issues = catalog_consistency_issues(self.repo_path, catalog, folders)
             context["research_attention"] = research_attention(
                 context, [item for item in catalog if not is_legacy_program_resource(item.get("path") or "")], relations,
             )
             self._review_context(connection, context, catalog, relations)
+            integrity_signals = extract_integrity_signals(context.pop("reviews", []))
+            attempts = context.pop("attempts", [])
+            for key in ("active_attempts", "latest_stage", "current_stage", "state"):
+                context.pop(key, None)
             return {
                 "branch": branch,
                 "context": context,
                 "attempt": self._attempt(connection, branch),
-                "attempts": context["attempts"],
+                "attempts": attempts,
+                "integrity_signals": integrity_signals,
                 "catalog_items": catalog,
                 "catalog_relations": relations,
-                "health": {"status": "待检查", "schema_version": SCHEMA_VERSION,
-                           "events": connection.execute("SELECT COUNT(*) FROM events").fetchone()[0],
-                           "rebuilt": rebuilt},
+                "health": {
+                    "status": ("attention" if resource_issues else "passed") if integrity == "ok" else integrity,
+                    "resource_issues": resource_issues,
+                    "schema_version": SCHEMA_VERSION,
+                    "events": connection.execute("SELECT COUNT(*) FROM events").fetchone()[0],
+                    "rebuilt": rebuilt,
+                },
             }
         finally:
             connection.close()
 
-    def dashboard_snapshot(self, branch: str | None = None, *, limit: int = 1000, view: str = "all") -> dict:
+    def dashboard_snapshot(self, branch: str | None = None, *, limit: int = 1000, view: str | None = "all") -> dict:
         branch = branch or self.branch_provider()
-        connection, rebuilt = self._connection()
+        effective_view = view or "all"
+        connection, rebuilt, integrity, current_journal_hash = self._open(check_integrity=True)
         try:
-            integrity = connection.execute("PRAGMA quick_check").fetchone()[0]
-            context = self._context(connection, branch)
-            history = rows(connection, "SELECT event_id, occurred_at, task_id, summary, evidence, result, branch, payload_json FROM task_archive ORDER BY occurred_at DESC, event_id DESC LIMIT ?", (limit,)) if view == "all" else []
-            explorations = self._exploration_rows(connection, limit) if view == "all" else []
-            events = rows(connection, "SELECT event_id, occurred_at, event_type, branch, task_id, payload_json FROM events ORDER BY occurred_at DESC, event_id DESC LIMIT ?", (limit,)) if view in {"all", "settings"} else []
-            events = [event for event in events if not (
-                event["event_type"] == "decision.recorded" or event["event_type"].startswith("workbench.")
-            )]
-            for event in events:
-                event["payload"] = json.loads(event.pop("payload_json"))
-            task_details = {}
-            if view in {"all", "research-stages", "overview"}:
-                try:
-                    publication = self._publication_projection(connection)
-                except (OSError, ReadModelError, subprocess.SubprocessError):
-                    publication = {"publication": {"ref": "origin/main", "available": False}, "commits": []}
-                task_details = self._task_details(connection, publication)
-            context = self._apply_overview_state(context, task_details)
+            if effective_view == "settings":
+                context = self._context(connection, branch, overview=True)
+                events_count = connection.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+                health = {
+                    "status": "passed" if integrity == "ok" else integrity,
+                    "resource_issues": [],
+                    "schema_version": SCHEMA_VERSION,
+                    "events": events_count,
+                    "journal_hash": current_journal_hash,
+                    "rebuilt": rebuilt,
+                }
+                return {
+                    "branch": branch,
+                    "health": health,
+                    "context": {"field_sources": context.get("field_sources") or {}},
+                    "events": [],
+                    "events_count": events_count,
+                }
             catalog_items = [
                 decode_item(item) for item in rows(
                     connection,
@@ -1291,27 +1341,55 @@ class MaintenanceReadModel:
             folders = rows(connection, "SELECT * FROM catalog_folders ORDER BY path, folder_id")
             resource_index = folder_index(self.repo_path, catalog_items, folders)
             resource_issues = catalog_consistency_issues(self.repo_path, catalog_items, folders)
+            health = {
+                "status": ("attention" if resource_issues else "passed") if integrity == "ok" else integrity,
+                "resource_issues": resource_issues,
+                "schema_version": SCHEMA_VERSION,
+                "events": connection.execute("SELECT COUNT(*) FROM events").fetchone()[0],
+                "journal_hash": current_journal_hash,
+                "rebuilt": rebuilt,
+            }
+            if effective_view == "resources":
+                return {
+                    "branch": branch,
+                    "health": health,
+                    "catalog_items": catalog_items,
+                    "catalog_relations": catalog_relations,
+                    "catalog_folders": folders,
+                    "resource_directories": [folder for folder in resource_index["folders"] if folder["path"] != "resources"],
+                    "resource_index": resource_index,
+                }
+            context = self._context(connection, branch)
+            history = rows(connection, "SELECT event_id, occurred_at, task_id, summary, evidence, result, branch, payload_json FROM task_archive ORDER BY occurred_at DESC, event_id DESC LIMIT ?", (limit,)) if effective_view == "all" else []
+            explorations = self._exploration_rows(connection, limit) if effective_view == "all" else []
+            events = rows(connection, "SELECT event_id, occurred_at, event_type, branch, task_id, payload_json FROM events ORDER BY occurred_at DESC, event_id DESC LIMIT ?", (limit,)) if effective_view == "all" else []
+            events = [event for event in events if not (
+                event["event_type"] == "decision.recorded" or event["event_type"].startswith("workbench.")
+            )]
+            for event in events:
+                event["payload"] = json.loads(event.pop("payload_json"))
+            task_details = {}
+            if effective_view in {"all", "overview"}:
+                try:
+                    publication = self._publication_projection(connection)
+                except (OSError, ReadModelError, subprocess.SubprocessError):
+                    publication = {"publication": {"ref": "origin/main", "available": False}, "commits": []}
+                task_details = self._task_details(connection, publication)
+            context = self._apply_overview_state(context, task_details)
             attention_items = [item for item in catalog_items
                                if not is_legacy_program_resource(item.get("path") or "")]
             context["research_attention"] = research_attention(context, attention_items, catalog_relations)
             self._review_context(connection, context, catalog_items, catalog_relations)
             return {
                 "branch": branch,
-                "health": {
-                    "status": ("attention" if resource_issues else "passed") if integrity == "ok" else integrity,
-                    "resource_issues": resource_issues,
-                    "schema_version": SCHEMA_VERSION,
-                    "events": connection.execute("SELECT COUNT(*) FROM events").fetchone()[0],
-                    "journal_hash": journal_hash(self.journal_path),
-                    "rebuilt": rebuilt,
-                },
+                "health": health,
                 "context": context,
                 "history": history,
                 "explorations": explorations,
                 "attempt": self._attempt(connection, branch),
                 "attempts": self._attempts(connection),
                 "events": events,
-                "search_index": self._search_index(connection) if view == "all" else [],
+                "search_index": self._search_index(connection) if effective_view == "all" else [],
                 "task_details": task_details,
                 "catalog_items": catalog_items,
                 "catalog_relations": catalog_relations,

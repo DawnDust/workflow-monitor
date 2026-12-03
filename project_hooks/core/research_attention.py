@@ -49,7 +49,7 @@ def research_attention(context: dict, catalog_items: list[dict],
         signals.append(_signal(
             "RESEARCH_CHAPTER_BLOCKED", f"当前研究篇章存在明确阻塞：{blocker}",
             f"The current Research Chapter has an explicit blocker: {blocker}",
-            "research_chapter", [stage.get("stage_id")], "research-stages",
+            "research_chapter", [stage.get("stage_id")], "overview",
         ))
     incomplete = [
         item for item in context.get("active_attempts") or []
@@ -61,6 +61,6 @@ def research_attention(context: dict, catalog_items: list[dict],
             "ACTIVE_EXPLORATION_CONTINUITY_MISSING",
             f"{len(incomplete)} 项活动探索缺少当前步骤或下一步，研究断点可能不完整。",
             f"{len(incomplete)} active exploration(s) lack a current or next step; continuity may be incomplete.",
-            "attempt", [item.get("attempt_id") or item.get("branch") for item in incomplete], "research-stages",
+            "attempt", [item.get("attempt_id") or item.get("branch") for item in incomplete], "workspaces",
         ))
     return signals[:3]

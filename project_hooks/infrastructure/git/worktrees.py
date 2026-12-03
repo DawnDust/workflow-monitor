@@ -87,7 +87,23 @@ def workflow_command(root: Path, arguments: list[str]) -> tuple[list[str], dict]
     return [*command, "--project", str(root), *arguments], env
 
 
-def invoke_workflow(root: Path, arguments: list[str], *, extra_env: dict | None = None) -> subprocess.CompletedProcess:
+def invoke_workflow(
+    root: Path,
+    arguments: list[str],
+    *,
+    extra_env: dict | None = None,
+    timeout: float | None = 120,
+) -> subprocess.CompletedProcess:
     command, env = workflow_command(root, arguments)
     env.update(extra_env or {})
-    return subprocess.run(command, cwd=root, env=env, text=True, encoding="utf-8", errors="replace", capture_output=True)
+    return subprocess.run(
+        command,
+        cwd=root,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        capture_output=True,
+        timeout=timeout,
+    )

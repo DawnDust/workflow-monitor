@@ -18,7 +18,6 @@ from .projections import web_snapshot
 
 WEBVIEW2_DOWNLOAD_URL = "https://developer.microsoft.com/microsoft-edge/webview2/"
 WEB_ASSET_PACKAGE = Path("project_hooks") / "ui" / "web" / "assets"
-ALLOWED_OPEN_ROOTS = ("resources", "diagnostics-export")
 PHYSICS_ROADMAP_PATH = Path("maintenance") / "PHYSICS_RESEARCH_ROADMAP.md"
 UNDERSTANDING_GUIDE_PATH = Path("maintenance") / "RESEARCH_UNDERSTANDING_GUIDE.md"
 
@@ -175,21 +174,6 @@ class WebDashboardBridge:
     def bootstrap(self) -> dict:
         return self.refresh(None, True)
 
-    def get_project_snapshot(self) -> dict:
-        return self.refresh(None, True)
-
-    def get_workflow_snapshot(self, workflow_id: str, task_id: str | None = None) -> dict:
-        try:
-            return self._ok(self.provider.workflow(workflow_id, task_id))
-        except (OSError, ValueError, RuntimeError) as exc:
-            return self._error(exc, code="workflow_unavailable")
-
-    def get_workflow_content(self, workflow_id: str) -> dict:
-        try:
-            return self._ok(self.provider.workflow_content(workflow_id))
-        except (OSError, ValueError, RuntimeError) as exc:
-            return self._error(exc, code="workflow_unavailable")
-
     def refresh_view(self, view: str, state_token: str | None = None, force: bool = False) -> dict:
         from ...infrastructure.system.dashboard_views import DASHBOARD_VIEWS
         if not isinstance(view, str) or view not in DASHBOARD_VIEWS:
@@ -200,11 +184,11 @@ class WebDashboardBridge:
             previous, previous_token, previous_time = self._views.get(view, ({}, None, None))
             try:
                 loaded = self.provider.load_view(view, force=force)
-                if view in {"workflow", "settings"}:
-                    matrix = self._action_matrix()
+                if view == "workspaces":
+                    matrix = self._action_matrix(force=force)
                     if matrix is not None:
                         loaded["action_matrix"] = matrix
-                loaded = web_snapshot(loaded)
+                loaded = web_snapshot(loaded, view=view)
                 snapshot_revision = _token(loaded)
                 changed = [key for key in loaded if _token(previous.get(key)) != _token(loaded.get(key))]
                 stamp = datetime.now().astimezone().isoformat(timespec="seconds")
@@ -218,17 +202,25 @@ class WebDashboardBridge:
                                  "updated_at": previous_time, "stale": True}
                 return reply
 
-    def _action_matrix(self) -> dict | None:
+    def _action_matrix(self, *, force: bool = False) -> dict | None:
         service = getattr(self.provider, "action_service", None)
         if service is None:
             return None
-        matrix = service.availability_matrix()
-        return {
-            "state_token": matrix.state_token, "state": matrix.state,
-            "actions": [{"action_id": item.action_id, "label": item.label, "category": item.category,
-                         "status": item.status, "missing_fields": list(item.missing_fields),
-                         "availability": item.availability.as_dict()} for item in matrix.actions],
-        }
+        return {"state": service.snapshot(force=force)}
+
+    def load_events(self, limit: int = 200) -> dict:
+        try:
+            capped = max(1, min(int(limit), 2000))
+        except (TypeError, ValueError):
+            return self._error("limit must be an integer", code="invalid_parameters")
+        try:
+            if hasattr(self.provider, "load_events"):
+                events = self.provider.load_events(capped)
+            else:
+                events = list(self.provider.load().get("events") or [])[:capped]
+            return self._ok({"events": events, "count": len(events)})
+        except Exception as exc:
+            return self._error(exc, code="events_load_failed")
 
     def refresh(self, state_token: str | None = None, force_full: bool = False) -> dict:
         """Coalesce concurrent refresh calls and preserve the last good snapshot."""
@@ -240,7 +232,7 @@ class WebDashboardBridge:
             self._refreshing = True
         try:
             source = self.provider.load()
-            matrix = self._action_matrix()
+            matrix = self._action_matrix(force=force_full)
             if matrix is not None:
                 source["action_matrix"] = matrix
             loaded = web_snapshot(source)
@@ -346,49 +338,51 @@ class WebDashboardBridge:
         except OSError as exc:
             return self._error(exc, code="open_failed")
 
-    def reveal_resource_file(self, item_id: str) -> dict:
-        from ...infrastructure.system.external_navigation import open_directory, reveal_file
+    def _resolve_resource_item(self, item_id: str) -> tuple[Path | None, Path | None, dict | None]:
         if not isinstance(item_id, str) or not item_id.strip():
-            return self._error("item_id is required", code="invalid_parameters")
+            return None, None, self._error("item_id is required", code="invalid_parameters")
         snapshot = self._resource_snapshot()
         item = next((value for value in snapshot.get("catalog_items") or []
                      if value.get("item_id") == item_id), None)
         if item is None:
-            return self._error("catalog item is not registered", code="not_found")
+            return None, None, self._error("catalog item is not registered", code="not_found")
         relative = item.get("path")
-        if not isinstance(relative, str):
-            return self._error("catalog item has no file path", code="missing_path")
+        if not isinstance(relative, str) or not relative.strip():
+            return None, None, self._error("catalog item has no file path", code="missing_path")
+        resources_root = (self.project_root / "resources").resolve()
         candidate = (self.project_root / relative).resolve()
         try:
             rel = candidate.relative_to(self.project_root)
+            candidate.relative_to(resources_root)
         except ValueError:
-            return self._error("path is outside the project", code="invalid_path")
-        if not rel.parts or rel.parts[0] != "resources":
-            return self._error("catalog file is outside resources", code="invalid_path")
+            return None, None, self._error("path is outside the project", code="invalid_path")
+        if len(rel.parts) < 2 or rel.parts[0] != "resources":
+            return None, None, self._error("catalog file is outside resources", code="invalid_path")
         if not candidate.is_file() and not candidate.is_dir():
-            return self._error("catalog path does not exist", code="missing_path")
+            return None, None, self._error("catalog path does not exist", code="missing_path")
+        return candidate, rel, None
+
+    def _execute_resource_item(self, item_id: str, dir_action, file_action) -> dict:
+        candidate, rel, error = self._resolve_resource_item(item_id)
+        if error is not None:
+            return error
         try:
             if candidate.is_dir():
-                open_directory(candidate)
+                dir_action(candidate)
             else:
-                reveal_file(candidate)
+                file_action(candidate)
             return self._ok({"item_id": item_id, "path": rel.as_posix()})
         except OSError as exc:
             return self._error(exc, code="open_failed")
 
-    def copy_context(self, item_ids: list[str] | None = None) -> dict:
-        from ...core.catalog import render_context_markdown
-        if item_ids is not None and (not isinstance(item_ids, list)
-                                     or any(not isinstance(value, str) for value in item_ids)):
-            return self._error("item_ids must be a string array", code="invalid_parameters")
-        snapshot = self._resource_snapshot()
-        requested = set(item_ids or [])
-        items = [item for item in snapshot.get("catalog_items") or []
-                 if not requested or item.get("item_id") in requested]
-        relations = [relation for relation in snapshot.get("catalog_relations") or []
-                     if not requested or relation.get("source_id") in requested
-                     or relation.get("target_id") in requested]
-        return self._ok({"text": render_context_markdown(items, relations)})
+    def reveal_resource_file(self, item_id: str) -> dict:
+        from ...infrastructure.system.external_navigation import open_directory, reveal_file
+        return self._execute_resource_item(item_id, open_directory, reveal_file)
+
+    def open_resource_file(self, item_id: str) -> dict:
+        """Open one registered resource file or bundle directory with the OS default handler."""
+        from ...infrastructure.system.external_navigation import open_directory, open_file_default
+        return self._execute_resource_item(item_id, open_directory, open_file_default)
 
 def launch_web_dashboard(
     provider, refresh_seconds: float = 3.0,

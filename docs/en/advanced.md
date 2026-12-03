@@ -29,11 +29,11 @@ Abandonment appends an auditable record and releases active state. It does not d
 With no active task, a clean worktree, and synchronized `main`:
 
 ```powershell
-.\workflow-monitor.exe update --check
-.\workflow-monitor.exe update
+.\workflow-monitor.exe update --from-exe <path-to-new-exe> --check
+.\workflow-monitor.exe update --from-exe <path-to-new-exe>
 ```
 
-The updater reads the official manifest, verifies SHA-256, stores versioned runtime files under `.project_hooks/runtime/`, migrates the project template, and rebuilds the local SQLite projection. It does not automatically commit, push, merge, or overwrite the permanent event log.
+Use `--from-exe <path>` with `--check` to preview changes before applying a local executable upgrade. Checking for the latest GitHub Release remains supported in the Dashboard. The updater verifies the candidate executable, stores versioned runtime files under `.project_hooks/runtime/`, migrates the project template, and rebuilds the local SQLite projection. It does not automatically commit, push, merge, or overwrite the permanent event log.
 
 ## Data model
 

@@ -50,7 +50,6 @@ FAST_CLASSES = (
     "tests.unit.test_privacy.PrivacyTests",
     "tests.unit.test_transaction.MutationLockTests",
     "tests.unit.test_reviews.ReviewTests",
-    "tests.integration.persistence.test_reviews.ReviewIntegrationTests",
     "tests.unit.test_automation.AutomationTests",
     "tests.unit.test_agent_output.AgentOutputTests",
     "tests.integration.system.test_diagnostics.DiagnosticsTests",
@@ -129,11 +128,34 @@ def fast_ids() -> list[str]:
     return list(dict.fromkeys(ids))
 
 
+def _is_heavy_test(test_id: str) -> bool:
+    return test_id.startswith(("tests.integration.persistence.", "tests.distribution."))
+
+
 def chunks(items: list[str], count: int) -> list[list[str]]:
-    result = [[] for _ in range(max(1, min(count, len(items))))]
-    for index, item in enumerate(items):
-        result[index % len(result)].append(item)
-    return [chunk for chunk in result if chunk]
+    if not items:
+        return []
+    groups: dict[str, list[str]] = {}
+    for item in items:
+        cls = item.rsplit(".", 1)[0]
+        groups.setdefault(cls, []).append(item)
+    worker_count = max(1, min(count, len(items)))
+    heavy_slices: list[list[str]] = []
+    light_classes: list[list[str]] = []
+    max_heavy_group = 6
+    for cls_items in groups.values():
+        if _is_heavy_test(cls_items[0]) and worker_count > 1:
+            for start in range(0, len(cls_items), max_heavy_group):
+                heavy_slices.append(cls_items[start:start + max_heavy_group])
+        else:
+            light_classes.append(cls_items)
+    light_buckets: list[list[str]] = [[] for _ in range(min(worker_count, len(light_classes)))]
+    light_classes.sort(key=len, reverse=True)
+    for part in light_classes:
+        target = min(light_buckets, key=len)
+        target.extend(part)
+    heavy_slices.sort(key=len, reverse=True)
+    return [*heavy_slices, *(bucket for bucket in light_buckets if bucket)]
 
 
 def run_chunk(test_ids: list[str], coverage: bool) -> tuple[int, float, str]:
@@ -161,9 +183,10 @@ def run_parallel(test_ids: list[str], *, jobs: int, coverage: bool) -> tuple[int
         clean_coverage_data()
     started = time.perf_counter()
     groups = chunks(test_ids, jobs)
+    worker_count = max(1, min(jobs, len(groups)))
     failures: list[tuple[int, float, str]] = []
     timings: list[float] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(groups)) as executor:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as executor:
         futures = [executor.submit(run_chunk, group, coverage) for group in groups]
         for future in concurrent.futures.as_completed(futures):
             result = future.result()
@@ -174,7 +197,8 @@ def run_parallel(test_ids: list[str], *, jobs: int, coverage: bool) -> tuple[int
     for _, duration, output in failures:
         print(f"\n--- failed worker ({duration:.2f}s) ---\n{output}", file=sys.stderr)
     print(json.dumps({
-        "tests": len(test_ids), "workers": len(groups), "seconds": round(elapsed, 3),
+        "tests": len(test_ids), "workers": worker_count, "chunks": len(groups),
+        "seconds": round(elapsed, 3),
         "slowest_worker_seconds": round(max(timings, default=0), 3), "failures": len(failures),
     }, ensure_ascii=False))
     if failures:

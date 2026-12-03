@@ -10,7 +10,7 @@ from .resource_layout import (
 from .resource_reconciliation import project_inventory
 
 
-def folder_index(root: Path, items: list[dict], folders: list[dict]) -> dict:
+def folder_index(root: Path, items: list[dict], folders: list[dict], *, include_entries: bool = True) -> dict:
     root = root.resolve()
     resource_root = root / "resources"
     try:
@@ -45,6 +45,14 @@ def folder_index(root: Path, items: list[dict], folders: list[dict]) -> dict:
         "exists": resource_root.is_dir(), "status": "ok" if resource_root.is_dir() else "missing",
         "indexed_items": len(active),
     }
+    if not include_entries:
+        for relative, directory in by_directory.items():
+            if relative == "resources":
+                continue
+            bundle = next((b for b in bundles if b["path"] == relative), None)
+            if bundle:
+                directory.update(label=bundle["title"], description=bundle.get("summary") or "模拟资料包整体登记", registration="bundle")
+        return {"folders": sorted(by_directory.values(), key=lambda d: d["path"].casefold()), "entries": {}}
     entries = {path: [] for path in by_directory}
     files, physical_directories = project_inventory(resource_root) if resource_root.is_dir() else ([], [])
     file_paths = {path.relative_to(root).as_posix(): path for path in files}

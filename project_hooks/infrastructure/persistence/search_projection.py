@@ -14,7 +14,19 @@ def search_records(model, events, *, integration_statuses=None, integration_read
     try:
         connection.executescript(SCHEMA)
         stages = {}
+        seen_attempt_branches = set()
+        seen_attempt_ids = set()
         for event in sorted(events, key=lambda row: row["occurred_at"]):
+            if event["event_type"] == "attempt.started":
+                payload = event.get("payload") or {}
+                branch_key = event.get("branch")
+                attempt_key = payload.get("attempt_id")
+                if (branch_key and branch_key in seen_attempt_branches) or (attempt_key and attempt_key in seen_attempt_ids):
+                    continue
+                if branch_key:
+                    seen_attempt_branches.add(branch_key)
+                if attempt_key:
+                    seen_attempt_ids.add(attempt_key)
             apply_event(connection, event)
             stage = event["payload"].get("stage_id")
             if event["event_type"].startswith("stage.") and stage:
@@ -42,7 +54,7 @@ def search_records(model, events, *, integration_statuses=None, integration_read
             item["evidence"] = json.loads(item.pop("evidence_json"))
             item["acceptance"] = json.loads(item.pop("acceptance_json"))
             records.append({
-                "kind": "stage", "kind_label": "篇章", "target": "research-stages", "record_id": key,
+                "kind": "stage", "kind_label": "篇章", "target": "overview", "record_id": key,
                 "occurred_at": event["occurred_at"], "branch": event["branch"], "title": item["title"],
                 "summary": item.get("summary") or item.get("goal"), "status": item["status"], "status_code": item["status"],
                 "archive_status_code": "unarchived", "merge_status_code": "not_applicable",

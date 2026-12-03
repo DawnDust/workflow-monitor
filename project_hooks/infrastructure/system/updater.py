@@ -7,9 +7,6 @@ import json
 import os
 import subprocess
 import tempfile
-import urllib.error
-import urllib.parse
-import urllib.request
 from pathlib import Path
 
 from ... import EXECUTABLE_NAME, __version__
@@ -21,22 +18,19 @@ from ..git.build_identity import (
     display_version,
     exe_matches_repository,
 )
-from .runtime import ACTIVE_ENV, UPDATE_CHILD_ENV, is_frozen, runtime_root, cached_executable
-from .project_manager import (INSTALLATION_PATH, TEMPLATE_VERSION, apply_project_update, preflight_update,
+from .runtime import ACTIVE_ENV, UPDATE_CHILD_ENV, cached_executable
+from .project_manager import (TEMPLATE_VERSION, preflight_update,
                              template_files, AGENTS_BLOCK, GITIGNORE_BLOCK, GITATTRIBUTES_BLOCK,
                              AGENTS_BEGIN, AGENTS_END, GITIGNORE_BEGIN, GITIGNORE_END,
                              GITATTRIBUTES_BEGIN, GITATTRIBUTES_END, extract_block)
 from .build_notes import read_build_notes
+from ..persistence.atomic_io import atomic_replace, safe_unlink
 from ..persistence.store import SCHEMA_VERSION, load_events
 
 
 LATEST_MANIFEST = (
     "https://github.com/DawnDust/workflow-monitor/"
     "releases/latest/download/release-manifest.json"
-)
-VERSIONED_MANIFEST = (
-    "https://github.com/DawnDust/workflow-monitor/"
-    "releases/download/v{version}/release-manifest.json"
 )
 LATEST_RELEASE_API = (
     "https://api.github.com/repos/DawnDust/workflow-monitor/releases/latest"
@@ -66,6 +60,9 @@ def version_key(value: str) -> tuple[int, int, int]:
 
 
 def fetch_bytes(url: str) -> bytes:
+    import urllib.error
+    import urllib.request
+
     try:
         request = urllib.request.Request(url, headers={"User-Agent": "project-hooks/" + __version__})
         with urllib.request.urlopen(request, timeout=30) as response:
@@ -95,12 +92,6 @@ def load_manifest(url: str) -> dict:
     return manifest
 
 
-def asset_url(manifest_url: str, asset: dict) -> str:
-    if asset.get("url"):
-        return str(asset["url"])
-    return urllib.parse.urljoin(manifest_url, str(asset["file"]))
-
-
 def verify_digest(content: bytes, expected: str) -> None:
     actual = hashlib.sha256(content).hexdigest()
     if actual.lower() != expected.lower():
@@ -124,11 +115,10 @@ def cache_executable(content: bytes, version: str, project_root: Path, *, build_
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(name, target)
+        atomic_replace(name, target)
         digest_file.write_text(content_digest + "\n", encoding="ascii")
     finally:
-        if os.path.exists(name):
-            os.unlink(name)
+        safe_unlink(name, ignore_errors=True)
     return target
 
 
@@ -141,14 +131,6 @@ def project_version(root: Path) -> str | None:
         value = data.get("application_version") or data.get("core_version")
         return str(value) if value else None
     except (OSError, ValueError):
-        return None
-
-
-def project_template_version(root: Path) -> int | None:
-    path = resolve_installation_path(root)
-    try:
-        return int(json.loads(path.read_text(encoding="utf-8")).get("template_version"))
-    except (OSError, ValueError, TypeError):
         return None
 
 
@@ -194,6 +176,9 @@ def check_latest_update(root: Path, manifest_url: str | None = None) -> dict:
 
 def _load_release_api(url: str, gh_path: str) -> dict:
     """Read Release metadata, using an authenticated gh session for private repos."""
+    import urllib.error
+    import urllib.request
+
     request = urllib.request.Request(
         url,
         headers={
@@ -307,86 +292,6 @@ def refresh_software_delivery(root: Path, release: dict) -> dict:
 def software_delivery_report(root: Path) -> dict:
     """Read latest formal Release metadata and current local software state."""
     return refresh_software_delivery(root, check_latest_release())
-
-
-def run_update(
-    root: Path,
-    *,
-    target_version: str | None = None,
-    check_only: bool = False,
-    manifest_url: str | None = None,
-) -> dict:
-    root = root.resolve()
-    preflight_update(root)
-    normalized_target = target_version.removeprefix("v") if target_version else None
-    url = manifest_url or (
-        VERSIONED_MANIFEST.format(version=normalized_target)
-        if target_version else LATEST_MANIFEST
-    )
-    manifest = load_manifest(url)
-    target = str(manifest["version"])
-    if normalized_target and version_key(target) != version_key(normalized_target):
-        raise UpdateError(f"Release manifest 版本 {target} 与请求版本 {target_version} 不一致")
-    supported = manifest.get(
-        "event_schema", {"minimum": 1, "maximum": SCHEMA_VERSION}
-    )
-    try:
-        minimum, maximum = int(supported["minimum"]), int(supported["maximum"])
-    except (KeyError, TypeError, ValueError) as exc:
-        raise UpdateError("Release manifest 的 event_schema 范围无效") from exc
-    validate_project_event_schema(root, minimum, maximum)
-    if check_only:
-        return check_update(root, manifest)
-    current_build = build_identity().get("build_id")
-    latest_build = (manifest.get("build_identity") or {}).get("build_id")
-    same_build = not latest_build or current_build == latest_build
-    if (project_version(root) == target and __version__ == target and same_build
-            and (project_template_version(root) or 0) >= TEMPLATE_VERSION):
-        return {
-            "status": "current",
-            "project": str(root),
-            "application_version": target,
-            "launcher_version": LAUNCHER_VERSION,
-            "changed": [],
-            "conflicts": [],
-        }
-    if not is_frozen():
-        raise UpdateError(f"更新只能通过项目根目录的 {EXECUTABLE_NAME} 执行")
-    executable_asset = manifest["windows_exe"]
-    content = fetch_bytes(asset_url(url, executable_asset))
-    verify_digest(content, str(executable_asset["sha256"]))
-    selected = cache_executable(content, target, root)
-    env = os.environ.copy()
-    env[ACTIVE_ENV] = "1"
-    env.pop("PROJECT_HOOKS_PORTABLE_ROOT", None)
-    env[UPDATE_CHILD_ENV] = "1"
-    completed = subprocess.run(
-        [
-            str(selected), "--project", str(root), "_apply-update",
-            "--target-version", target,
-            "--minimum-event-schema", str(minimum),
-            "--maximum-event-schema", str(maximum),
-            "--executable-path", str(selected),
-        ],
-        env=env, text=True, encoding="utf-8", capture_output=True, check=False,
-    )
-    if completed.returncode != 0:
-        try:
-            failure = json.loads(completed.stderr)
-        except (json.JSONDecodeError, TypeError):
-            failure = None
-        if (isinstance(failure, dict)
-                and failure.get("format") == "workflow-monitor-update-error"
-                and isinstance(failure.get("diagnostic"), dict)):
-            raise UpdateApplyError(failure["diagnostic"])
-        raise UpdateError(completed.stderr.strip() or completed.stdout.strip() or "新版 EXE 迁移失败")
-    try:
-        result = json.loads(completed.stdout)
-    except json.JSONDecodeError as exc:
-        raise UpdateError("新版 EXE 返回了无效迁移结果") from exc
-    result["application_version"] = target
-    result["launcher_version"] = LAUNCHER_VERSION
-    return result
 
 
 def template_hashes() -> dict[str, str]:
@@ -507,7 +412,7 @@ def run_local_update(root: Path, executable: Path, *, check_only: bool = False) 
     return result
 
 
-def version_report(root: Path | None) -> dict:
+def version_report(root: Path | None, *, compact: bool = False) -> dict:
     identity = build_identity()
     project_build_id = None
     project_build_input_fingerprint = None
@@ -536,5 +441,5 @@ def version_report(root: Path | None) -> dict:
         "build_identity": identity,
         "project_build_id": project_build_id,
         "build_warning": build_warning(project_build_id, project_build_input_fingerprint),
-        "exe_repository_match": exe_matches_repository(root, identity) if root else None,
+        "exe_repository_match": None if (compact or not root) else exe_matches_repository(root, identity),
     }

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from datetime import datetime
-from pathlib import Path
 
 from ...core.events import resolve_timezone
 from ...core.reviews import digest, project_review
@@ -15,11 +14,11 @@ from .resource_layout import (
 
 def inventory(root, branch, events, context, catalog_items, catalog_relations, config, *, now=None):
     now = now or datetime.now(resolve_timezone(config.get("timezone", "Asia/Shanghai"))).replace(tzinfo=None)
-    days = config.get("review_interval_days", 14)
-    if not isinstance(days, int) or isinstance(days, bool) or days < 1:
-        raise ValueError("review_interval_days 必须为正整数")
+    days = config.get("review_interval_days", 0)
+    days = 0 if days is None else days
+    if not isinstance(days, int) or isinstance(days, bool) or days < 0:
+        raise ValueError("review_interval_days 必须为非负整数")
     objects = {}
-    starts = {e["task_id"]: e["payload"] for e in events if e["event_type"] == "task.started"}
     attempts = {e["payload"].get("attempt_id"): e["payload"] for e in events if e["event_type"] == "attempt.started"}
 
     def obj(key, title=None):

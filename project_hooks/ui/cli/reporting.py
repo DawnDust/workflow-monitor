@@ -43,8 +43,8 @@ def report(c, args):
     reviews = getattr(args, "reviews", None)
     if not attempt and any(name in fields for name in ("hypothesis", "progress", "conclusion")):
         raise c.WorkflowError("假设、探索进展和结论仅用于探索任务")
-    if attempt and next_steps is not None and len(next_steps) > 1:
-        raise c.WorkflowError("探索汇报仅支持一个下一步")
+    if attempt and next_steps is not None and len(next_steps) > 3:
+        raise c.WorkflowError("探索汇报最多三个下一步")
     semantic = {"fields": fields, "evidence": evidence, "next": next_steps, "stage": stage, "reviews": reviews, "references": references}
     signature = hashlib.sha256(json.dumps(semantic, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     fingerprint = c.work_content_fingerprint(c.ROOT)
@@ -55,7 +55,10 @@ def report(c, args):
     if not fields and not evidence and next_steps is None and not stage and not reviews and not references:
         if prior and prior["payload"].get("workspace_fingerprint") == fingerprint:
             return {"task_id": record["task_id"], "result": "unchanged", "changed_count": 0}
-        raise c.WorkflowError("report 需要实际进展；请填写 current_step 或科研记录")
+        if getattr(args, "verify", None):
+            fields["current_step"] = "运行快速验证"
+        else:
+            raise c.WorkflowError("report 需要实际进展；请填写 current_step 或科研记录")
     if stage:
         if not isinstance(stage, dict):
             raise c.WorkflowError("stage_update 必须是对象")
@@ -87,7 +90,7 @@ def report(c, args):
         if fresh:
             payload["evidence"] = fresh
         if next_steps is not None:
-            value = next_steps[0] if next_steps else ""
+            value = "；".join(next_steps) if next_steps else ""
             if value != attempt.get("next_step"):
                 payload["next_step"] = value
         if len(payload) > 1:

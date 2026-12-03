@@ -19,8 +19,9 @@ class ReviewTests(unittest.TestCase):
     def test_first_review_and_time_boundary(self):
         self.assertTrue(project_review(self.obj, [], self.now)["pending"])
         record = self.review()
-        self.assertFalse(project_review(self.obj, [record], self.now + timedelta(days=14, seconds=-1))["pending"])
-        self.assertTrue(project_review(self.obj, [record], self.now + timedelta(days=14))["pending"])
+        self.assertFalse(project_review(self.obj, [record], self.now + timedelta(days=365))["pending"])
+        self.assertFalse(project_review(self.obj, [record], self.now + timedelta(days=14, seconds=-1), days=14)["pending"])
+        self.assertTrue(project_review(self.obj, [record], self.now + timedelta(days=14), days=14)["pending"])
 
     def test_new_evidence_survives_old_snapshot(self):
         record = self.review()

@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -20,6 +22,7 @@ from project_hooks.infrastructure.system.project_manager import initialize_proje
 from project_hooks.infrastructure.system.multi_worktree import enable, merge_events, snapshot, process_identity
 from project_hooks.infrastructure.system.worktree_migration import plan_migration, migrate_project
 from project_hooks.infrastructure.system.workflow_views import checkout_model, workflow_snapshot
+from project_hooks.infrastructure.system.dashboard_views import DashboardViews
 from project_hooks.infrastructure.system.project_search import ProjectSearch
 from project_hooks.infrastructure.system.verification import verification_fingerprint
 from project_hooks.infrastructure.persistence.search_projection import search_records
@@ -85,18 +88,29 @@ class MultiWorktreeTests(unittest.TestCase):
         self.assertIsNot(search.integration_reader, reader)
         self.assertIn("refs/heads/new-ref", search.integration_reader.refs)
 
+    @classmethod
+    def setUpClass(cls):
+        cls.seed_temp = tempfile.TemporaryDirectory(prefix="workflow-mw-seed-")
+        cls.seed_root = Path(cls.seed_temp.name) / "seed"
+        cls.seed_root.mkdir()
+        git(cls.seed_root, ["init", "-b", "main"])
+        git(cls.seed_root, ["config", "user.name", "Test"])
+        git(cls.seed_root, ["config", "user.email", "test@example.invalid"])
+        initialize_project(cls.seed_root, __version__, unified=False)
+        (cls.seed_root / "shared.txt").write_text("first\nsecond\n", encoding="utf-8")
+        git(cls.seed_root, ["-c", "core.hooksPath=", "add", "."])
+        git(cls.seed_root, ["-c", "core.hooksPath=", "commit", "-m", "baseline"])
+        git(cls.seed_root, ["gc", "--quiet"])
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.seed_temp.cleanup()
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="workflow parallel ")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name) / "Project with spaces"
-        self.root.mkdir()
-        git(self.root, ["init", "-b", "main"])
-        git(self.root, ["config", "user.name", "Test"])
-        git(self.root, ["config", "user.email", "test@example.invalid"])
-        initialize_project(self.root, __version__, unified=False)
-        (self.root / "shared.txt").write_text("first\nsecond\n", encoding="utf-8")
-        git(self.root, ["-c", "core.hooksPath=", "add", "."])
-        git(self.root, ["-c", "core.hooksPath=", "commit", "-m", "baseline"])
+        shutil.copytree(self.seed_root, self.root)
 
     def command(self, root, *arguments, success=True):
         result = invoke_workflow(root, list(arguments))
@@ -440,6 +454,453 @@ class MultiWorktreeTests(unittest.TestCase):
         self.assertEqual(record["archive_status_code"], "archived")
         self.assertIn("durable evidence", record["detail"]["evidence"])
         self.assertIn(closed["archive_branch"], record["branches"])
+
+    def test_search_records_and_project_search_ignore_duplicate_attempt_started(self):
+        model = checkout_model(self.root, "main")
+        branch = "experiment/dup-attempt"
+        first_started = {**new_event(
+            "attempt.started", branch=branch, task_id="t-1",
+            payload={"attempt_id": "att-dup-1", "track": "experiment", "topic": "dup",
+                     "base_commit": "abc", "goal": "Initial goal", "acceptance": ["done"]},
+            timezone="UTC",
+        ), "occurred_at": "2026-01-01 00:00:01"}
+        second_started = {**new_event(
+            "attempt.started", branch=branch, task_id="t-2",
+            payload={"attempt_id": "att-dup-2", "track": "experiment", "topic": "dup",
+                     "base_commit": "abc", "goal": "Duplicate goal", "acceptance": ["done"]},
+            timezone="UTC",
+        ), "occurred_at": "2026-01-01 00:00:02"}
+        updated = {**new_event(
+            "attempt.updated", branch=branch, task_id="t-1",
+            payload={"attempt_id": "att-dup-1", "conclusion": "Updated conclusion", "evidence": ["ev-1"]},
+            timezone="UTC",
+        ), "occurred_at": "2026-01-01 00:00:03"}
+        changed = {**new_event(
+            "attempt.state_changed", branch=branch, task_id="t-1",
+            payload={"attempt_id": "att-dup-1", "state": "validated"},
+            timezone="UTC",
+        ), "occurred_at": "2026-01-01 00:00:04"}
+        records = search_records(model, [first_started, second_started, updated, changed])
+        explorations = [r for r in records if r["kind"] == "exploration"]
+        self.assertEqual(len(explorations), 1)
+        self.assertEqual(explorations[0]["title"], "Initial goal")
+        self.assertEqual(explorations[0]["summary"], "validated")
+        self.assertEqual(explorations[0]["detail"]["evidence"], ["ev-1"])
+
+        # Also verify ProjectSearch.load() handles a legacy branch journal with duplicate attempt.started.
+        registry = self.activate()
+        branch_dir = Path(self.temp.name) / "dup-wt"
+        git(self.root, ["worktree", "add", "-b", branch, str(branch_dir)])
+        journal_file = branch_dir / "maintenance/events.jsonl"
+        existing_text = journal_file.read_text(encoding="utf-8")
+        extra_lines = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in (first_started, second_started, updated, changed))
+        journal_file.write_text(existing_text + ("\n" if existing_text and not existing_text.endswith("\n") else "") + extra_lines, encoding="utf-8")
+        git(branch_dir, ["-c", "core.hooksPath=", "add", "maintenance/events.jsonl"])
+        git(branch_dir, ["-c", "core.hooksPath=", "commit", "-m", "duplicate attempt events"])
+        git(self.root, ["worktree", "remove", "--force", str(branch_dir)])
+        with registry.transaction() as conn:
+            conn.execute(
+                "INSERT INTO workflows (workflow_id, topic, track, branch, path, status, archive_branch) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("wf-dup", "dup", "experiment", branch, None, "archived", branch),
+            )
+        result = ProjectSearch(self.root, checkout_model(self.root, "main")).load(force=True)
+        self.assertEqual(result["search_warnings"], [])
+        matched = [r for r in result["search_index"] if r["kind"] == "exploration" and branch in r["branches"]]
+        self.assertTrue(matched)
+        self.assertEqual(matched[0]["title"], "Initial goal")
+        self.assertEqual(matched[0]["merge_status_code"], "pending_merge")
+
+    def test_project_search_skips_missing_historical_branch_ref_but_warns_on_live_journal_error(self):
+        registry = self.activate()
+        purged_branch = "experiment/purged-history"
+        with registry.transaction() as conn:
+            conn.execute(
+                "INSERT INTO workflows (workflow_id, topic, track, branch, path, status, archive_branch) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("wf-purged", "purged-history", "experiment", purged_branch, None, "archived", None),
+            )
+        search = ProjectSearch(self.root, checkout_model(self.root, "main"))
+        loaded = search.load(force=True)
+        self.assertEqual(loaded["search_warnings"], [])
+
+        # If a live journal exists and reading it raises OSError, ProjectSearch.load() must still warn.
+        with patch("project_hooks.infrastructure.system.project_search.load_events", side_effect=OSError("disk error")):
+            failed = search.load(force=True)
+        self.assertEqual(len(failed["search_warnings"]), 1)
+        self.assertIn("disk error", failed["search_warnings"][0]["message"])
+
+        # If a branch ref actually exists in Git without a journal file, events() must still raise.
+        empty_tree_proc = subprocess.run(
+            ["git", "hash-object", "-t", "tree", "--stdin"],
+            cwd=self.root, input=b"", capture_output=True, check=True,
+        )
+        empty_commit = git(self.root, ["commit-tree", empty_tree_proc.stdout.decode().strip(), "-m", "empty"]).stdout.strip()
+        existing_branch = "experiment/existing-without-journal"
+        git(self.root, ["update-ref", f"refs/heads/{existing_branch}", empty_commit])
+        with registry.transaction() as conn:
+            conn.execute(
+                "INSERT INTO workflows (workflow_id, topic, track, branch, path, status, archive_branch) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("wf-existing", "existing", "experiment", existing_branch, None, "archived", None),
+            )
+        ref_warning = search.load(force=True)
+        self.assertEqual([w["branch"] for w in ref_warning["search_warnings"]], [existing_branch])
+        self.assertIn("无法读取保存的分支审计记录", ref_warning["search_warnings"][0]["message"])
+
+    def test_dashboard_views_workspaces_includes_per_workflow_lifecycle_for_main_and_explorations(self):
+        migrate_project(self.root)
+        # Complete a task on main so main becomes idle with has_completed=True.
+        self.command(self.root, "start", "--kind", "docs", "--scope", "main baseline", "--acceptance", "done", "--git-commit", "never")
+        self.command(self.root, "end", "--result", "completed", "--note", "main done")
+
+        # Start an open exploration worktree and report progress on it.
+        alpha = self.start("alpha")
+        self.command(Path(alpha["worktree"]), "report", "--current-step", "alpha checkpoint")
+
+        # Start and close another exploration worktree so it is archived.
+        beta = self.start("beta")
+        beta_path = Path(beta["worktree"])
+        self.command(beta_path, "end", "--result", "completed", "--note", "beta done",
+                     "--attempt-state", "negative", "--evidence", "ev", "--conclusion", "neg")
+        git(beta_path, ["add", "."])
+        git(beta_path, ["commit", "-m", "close beta"])
+        self.command(self.root, "workflow", "close", beta["workflow_id"], "--cleanup", "--confirmed")
+
+        model = checkout_model(self.root, "main")
+        views = DashboardViews(self.root, model, ProjectSearch(self.root, model), lambda: {})
+        payload = views.load("workspaces", force=True)
+        by_id = {wf["workflow_id"]: wf for wf in payload["project_monitor"]["workflows"]}
+
+        main_wf = by_id["main"]
+        self.assertEqual(main_wf["lifecycle_step"], {"key": "idle", "label": "空闲", "index": 0, "needs_recovery": False})
+        self.assertIsNone(main_wf["task_id"])
+        self.assertTrue(main_wf["has_completed"])
+
+        alpha_wf = by_id[alpha["workflow_id"]]
+        self.assertEqual(alpha_wf["task_id"], alpha["task_id"])
+        self.assertEqual(alpha_wf["current_step"], "alpha checkpoint")
+        self.assertFalse(alpha_wf["has_completed"])
+        self.assertEqual(alpha_wf["lifecycle_step"], {"key": "progress-recorded", "label": "进展已记录", "index": 3, "needs_recovery": False})
+
+        beta_wf = by_id[beta["workflow_id"]]
+        self.assertEqual(beta_wf["status"], "archived")
+        self.assertIsNone(beta_wf["lifecycle_step"])
+        self.assertIsNone(beta_wf["task_id"])
+        self.assertIsNone(beta_wf["current_step"])
+        self.assertFalse(beta_wf["has_completed"])
+
+    def test_deleted_branch_merged_legacy_workflow_projection_closure_and_registration(self):
+        from project_hooks.infrastructure.system.multi_worktree import register_legacy_workflows
+        from project_hooks.infrastructure.git.worktrees import list_worktrees
+
+        registry = self.activate()
+        legacy_id = "20261123_dashboard_001"
+        legacy_branch = "experiment/ci-path-equivalence"
+        base_commit = git(self.root, ["rev-parse", "HEAD"]).stdout.strip()
+        legacy_events = [
+            new_event("attempt.started", branch=legacy_branch, task_id="20261123_dashboard_001",
+                      payload={"attempt_id": legacy_id, "track": "experiment", "topic": "ci-path-equivalence",
+                               "base_commit": base_commit, "goal": "Legacy merged experiment",
+                               "acceptance": ["pass"]}, timezone="UTC"),
+            new_event("attempt.state_changed", branch=legacy_branch, task_id="20261123_dashboard_001",
+                      payload={"attempt_id": legacy_id, "state": "validated", "archive_branch": None},
+                      timezone="UTC"),
+            new_event("exploration.recorded", branch=legacy_branch, task_id="20261123_dashboard_001",
+                      payload={"exploration_id": legacy_branch, "attempt_id": legacy_id,
+                               "branch": legacy_branch, "result": "validated",
+                               "disposition_ref": "squashed"}, timezone="UTC"),
+        ]
+        append_events(self.root / "maintenance/events.jsonl", self.root / ".project_hooks", legacy_events)
+        registry.import_events(self.root, legacy_events)
+        with registry.transaction() as conn:
+            conn.execute(
+                "INSERT INTO workflows (workflow_id, branch, track, topic, path, status, archive_branch) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (legacy_id, legacy_branch, "experiment", "ci-path-equivalence", None, "open", None),
+            )
+
+        # Also create an active open exploration so workspace_summary distinguishes real open vs orphaned legacy.
+        alpha = self.start("alpha")
+
+        model = checkout_model(self.root, "main")
+        views = DashboardViews(self.root, model, ProjectSearch(self.root, model), lambda: {})
+
+        ws = views.load("workspaces", force=True)["project_monitor"]["workflows"]
+        by_id = {wf["workflow_id"]: wf for wf in ws}
+        legacy_ws = by_id[legacy_id]
+        self.assertEqual(legacy_ws["status"], "archived")
+        self.assertIsNone(legacy_ws["lifecycle_step"])
+        self.assertEqual(legacy_ws["issues"], [])
+        self.assertIsNone(legacy_ws["dirty"])
+        self.assertIsNone(legacy_ws["current_step"])
+        self.assertFalse(legacy_ws["has_completed"])
+
+        overview = views.load("overview", force=True)
+        self.assertEqual(overview["workspace_summary"], {"open_count": 2, "active_task_count": 1})
+        merge_candidates = [item for item in overview["overview_signals"]["pending_decisions"]
+                            if item["kind"] == "merge_candidate"]
+        self.assertEqual(merge_candidates, [])
+
+        # workflow close --confirmed succeeds without "缺少可保存的分支提交".
+        closed = self.command(self.root, "workflow", "close", legacy_id, "--confirmed")
+        self.assertEqual(closed["status"], "archived")
+        self.assertEqual(closed["commit"], "")
+        self.assertIsNone(closed["archive_branch"])
+        self.assertEqual(closed["verdict"], "validated")
+        self.assertEqual(closed["integration"], {"state": "merged", "evidence": "journal"})
+        self.assertEqual(registry.workflow(legacy_id)["status"], "archived")
+
+        # Overview reload after archive still works cleanly (store.py does not fail on attempt.archived).
+        overview_after = views.load("overview", force=True)
+        self.assertEqual(overview_after["workspace_summary"], {"open_count": 2, "active_task_count": 1})
+
+        # register_legacy_workflows() registers deleted-branch legacy rows as archived directly.
+        with registry.transaction() as conn:
+            conn.execute("DELETE FROM workflows WHERE workflow_id=?", (legacy_id,))
+        register_legacy_workflows(registry, self.root, list_worktrees(self.root))
+        self.assertEqual(registry.workflow(legacy_id)["status"], "archived")
+
+    def test_deleted_branch_safety_preserved_for_unmerged_and_missing_path_workflows(self):
+        registry = self.activate()
+        unmerged_id = "20261123_unmerged_001"
+        unmerged_branch = "experiment/unmerged-deleted"
+        with registry.transaction() as conn:
+            conn.execute(
+                "INSERT INTO workflows (workflow_id, branch, track, topic, path, status, archive_branch) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (unmerged_id, unmerged_branch, "experiment", "unmerged-deleted", None, "open", None),
+            )
+        rejected = self.command(self.root, "workflow", "close", unmerged_id, "--confirmed", success=False)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("缺少可保存的分支提交", rejected.stderr)
+        self.assertEqual(registry.workflow(unmerged_id)["status"], "open")
+
+        missing_path_id = "20261123_missing_001"
+        missing_branch = "experiment/missing-path"
+        missing_dir = self.root / ".worktrees" / "does-not-exist"
+        with registry.transaction() as conn:
+            conn.execute(
+                "INSERT INTO workflows (workflow_id, branch, track, topic, path, status, archive_branch) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (missing_path_id, missing_branch, "experiment", "missing-path", str(missing_dir), "open", None),
+            )
+        model = checkout_model(self.root, "main")
+        views = DashboardViews(self.root, model, ProjectSearch(self.root, model), lambda: {})
+        by_id = {wf["workflow_id"]: wf for wf in views.load("workspaces", force=True)["project_monitor"]["workflows"]}
+        self.assertEqual(by_id[missing_path_id]["status"], "open")
+        self.assertIn("路径失效", by_id[missing_path_id]["issues"])
+
+    def test_cli_query_commands_default_compact_and_preserve_full(self):
+        migrate_project(self.root)
+        started = self.start(topic="compact-query")
+        worktree_path = Path(started["worktree"])
+        wf_id = started["workflow_id"]
+        self.command(worktree_path, "end", "--result", "completed", "--note", "done", "--attempt-state", "negative")
+        git(worktree_path, ["add", "."])
+        git(worktree_path, ["commit", "-m", "done compact-query"])
+        closed = self.command(self.root, "workflow", "close", wf_id, "--cleanup", "--confirmed")
+        self.assertEqual(closed["status"], "archived")
+
+        # Default workflow list excludes archived workflows; --full returns all.
+        compact_list = self.command(self.root, "workflow", "list")
+        self.assertFalse(any(item["workflow_id"] == wf_id for item in compact_list))
+        full_list = self.command(self.root, "workflow", "list", "--full")
+        self.assertTrue(any(item["workflow_id"] == wf_id and item["status"] == "archived" for item in full_list))
+
+        # Default status --all excludes completed/archived tasks; --full includes full tasks/conflicts.
+        compact_status = self.command(self.root, "status", "--all")
+        self.assertEqual(compact_status["tasks"], [])
+        self.assertEqual(compact_status["pending_conflicts_count"], 0)
+        self.assertNotIn("pending_conflicts", compact_status)
+        full_status = self.command(self.root, "status", "--all", "--full")
+        self.assertTrue(any(t["task_id"] == started["task_id"] for t in full_status["tasks"]))
+        self.assertIn("conflicts", full_status)
+
+        # Default workflow show returns compact summary without closure_json; --full returns full snapshot.
+        compact_show = self.command(self.root, "workflow", "show", wf_id)
+        self.assertNotIn("closure_json", compact_show["workflow"])
+        self.assertIn("recent_history", compact_show)
+        full_show = self.command(self.root, "workflow", "show", wf_id, "--full")
+        self.assertIn("history", full_show)
+        self.assertIn("context", full_show)
+
+        # Default version keeps template_hashes; version --compact omits template_hashes cleanly on one line.
+        plain_ver = self.command(self.root, "version")
+        self.assertIn("template_hashes", plain_ver)
+        compact_ver_proc = invoke_workflow(self.root, ["version", "--compact"])
+        self.assertEqual(compact_ver_proc.returncode, 0, compact_ver_proc.stderr)
+        self.assertEqual(len(compact_ver_proc.stdout.strip().splitlines()), 1)
+        compact_ver = json.loads(compact_ver_proc.stdout)
+        self.assertIn("application_version", compact_ver)
+        self.assertNotIn("template_hashes", compact_ver)
+
+    def test_interrupted_stable_start_can_recover_without_deadlock_or_abandon_cleanly(self):
+        registry = self.activate()
+        base = git(self.root, ["rev-parse", "main"]).stdout.strip()
+
+        first = registry.reserve(self.root, "20261127", track="stable")
+        registry.prepare(
+            first["task_id"],
+            [
+                "start",
+                first["task_id"],
+                "--kind",
+                "docs",
+                "--scope",
+                "recover interrupted start",
+                "--acceptance",
+                "done",
+                "--track",
+                "stable",
+                "--git-commit",
+                "never",
+            ],
+            base,
+        )
+        recovered = self.command(self.root, "task", "recover")
+        self.assertEqual(recovered["task_id"], first["task_id"])
+        self.assertTrue(recovered["recovered"])
+        self.assertEqual(registry.task(first["task_id"])["status"], "active")
+        self.command(self.root, "end", "--result", "completed", "--note", "recovered ok")
+        self.assertEqual(registry.task(first["task_id"])["status"], "completed")
+
+        second = registry.reserve(self.root, "20261127", track="stable")
+        registry.prepare(
+            second["task_id"],
+            [
+                "start",
+                second["task_id"],
+                "--kind",
+                "docs",
+                "--scope",
+                "abandon interrupted start",
+                "--acceptance",
+                "done",
+                "--track",
+                "stable",
+                "--git-commit",
+                "never",
+            ],
+            base,
+        )
+        abandoned = self.command(self.root, "task", "abandon", "--reason", "hang before sidecar")
+        self.assertEqual(abandoned["task_id"], second["task_id"])
+        self.assertEqual(abandoned["state"], "abandoned")
+        self.assertEqual(abandoned["pending_events"], 0)
+        self.assertEqual(registry.task(second["task_id"])["status"], "abandoned")
+
+        resumed = self.command(
+            self.root,
+            "start",
+            "--kind",
+            "docs",
+            "--scope",
+            "after abandon",
+            "--acceptance",
+            "done",
+            "--track",
+            "stable",
+            "--git-commit",
+            "never",
+        )
+        self.assertEqual(registry.task(resumed["task_id"])["status"], "active")
+
+    def test_concurrent_stable_start_fails_fast_with_conflict_and_no_hang(self):
+        migrate_project(self.root)
+        args = ["start", "--track", "stable", "--kind", "docs", "--scope", "concurrent stable",
+                "--acceptance", "done", "--git-commit", "never", "--compact"]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: invoke_workflow(self.root, args, timeout=20), range(2)))
+        succeeded = [r for r in results if r.returncode == 0]
+        failed = [r for r in results if r.returncode != 0]
+        self.assertEqual(len(succeeded), 1, results)
+        self.assertEqual(len(failed), 1, results)
+        payload = json.loads(failed[0].stderr)
+        self.assertIn(payload["code"], {"PH-C200", "PH-W100"})
+        self.assertEqual(payload["saved"], "not-started")
+        if payload["code"] == "PH-C200":
+            self.assertTrue(payload.get("blocking_task", {}).get("task_id"))
+
+    def test_concurrent_same_workflow_start_fails_fast_with_conflict(self):
+        migrate_project(self.root)
+        first = self.start("wf-race")
+        wt = Path(first["worktree"])
+        self.command(wt, "end", "--result", "completed", "--note", "done", "--attempt-state", "negative",
+                     "--evidence", "ev", "--conclusion", "neg")
+        args = ["start", "--workflow", first["workflow_id"], "--kind", "docs", "--scope", "second",
+                "--acceptance", "done", "--stage", "none", "--without-stage-reason", "test",
+                "--git-commit", "never", "--compact"]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: invoke_workflow(self.root, args, timeout=20), range(2)))
+        succeeded = [r for r in results if r.returncode == 0]
+        failed = [r for r in results if r.returncode != 0]
+        self.assertEqual(len(succeeded), 1, results)
+        self.assertEqual(len(failed), 1, results)
+        payload = json.loads(failed[0].stderr)
+        self.assertIn(payload["code"], {"PH-C200", "PH-W100"})
+        self.assertEqual(payload["saved"], "not-started")
+        if payload["code"] == "PH-C200":
+            self.assertTrue(payload.get("blocking_task", {}).get("task_id"))
+
+    def test_stable_start_under_held_local_lock_releases_reservation_cleanly(self):
+        registry = self.activate()
+        with mutation_lock(self.root / ".project_hooks", command="other-writer", timeout=1):
+            rejected = invoke_workflow(
+                self.root,
+                ["start", "--track", "stable", "--kind", "docs", "--scope", "locked",
+                 "--acceptance", "done", "--git-commit", "never", "--compact"],
+                timeout=15,
+            )
+        self.assertNotEqual(rejected.returncode, 0)
+        payload = json.loads(rejected.stderr)
+        self.assertEqual(payload["code"], "PH-W100")
+        self.assertEqual(payload["lock_owner"]["command"], "other-writer")
+        self.assertIsNone(registry.active(self.root))
+        self.assertEqual(registry.tasks(), [])
+
+    def test_occupied_stable_start_skips_shared_lock_wait_and_fails_immediately(self):
+        self.activate()
+        started = self.command(self.root, "start", "--track", "stable", "--kind", "docs",
+                               "--scope", "active stable", "--acceptance", "done", "--git-commit", "never")
+        shared_dir = repository_context(self.root).shared_dir
+        with mutation_lock(shared_dir, command="long-shared-op", timeout=1):
+            t0 = time.monotonic()
+            rejected = invoke_workflow(
+                self.root,
+                ["start", "--track", "stable", "--kind", "docs", "--scope", "second stable",
+                 "--acceptance", "done", "--git-commit", "never", "--compact"],
+                timeout=15,
+            )
+            elapsed = time.monotonic() - t0
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertLess(elapsed, 4.0)
+        payload = json.loads(rejected.stderr)
+        self.assertEqual(payload["code"], "PH-C200")
+        self.assertEqual(payload["blocking_task"]["task_id"], started["task_id"])
+        self.assertEqual(payload["saved"], "not-started")
+
+    def test_exploration_start_timeout_raises_registry_error_without_hanging(self):
+        from types import SimpleNamespace
+        from project_hooks.infrastructure.system import multi_worktree as mw
+
+        self.activate()
+        args = SimpleNamespace(
+            task_id=None, workflow=None, predecessor=None, track="experiment", topic="timeout-topic",
+            stage="none", without_stage_reason="test", new_stage=None, previous_stage=None,
+            kind="docs", scope="timeout", acceptance=["done"],
+        )
+        raw = ["start", "--track", "experiment", "--topic", "timeout-topic", "--kind", "docs",
+               "--scope", "timeout", "--acceptance", "done", "--stage", "none",
+               "--without-stage-reason", "test", "--git-commit", "never"]
+        with patch("project_hooks.infrastructure.system.multi_worktree.prepare_checkout"):
+            with patch(
+                "project_hooks.infrastructure.system.multi_worktree.invoke_workflow",
+                side_effect=subprocess.TimeoutExpired(cmd="workflow-monitor", timeout=120),
+            ):
+                with self.assertRaises(RegistryError) as ctx:
+                    mw.start(self.root, args, raw)
+                self.assertIn("超时", str(ctx.exception))
 
 
 if __name__ == "__main__":

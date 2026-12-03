@@ -2,15 +2,23 @@
 
 ## Unreleased
 
+## 3.0.0 - 2026-11-27
+
+- Refactor the Desktop Dashboard to a strictly read-only, page-scoped architecture: slim `overview` payloads by ~85.8% (removing unused review payloads and duplicates), add a `settings` fast-path (1.7 KB / ~116 ms) with lazy-loaded raw events, and strip dead write-form action specs/JS/CSS bloat.
+- Support unified single-clone parallel multi-worktree execution with automatic `.worktrees/` checkouts, conflict isolation, workflow lifecycle views, and clean stale-workflow closure.
+- Add native Antigravity plugin hooks (`SessionStart` cached brief with camelCase/snake_case and `--project` fallback, plus hardened `PreToolUse` guardrails) and deduplicate AI guidance into Template 26 for minimal token overhead.
+- Retire redundant CLI aliases (`state update`, `attempt update`, `archive-attempt`, legacy migration commands) and unused tables while preserving append-only `events.jsonl` replay, `.codex/` fallback, and local `--from-exe` + GitHub Release update checks.
+- Slim the Windows single-file EXE (`workflow-monitor.exe`) from ~19.15 MB to ~11.39 MB (removing Tcl/Tk, `tzdata`, Win7/8 UCRT DLLs, and unused libraries/assets while preserving `pycparser`, `libssl`, and required WebView2 runtimes).
+- Harden Windows write paths with transient `PermissionError` (`WinError 5/32/33`) retry/backoff on atomic replacements, lock publishing, and cleanup; make `snapshot()` honor `.gitignore`, prune `software_input_files()`/`files_under()`, short-circuit clean `reconcile_plan()`, and support recovering or abandoning interrupted `start` reservations without self-deadlock.
+- Fail fast on concurrent same-track/same-worktree `start` with structured `PH-C200` / `PH-W100` receipts (avoiding global lock stalls and `starting` reservation leaks), enforce `DEVNULL` stdin and timeouts on child workflow/Git invocations, and fix Windows `ctypes` PID liveness checks and stale-lock deadline enforcement.
+- Speed up the full test suite (982s -> ~315s, 77% branch coverage) via dynamic test-class sharding, seed copytrees, and in-process CLI persistence testing.
 - Add an optional research understanding guide with managed installation and a Dashboard entry.
 - Show archive and Git merge status independently in search, with separate filters and archived records hidden by default.
 - Support verified local EXE upgrades with per-build caches, source comparison and explicit template conflict receipts.
 - Bundle test build notes and fingerprint packaged guides; expose notes through CLI and About.
-
 - Keep the Windows executable filename fixed as `workflow-monitor.exe`; identify local test builds in version metadata as `<version>-test.<YYYYMMDD>.<build-id>` and prevent test-channel builds from producing release manifests.
 - Move programs out of resource tracking into a root `program/` directory and add a conflict-safe, audited migration from `resources/analysis/`.
-- Add a successful exploration archive command after verified integration into main, and report archive-attempt state errors before unrelated repository integrity failures.
-- Add a supported, audited workflow for redacting privacy-sensitive values from event additions after a trusted Git baseline, while preserving event IDs, unrelated evidence, and the append-only baseline.
+- Add a successful exploration archive command after verified integration into main, and add a supported privacy migration workflow for uncommitted event additions.
 
 ## 2.1.0 - 2026-09-30
 

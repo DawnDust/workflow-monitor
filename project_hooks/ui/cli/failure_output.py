@@ -9,6 +9,12 @@ def failure_result(c, exc, diagnostic, root, before_events):
     for key in ("retryable", "retry_after_seconds", "lock_owner"):
         if key in diagnostic:
             result[key] = diagnostic[key]
+    blocking_task = getattr(exc, "blocking_task", None)
+    if isinstance(blocking_task, dict):
+        result["blocking_task"] = blocking_task
+        result["task_id"] = blocking_task.get("task_id")
+        result["retry"] = "wait-or-inspect"
+        result["next_action"] = "status --all"
     if before_events is None:
         result["saved"] = "not-started"
     if root is None:
@@ -22,7 +28,11 @@ def failure_result(c, exc, diagnostic, root, before_events):
         try:
             active = c.read_active()
         except c.WorkflowError as error:
-            if "没有活动任务" not in str(error):
+            message = str(error)
+            if not any(
+                marker in message
+                for marker in ("没有活动任务", "任务启动尚未完成", "任务已暂停或阻塞")
+            ):
                 raise
             active = None
         if active:
@@ -30,8 +40,9 @@ def failure_result(c, exc, diagnostic, root, before_events):
             checkpoints = [e for e in events if e.get("task_id") == active["task_id"] and e["event_type"] == "task.checkpointed"]
             result["last_checkpoint"] = checkpoints[-1]["event_id"] if checkpoints else None
             pending = active.get("pending_report") or active.get("pending_start") or active.get("recovery_phase") == "finishing"
-            result["retry"] = "recover-first" if pending else "fix-then-retry"
-            result["next_action"] = "task recover" if pending else result["next_action"]
+            if not isinstance(blocking_task, dict):
+                result["retry"] = "recover-first" if pending else "fix-then-retry"
+                result["next_action"] = "task recover" if pending else result["next_action"]
             result["logs"] = [str(p) for p in sorted((root / ".project_hooks/verification-logs" / active["task_id"]).glob("*")) if p.is_file()]
         if result["code"] in {"WRITER_LOCKED", "WORKSPACE_BUSY", "PH-W100"}:
             result["retry"] = "retry-after-writer"

@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Iterable
 from pathlib import Path
-from typing import Any
 
 
 DatabaseError = sqlite3.DatabaseError
@@ -97,17 +95,6 @@ class ProjectDatabase:
             "SELECT 1 FROM catalog_items WHERE item_id=?", (item_id,),
         ).fetchone() is not None
 
-    def catalog_path_exists(self, path: str) -> bool:
-        return self._connection.execute(
-            "SELECT 1 FROM catalog_items WHERE path=?", (path,),
-        ).fetchone() is not None
-
-    def conflicting_catalog_path(self, path: str, item_id: str) -> str | None:
-        row = self._connection.execute(
-            "SELECT item_id FROM catalog_items WHERE path=? AND item_id<>?", (path, item_id),
-        ).fetchone()
-        return str(row[0]) if row else None
-
     def catalog_relation_exists(self, relation_id: str) -> bool:
         return self._connection.execute(
             "SELECT 1 FROM catalog_relations WHERE relation_id=?", (relation_id,),
@@ -172,16 +159,6 @@ class ProjectDatabase:
         ).fetchall()
         return {str(row[0]) for row in rows}
 
-    def table_counts(self, tables: Iterable[str]) -> dict[str, int]:
-        allowed = {"events", "task_archive", "handoffs", "project_state", "explorations"}
-        names = list(tables)
-        if any(name not in allowed for name in names):
-            raise ValueError("unsupported projection table")
-        return {
-            name: int(self._connection.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0])
-            for name in names
-        }
-
     def event_count(self) -> int:
         return int(self._connection.execute("SELECT COUNT(*) FROM events").fetchone()[0])
 
@@ -210,7 +187,7 @@ def integrity_check(connection: sqlite3.Connection) -> str:
 def latest_active_task_id(path: Path) -> str | None:
     if not path.is_file():
         return None
-    connection = sqlite3.connect(path)
+    connection = sqlite3.connect(path, timeout=5)
     try:
         row = connection.execute(
             "SELECT task_id FROM active_tasks ORDER BY started_at DESC LIMIT 1"

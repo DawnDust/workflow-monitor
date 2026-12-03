@@ -48,7 +48,7 @@ def parse_time(value):
         return None
 
 
-def project_review(obj, reviews, now, days=14):
+def project_review(obj, reviews, now, days=0):
     """Coverage is exact source versions, not the timestamp of unrelated work."""
     matching = [r for r in reviews if r["payload"].get("object") == obj["object"]
                 and r["branch"] == obj["branch"]]
@@ -61,7 +61,8 @@ def project_review(obj, reviews, now, days=14):
     exact_reviewed_at = last["occurred_at"] if last else None
     legacy_reviewed_at = obj.get("legacy_reviewed_at")
     reviewed_at = exact_reviewed_at or legacy_reviewed_at
-    due = bool(parse_time(exact_reviewed_at) and now >= parse_time(exact_reviewed_at) + timedelta(days=days))
+    reviewed_dt = parse_time(exact_reviewed_at)
+    due = bool(days and days > 0 and reviewed_dt and now >= reviewed_dt + timedelta(days=days))
     status = obj.get("status", "active")
     usage = obj.get("usage", "formal")
     reasons = []

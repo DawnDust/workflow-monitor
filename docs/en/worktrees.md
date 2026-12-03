@@ -1,6 +1,6 @@
 # Project workflows and parallel workspaces
 
-Open the project's `workflow-monitor.exe`. **Workflow** shows the main checkout's lifecycle and delivery status. **Workspaces** lists live status, the last update and uncommitted changes. Expand a row to see its path and conflict sources. **Search** filters tasks, verification receipts, research chapters and registered resources by workspace or branch.
+Open the project's `workflow-monitor.exe`. **Overview** highlights issues, pending decisions, the active Research Chapter and delivery direction. **Workspaces** lists live task cycles across all branches, last update and uncommitted changes. Expand a row to see its path and conflict sources. **History & Search** filters registered resources, Research Chapters and task receipts by workspace or branch.
 
 ## Start and continue work
 
