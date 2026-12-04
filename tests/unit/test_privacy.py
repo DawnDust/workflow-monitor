@@ -285,6 +285,149 @@ class PrivacyTests(unittest.TestCase):
             self.assertIn("email", str(error.exception))
             self.assertNotIn(private_email, str(error.exception))
 
+    def test_latex_math_in_python_and_markdown_does_not_trigger_absolute_path(self) -> None:
+        samples = [
+            ("study.py", r'f"... $\\pi^2/3-\\pi^4/144$ ..."'),
+            ("study.py", r'f"... $\\hat\\beta=\\pi^2/(6\\overline W)$ ..."'),
+            ("study.py", r'"# N08 ... $0.84\\,\\kappa^{-1/2} \\propto F^{-1/2}$"'),
+            ("study.py", r'f"... $\\sqrt{{2/(\\pi C)}}$ ..."'),
+            ("study.py", r'f"$\\pi/2$ and $\\tau_c/t$"'),
+            ("study.py", r'f"\\pi^2/3 - \\kappa^{-1/2}"'),
+            ("study.py", r'ax.set_title(r"$C:\mathrm{x}$")'),
+            ("paper.tex", r"$f:\mathbb{R}\to\mathbb{R}$"),
+            ("theory.md", r"$$ a & b \\x\to y $$"),
+            ("theory.md", r"$\\hat\beta$"),
+            ("script.py", r'"line1\\nfoo/bar"'),
+        ]
+        for path, text in samples:
+            with self.subTest(path=path, text=text):
+                self.assertEqual(added_line_categories(text, path), set())
+                self.assertEqual(sanitize_public_text(text), text)
+
+    def test_real_unc_drive_and_posix_paths_remain_detected(self) -> None:
+        bs = chr(92)
+        samples = [
+            ("cfg.txt", bs * 2 + "server" + bs + "share"),
+            ("cfg.txt", bs * 2 + "server" + bs + "share" + bs + "file.txt"),
+            ("cfg.txt", bs * 2 + "192.168.1.1" + bs + "share"),
+            ("cfg.txt", bs * 2 + "fs.corp.local" + bs + "dept" + bs + "doc.pdf"),
+            ("cfg.txt", bs * 2 + "server" + bs + "share/sub/file.txt"),
+            ("cfg.txt", bs * 2 + "MY-PC" + bs + "C$" + bs + "Users" + bs + "alice"),
+            ("cfg.txt", bs * 2 + "?" + bs + "C:" + bs + "Users" + bs + "alice" + bs + "file.txt"),
+            ("cfg.py", "C:" + bs + "Users" + bs + "alice" + bs + "paper.tex"),
+            ("cfg.py", "D:" + "/data/secret.csv"),
+            ("note.md", "Cost $5, file C:" + bs + "text" + bs + "secret.txt"),
+            ("note.md", "Formula $x$ in C:" + bs + "text.txt"),
+            ("note.md", "$C:" + bs + "Users" + bs + "alice$"),
+            ("cfg.py", "path = r\"C:" + bs + "text\"; cost = \"$5\""),
+            ("note.md", "Cost $5, path " + bs * 2 + "server" + bs + "text" + bs + "secret.txt"),
+            ("cfg.sh", "/" + "home/alice/project"),
+            ("cfg.sh", "/" + "Users/alice/project"),
+        ]
+        for path, text in samples:
+            with self.subTest(path=path, text=text):
+                self.assertEqual(added_line_categories(text, path), {"absolute_path"})
+                redacted = sanitize_public_text(text)
+                self.assertEqual(added_line_categories(redacted, path), set())
+
+    def test_sql_and_non_secret_placeholders_do_not_trigger_credential(self) -> None:
+        samples = [
+            ("registry.py", '"DELETE FROM tasks WHERE task_id=? AND status=\'starting\' AND revision=0 AND token=?"'),
+            ("registry.py", '"SELECT * FROM t WHERE token=?1"'),
+            ("registry.py", '"SELECT * FROM t WHERE token=%s"'),
+            ("registry.py", '"SELECT * FROM t WHERE token=%(token)s"'),
+            ("registry.py", '"SELECT * FROM t WHERE (token=?)"'),
+            ("registry.py", '"SELECT * FROM t WHERE (token=%(token)s)"'),
+            ("registry.py", r'"SELECT * FROM t WHERE token=?\n"'),
+            ("registry.py", '"SELECT * FROM t WHERE token=:token"'),
+            ("registry.py", '"SELECT * FROM t WHERE token=:1"'),
+            ("registry.py", '"SELECT * FROM t WHERE token=$1"'),
+            ("registry.py", '"SELECT * FROM t WHERE token=@param"'),
+            ("app.py", "def start(token=None):"),
+            ("app.js", "const cfg = { token: null };"),
+            ("app.rb", "token = nil"),
+            ("app.js", "token = undefined"),
+            ("cli.py", "click.option('--p', password=True)"),
+            ("cli.py", "click.option('--p', password=False)"),
+            ("app.py", 'token=""'),
+            ("app.py", "token=''"),
+            ("app.py", "if token == expected:"),
+            ("events.jsonl", '{"note":"token=<redacted>"}'),
+            ("events.jsonl", '{"url":"https://example.org/a?token=<redacted>&p=1"}'),
+        ]
+        for path, text in samples:
+            with self.subTest(path=path, text=text):
+                self.assertEqual(added_line_categories(text, path), set())
+                self.assertEqual(sanitize_public_text(text), text)
+
+        self.assertEqual(added_line_categories('{"api_key":""}', "data.json"), set())
+        self.assertEqual(added_line_categories('{"api_key":"<redacted>"}', "data.json"), set())
+        self.assertEqual(
+            added_json_findings('{\n  "api_key":\n  ""\n}\n', {3: '  ""'}),
+            set(),
+        )
+        self.assertEqual(
+            added_json_findings('{\n  "api_key":\n  "<redacted>"\n}\n', {3: '  "<redacted>"'}),
+            set(),
+        )
+
+    def test_real_credentials_remain_detected_and_redaction_is_idempotent(self) -> None:
+        tok = "to" + "ken"
+        pwd = "pass" + "word"
+        key_name = "api_" + "key"
+        csec = "client_" + "secret"
+        samples = [
+            ("cfg.py", f"{tok}=abc123", "abc123"),
+            ("cfg.py", f'{pwd}="secret"', "secret"),
+            ("cfg.py", f"{pwd}='secret'", "secret"),
+            ("cfg.py", f"{key_name}=my_real_key_123", "my_real_key_123"),
+            ("cfg.yaml", f"{csec}: supersecret", "supersecret"),
+            ("cfg.py", f'if ({tok} := "secret"):', "secret"),
+            ("cfg.py", f"connect({tok}=abc123)", "abc123"),
+            ("db.py", f'"WHERE {tok} = \'hardcoded-secret\'"', "hardcoded-secret"),
+            ("cfg.py", f'{pwd}="None"', "None"),
+            ("cfg.py", f'{pwd}="@admin123"', "@admin123"),
+            ("cfg.py", f"{pwd}=$2b$12$abcdef123456", "$2b$12$abcdef123456"),
+            ("cfg.py", f"https://example.org/data?view=summary&{tok}=abc123&part=2", "abc123"),
+        ]
+        for path, text, secret_value in samples:
+            with self.subTest(path=path, text=text):
+                self.assertEqual(added_line_categories(text, path), {"credential"})
+                redacted = sanitize_public_text(text)
+                self.assertIn("<redacted>", redacted)
+                self.assertNotIn(secret_value, redacted)
+                self.assertEqual(added_line_categories(redacted, path), set())
+                self.assertEqual(sanitize_public_text(redacted), redacted)
+
+        self.assertEqual(
+            sanitize_public_text(f"connect({tok}=abc123)"),
+            f"connect({tok}=<redacted>)",
+        )
+
+    def test_staged_privacy_allows_python_latex_math_and_sql_placeholders(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = self._clone_seed(directory)
+            script = root / "study.py"
+            script.write_text("# baseline\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-qm", "baseline"], check=True)
+
+            script.write_text(
+                "# baseline\n"
+                + r'label1 = f"... $\\pi^2/3-\\pi^4/144$ ..."' + "\n"
+                + r'label2 = f"... $\\hat\\beta=\\pi^2/(6\\overline W)$ ..."' + "\n"
+                + r'label3 = "# N08 ... $0.84\\,\\kappa^{-1/2} \\propto F^{-1/2}$"' + "\n"
+                + r'label4 = f"... $\\sqrt{{2/(\\pi C)}}$ ..."' + "\n"
+                + r'label5 = r"$C:\mathrm{x}$"' + "\n"
+                + 'sql = "DELETE FROM tasks WHERE task_id=? AND status=\'starting\' AND revision=0 AND token=?"\n'
+                + "def lookup(token=None):\n"
+                + "    return token == None\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "-C", str(root), "add", "."], check=True)
+            with patch.object(commands, "ROOT", root):
+                commands.check_staged_privacy()
+
 
 if __name__ == "__main__":
     unittest.main()

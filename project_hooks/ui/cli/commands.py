@@ -252,9 +252,21 @@ def command_is_read_only(args: argparse.Namespace) -> bool:
         return True
     if args.command == "db" and args.db_command in {"status", "verify"}:
         return True
+    if args.command == "exploration" and (
+        args.exploration_command == "archive-validated"
+        and getattr(args, "cleanup", False)
+        and not getattr(args, "confirmed", False)
+    ):
+        return True
+    if args.command == "privacy" and (
+        args.privacy_command == "sanitize-events"
+        and not getattr(args, "apply", False)
+    ):
+        return True
     if args.command == "catalog" and (
         args.catalog_command in {"list", "show", "context"}
         or (args.catalog_command == "reconcile" and not args.apply)
+        or (args.catalog_command in {"scan", "ingest", "bulk-update"} and getattr(args, "dry_run", False))
         or (args.catalog_command == "folder" and args.folder_command in {"list", "index"})
     ):
         return True
@@ -1888,19 +1900,41 @@ def prepare_pr() -> dict:
             "network_actions_performed": False}
 
 
-def archive_validated_exploration(branch_ref: str) -> dict:
-    record = read_active()
-    current = assert_active_branch(record)
-    default = branch_policy()["default_branch"]
-    if current != default or record["git"]["track"] != "stable":
-        raise WorkflowError(f"成功探索归档必须在 {default} 的 stable 活动任务中运行")
+def archive_validated_exploration(
+    branch_ref: str,
+    *,
+    cleanup: bool = False,
+    confirmed: bool = False,
+) -> dict:
+    preview_only = cleanup and not confirmed
+    if not preview_only:
+        record = read_active()
+        current = assert_active_branch(record)
+        default = branch_policy()["default_branch"]
+        if current != default or record["git"]["track"] != "stable":
+            raise WorkflowError(f"成功探索归档必须在 {default} 的 stable 活动任务中运行")
     registry = registry_for(ROOT)
     if registry and registry.setting("unified"):
         workflow = next((item for item in registry.workflows()
                          if branch_ref in {item["branch"], "archive/" + item["branch"], item["archive_branch"]}), None)
         if workflow and workflow["workflow_id"] != "main":
-            from ...infrastructure.system.workflow_views import close_workflow
-            return close_workflow(ROOT, workflow["workflow_id"], confirmed=True)
+            from ...infrastructure.system.workflow_views import close_workflow, closure_preview, primary_root
+            preview = closure_preview(primary_root(ROOT), registry, workflow["workflow_id"], cleanup)
+            if preview.get("verdict") != "validated":
+                state = preview.get("verdict") or "无有效探索记录"
+                raise WorkflowError(f"成功归档仅适用于状态为 validated 的探索；当前状态：{state}")
+            if preview_only:
+                return preview
+            return close_workflow(
+                ROOT,
+                workflow["workflow_id"],
+                cleanup=cleanup,
+                confirmed=confirmed if cleanup else True,
+            )
+        if cleanup:
+            raise WorkflowError("找不到对应的统一工作流记录，无法执行 --cleanup；请先运行 workflow list --full 核实")
+    elif cleanup:
+        raise WorkflowError("仅统一工作流模式支持 --cleanup；请先完成 worktree migrate 或手动移除工作树后再归档")
 
     requested = clean_text(branch_ref, "探索分支", 300)
     assert requested is not None

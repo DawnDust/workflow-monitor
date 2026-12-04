@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import struct
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -89,6 +90,48 @@ class PublicReleaseSurfaceTests(unittest.TestCase):
         self.assertEqual([item["locale"] for item in locales], ["en", "zh"])
         for path in (ROOT / ".github").rglob("*.yml"):
             self.assertIsNotNone(yaml.safe_load(path.read_text(encoding="utf-8")), path)
+
+    def test_repo_gitattributes_covers_build_input_files(self) -> None:
+        from project_hooks.infrastructure.git.build_identity import BUILD_INPUT_PATHS
+        from project_hooks.infrastructure.system.project_manager import (
+            GITATTRIBUTES_BEGIN,
+            GITATTRIBUTES_BLOCK,
+            GITATTRIBUTES_END,
+            extract_block,
+        )
+
+        attributes_text = (ROOT / ".gitattributes").read_text(encoding="utf-8")
+        self.assertEqual(
+            extract_block(attributes_text, GITATTRIBUTES_BEGIN, GITATTRIBUTES_END),
+            GITATTRIBUTES_BLOCK,
+        )
+        listed = subprocess.run(
+            ["git", "ls-files", "-z", "--", *BUILD_INPUT_PATHS],
+            cwd=ROOT,
+            capture_output=True,
+            check=True,
+        )
+        tracked = [item.decode("utf-8") for item in listed.stdout.split(b"\0") if item]
+        self.assertTrue(tracked)
+        checked = subprocess.run(
+            ["git", "check-attr", "-z", "text", "eol", "--stdin"],
+            cwd=ROOT,
+            input=b"\0".join(path.encode("utf-8") for path in tracked) + b"\0",
+            capture_output=True,
+            check=True,
+        )
+        tokens = checked.stdout.split(b"\0")
+        attrs: dict[str, dict[str, str]] = {}
+        for idx in range(0, len(tokens) - 2, 3):
+            rel = tokens[idx].decode("utf-8")
+            name = tokens[idx + 1].decode("utf-8")
+            value = tokens[idx + 2].decode("utf-8")
+            attrs.setdefault(rel, {})[name] = value
+        for rel in tracked:
+            if Path(rel).suffix.lower() in {".png", ".ico"}:
+                self.assertEqual(attrs[rel].get("text"), "unset", rel)
+            else:
+                self.assertEqual(attrs[rel].get("eol"), "lf", rel)
 
     def test_public_runtime_urls_use_canonical_repository(self) -> None:
         paths = (

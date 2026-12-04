@@ -202,6 +202,43 @@ def _merged_in_main_journal(root, workflow_id):
     )
 
 
+DISPOSABLE_CACHE_DIRS = frozenset({
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+})
+DISPOSABLE_CACHE_SUFFIXES = (".pyc", ".pyo")
+DISPOSABLE_ROOT_FILES = frozenset({"workflow-monitor.exe"})
+PROTECTED_IGNORED_ROOTS = frozenset({".venv", "build", "dist", "diagnostics-export"})
+
+
+def _is_disposable_ignored(relative_path: str) -> bool:
+    """Return True only for unambiguously regenerable runtime/test caches.
+
+    Protected directories such as .venv/, build/, dist/, diagnostics-export/, and any
+    user-ignored research output paths intentionally return False.
+    """
+    normalized = relative_path.replace("\\", "/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    normalized = normalized.lstrip("/")
+    parts = tuple(part for part in normalized.split("/") if part and part != ".")
+    if not parts or parts[0] in PROTECTED_IGNORED_ROOTS:
+        return False
+    if any(part in DISPOSABLE_CACHE_DIRS for part in parts[:-1]):
+        return True
+    filename = parts[-1]
+    lower_name = filename.lower()
+    if lower_name.endswith(DISPOSABLE_CACHE_SUFFIXES):
+        return True
+    if filename == ".coverage" or filename.startswith(".coverage."):
+        return True
+    if len(parts) == 1 and lower_name in DISPOSABLE_ROOT_FILES:
+        return True
+    return False
+
+
 def closure_preview(root, registry, workflow_id, cleanup):
     row = registry.workflow(workflow_id) if registry else None
     if not row or workflow_id == "main":
@@ -273,21 +310,29 @@ def closure_preview(root, registry, workflow_id, cleanup):
         blockers.append("请先结束任务并保存探索结论")
     if not branchless_closure and row["status"] == "open" and target and target != ref and git.run(root, ["show-ref", "--verify", "--quiet", "refs/heads/" + target], check=False).returncode == 0:
         blockers.append("归档分支名已存在")
-    ignored, changes = [], []
+    ignored, disposable_ignored, changes = [], [], []
     if path and path.is_dir():
         if not service.owns_checkout(root, {**row, "branch": ref}):
             blockers.append("工作区身份与分支不一致")
         else:
             changes = git.dirty_paths(path)
-            ignored = [name for name in git.run(path, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"]).stdout.split("\0")
-                       if name and not name.startswith(".project_hooks/")]
+            state_prefix = service.settings(path).get("state_dir", ".project_hooks").replace("\\", "/").strip("/") + "/"
+            for raw_name in git.run(path, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"]).stdout.split("\0"):
+                name = raw_name.replace("\\", "/")
+                if not name or name.startswith(state_prefix):
+                    continue
+                if _is_disposable_ignored(name):
+                    disposable_ignored.append(name)
+                else:
+                    ignored.append(name)
             if changes or (cleanup and ignored):
                 blockers.append("先保存已修改、未跟踪或被忽略的工作成果")
     elif path and row["status"] == "open":
         blockers.append("工作区位置失效")
     return {"workflow_id": workflow_id, "branch": ref, "archive_branch": target, "worktree": str(path) if path else None,
             "commit": commit, "cleanup": cleanup, "verdict": verdict, "integration": integration,
-            "uncommitted": changes, "ignored": ignored, "blockers": blockers, "confirmation_required": True}
+            "uncommitted": changes, "ignored": ignored, "disposable_ignored": disposable_ignored,
+            "blockers": blockers, "confirmation_required": True}
 
 
 def apply_closure(root, registry, plan):
@@ -320,4 +365,6 @@ def apply_closure(root, registry, plan):
         registry.set_closure(workflow_id, "archived", plan, plan["archive_branch"])
         if not branchless:
             sync_registry_events(registry)
+    elif cleanup and path and not path.exists():
+        registry.set_closure(workflow_id, "archived", plan, plan["archive_branch"])
     return {**plan, "status": "archived", "removed": bool(cleanup and path and not path.exists())}

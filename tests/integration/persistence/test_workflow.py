@@ -1900,6 +1900,9 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         )
         self.assertNotEqual(rejected.returncode, 0)
         self.assertIn("没有活动任务", rejected.stderr)
+        rejected_scan = self.hooks("catalog", "scan", check=False)
+        self.assertNotEqual(rejected_scan.returncode, 0)
+        self.assertIn("没有活动任务", rejected_scan.stderr)
 
         journal = self.root / "maintenance/events.jsonl"
         legacy = {
@@ -2282,3 +2285,101 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         result = json.loads(self.end(task_id).stdout)
         self.assertEqual(result["stage_review"]["result"], "reviewed-no-change")
         self.assertEqual(result["stage_review"]["stage_id"], "validation")
+
+    def test_catalog_dry_run_previews_succeed_without_active_task_or_side_effects(self) -> None:
+        from project_hooks.infrastructure.config_paths import resolve_installation_path
+        from project_hooks.infrastructure.persistence.transaction import mutation_lock
+
+        setup_task = "20261204_catalog_dryrun_setup_001"
+        self.start(setup_task)
+        moved_source = self.register_paper("moved-paper", "resources/source/moved-paper.pdf", b"%PDF-move-me")
+        (self.root / "resources/data/existing.csv").write_text("x\n1\n", encoding="utf-8")
+        self.hooks("catalog", "add", "--id", "data-existing", "--kind", "data",
+                   "--title", "Existing Data", "--path", "resources/data/existing.csv")
+        self.update_state()
+        self.end(setup_task)
+        self.assertFalse(json.loads(self.hooks("status").stdout)["active"])
+
+        # Reproduce production friction: unregistered SVGs + a moved registered file, with no active task.
+        for idx in range(1, 5):
+            (self.root / f"resources/reports/fig{idx}.svg").write_text(f"<svg id='{idx}'/>", encoding="utf-8")
+        (self.root / moved_source["path"]).rename(self.root / "resources/translations/moved-paper.pdf")
+        outside = Path(self.temp.name) / "preview-ingest.pdf"
+        outside.write_bytes(b"%PDF-preview-ingest")
+
+        # Confirm check reports the unregistered files.
+        failed_check = self.hooks("check", check=False)
+        self.assertNotEqual(failed_check.returncode, 0)
+        self.assertIn("catalog scan", failed_check.stderr)
+
+        journal = self.root / "maintenance/events.jsonl"
+        journal_before = journal.read_bytes()
+        session_brief = self.root / ".project_hooks/session-brief.md"
+        if session_brief.exists():
+            session_brief.unlink()
+        db_path = self.root / ".project_hooks/maintenance.sqlite3"
+        conn = sqlite3.connect(db_path)
+        try:
+            event_count_before = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        finally:
+            conn.close()
+
+        # 1. catalog scan --dry-run succeeds without an active task and previews all changes accurately.
+        scan_preview = json.loads(self.hooks("catalog", "scan", "--dry-run").stdout)
+        self.assertTrue(scan_preview["dry_run"])
+        changes = {(c["action"], c["path"]) for c in scan_preview["changes"]}
+        for idx in range(1, 5):
+            self.assertIn(("add", f"resources/reports/fig{idx}.svg"), changes)
+        self.assertIn(("reconcile", "resources/translations/moved-paper.pdf"), changes)
+
+        # 2. catalog bulk-update --dry-run succeeds without an active task.
+        bulk_preview = json.loads(self.hooks(
+            "catalog", "bulk-update", "--all", "--add-tag", "preview-tag", "--dry-run",
+        ).stdout)
+        self.assertTrue(bulk_preview["dry_run"])
+        self.assertGreaterEqual(bulk_preview["changed"], 1)
+
+        # 3. catalog ingest --dry-run succeeds without an active task.
+        ingest_preview = json.loads(self.hooks(
+            "catalog", "ingest", str(outside), "--kind", "literature", "--dry-run",
+        ).stdout)
+        self.assertTrue(ingest_preview["dry_run"])
+        self.assertEqual(ingest_preview["target_path"], "resources/source/preview-ingest.pdf")
+
+        # Verify zero mutations across journal, SQLite events, active task, lock file, and session-brief cache.
+        self.assertEqual(journal.read_bytes(), journal_before)
+        conn = sqlite3.connect(db_path)
+        try:
+            event_count_after = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(event_count_after, event_count_before)
+        self.assertFalse(json.loads(self.hooks("status").stdout)["active"])
+        self.assertFalse((self.root / ".project_hooks/writer.lock").exists())
+        self.assertFalse(session_brief.exists())
+
+        # Verify read-only previews bypass mutation_lock and version-mismatch write gates.
+        install_path = resolve_installation_path(self.root)
+        original_install = install_path.read_text(encoding="utf-8")
+        try:
+            install_data = json.loads(original_install)
+            install_data["application_version"] = "0.0.1-old"
+            install_path.write_text(json.dumps(install_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            with mutation_lock(self.root / ".project_hooks", command="external.writer", timeout=0):
+                locked_scan = json.loads(self.hooks("catalog", "scan", "--dry-run").stdout)
+                self.assertTrue(locked_scan["dry_run"])
+                locked_bulk = json.loads(self.hooks(
+                    "catalog", "bulk-update", "--all", "--add-tag", "preview-tag", "--dry-run",
+                ).stdout)
+                self.assertTrue(locked_bulk["dry_run"])
+                locked_ingest = json.loads(self.hooks(
+                    "catalog", "ingest", str(outside), "--kind", "literature", "--dry-run",
+                ).stdout)
+                self.assertTrue(locked_ingest["dry_run"])
+        finally:
+            install_path.write_text(original_install, encoding="utf-8")
+
+        # Verify mutating catalog scan (without --dry-run) STILL requires an active task.
+        rejected_scan = self.hooks("catalog", "scan", check=False)
+        self.assertNotEqual(rejected_scan.returncode, 0)
+        self.assertIn("没有活动任务", rejected_scan.stderr)

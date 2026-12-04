@@ -67,7 +67,34 @@ def _untracked_digests(root: Path, untracked_paths: list[str] | None = None) -> 
     return sorted(values)
 
 
-def _build_input_fingerprint(root: Path, untracked_paths: list[str] | None = None) -> str:
+_BINARY_EXTENSIONS = frozenset({
+    ".png", ".ico", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".cur", ".icns",
+    ".woff", ".woff2", ".ttf", ".otf", ".eot",
+    ".pdf", ".zip", ".gz", ".bz2", ".xz", ".7z", ".tar",
+    ".exe", ".dll", ".pyd", ".so", ".dylib", ".whl", ".pyc", ".pyo",
+    ".sqlite", ".sqlite3", ".db", ".bin", ".dat",
+})
+
+
+def _normalize_build_input_bytes(relative: str, content: bytes) -> bytes:
+    """Normalize CRLF -> LF for UTF-8 text build inputs while keeping binaries raw."""
+    if Path(relative).suffix.lower() in _BINARY_EXTENSIONS:
+        return content
+    if b"\x00" in content or b"\r\n" not in content:
+        return content
+    try:
+        content.decode("utf-8")
+    except UnicodeDecodeError:
+        return content
+    return content.replace(b"\r\n", b"\n")
+
+
+def _build_input_fingerprint(
+    root: Path,
+    untracked_paths: list[str] | None = None,
+    *,
+    normalize_eol: bool = True,
+) -> str:
     """Hash build-input paths by content, independently of the current commit."""
     tracked = _git(root, "ls-files", "-z", "--", *BUILD_INPUT_PATHS)
     relative_paths = set(tracked.split("\0")) if tracked is not None else set()
@@ -78,7 +105,12 @@ def _build_input_fingerprint(root: Path, untracked_paths: list[str] | None = Non
         path = root / relative
         digest.update(relative.encode("utf-8", errors="surrogateescape") + b"\0")
         try:
-            content = path.read_bytes() if path.is_file() else b"<missing>"
+            if path.is_file():
+                content = path.read_bytes()
+                if normalize_eol:
+                    content = _normalize_build_input_bytes(relative, content)
+            else:
+                content = b"<missing>"
         except OSError:
             content = b"<unreadable>"
         digest.update(hashlib.sha256(content).digest())
@@ -99,7 +131,7 @@ def repository_source_identity(root: Path, *, include_legacy: bool = False) -> d
         "source_commit": commit,
         "build_input_fingerprint": build_inputs,
         "source_tree": build_inputs,
-        "source_tree_algorithm": "build-input-content-v3",
+        "source_tree_algorithm": "build-input-content-v4",
         "dirty": bool(status),
     }
     if include_legacy:
@@ -126,8 +158,12 @@ def exe_matches_repository(root: Path, identity: dict | None = None) -> bool | N
     if not expected:
         return None
     algorithm = executable.get("source_tree_algorithm")
-    if executable.get("build_input_fingerprint") or algorithm == "build-input-content-v3":
-        actual = _build_input_fingerprint(root.resolve())
+    if algorithm == "build-input-content-v4" or (
+        algorithm is None and executable.get("build_input_fingerprint")
+    ):
+        actual = _build_input_fingerprint(root.resolve(), normalize_eol=True)
+    elif algorithm == "build-input-content-v3":
+        actual = _build_input_fingerprint(root.resolve(), normalize_eol=False)
     else:
         repository = repository_source_identity(root, include_legacy=True)
         if algorithm == "git-worktree-v2":

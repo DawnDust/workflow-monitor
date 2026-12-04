@@ -581,7 +581,7 @@ def folder_command(args: argparse.Namespace, runtime: CatalogRuntime):
 
 
 def scan_items(args: argparse.Namespace, runtime: CatalogRuntime) -> dict:
-    record, branch = runtime.write_context()
+    write_context = None if args.dry_run else runtime.write_context()
     if bool(args.root) != bool(args.kind):
         raise CatalogError("指定扫描目录时必须同时提供 --root 和 --kind")
     roots: list[tuple[Path, str]] = []
@@ -642,6 +642,14 @@ def scan_items(args: argparse.Namespace, runtime: CatalogRuntime) -> dict:
                 discovered[relative] = (path, kind if args.root else inferred)
     actions = [{"action": "reconcile", "item_id": i["item_id"], "path": i["path"]} for i in reconciliation["repairs"]]
     events = list(reconciliation["events"])
+
+    def _emit_upsert(payload: dict) -> None:
+        if write_context is not None:
+            record, branch = write_context
+            events.append(runtime.emit(
+                "catalog.item_upserted", branch=branch, task_id=record["task_id"], payload=payload
+            ))
+
     for item in bundle_items:
         relative = str(item["path"])
         in_scope = any(
@@ -659,18 +667,12 @@ def scan_items(args: argparse.Namespace, runtime: CatalogRuntime) -> dict:
             if refreshed["metadata"] != item.get("metadata") or item.get("status") == "missing":
                 refreshed["status"] = "active"
                 actions.append({"action": "update", "item_id": item["item_id"], "path": relative})
-                events.append(runtime.emit(
-                    "catalog.item_upserted", branch=branch, task_id=record["task_id"],
-                    payload=catalog_item_payload(refreshed),
-                ))
+                _emit_upsert(catalog_item_payload(refreshed))
         elif item.get("status") != "missing":
             missing = dict(item)
             missing["status"] = "missing"
             actions.append({"action": "missing", "item_id": item["item_id"], "path": relative})
-            events.append(runtime.emit(
-                "catalog.item_upserted", branch=branch, task_id=record["task_id"],
-                payload=catalog_item_payload(missing),
-            ))
+            _emit_upsert(catalog_item_payload(missing))
     for relative, (path, kind) in sorted(discovered.items()):
         current = existing.get(relative)
         metadata = dict(current.get("metadata", {})) if current else {}
@@ -697,9 +699,7 @@ def scan_items(args: argparse.Namespace, runtime: CatalogRuntime) -> dict:
             item["status"] = "active"
         payload = catalog_item_payload(item)
         actions.append({"action": "add" if current is None else "update", "item_id": item["item_id"], "path": relative})
-        events.append(runtime.emit(
-            "catalog.item_upserted", branch=branch, task_id=record["task_id"], payload=payload
-        ))
+        _emit_upsert(payload)
     discovered_paths = set(discovered)
     for relative, item in existing.items():
         if is_simulation_bundle(item):
@@ -710,9 +710,7 @@ def scan_items(args: argparse.Namespace, runtime: CatalogRuntime) -> dict:
             item["status"] = "missing"
             payload = catalog_item_payload(item)
             actions.append({"action": "missing", "item_id": item["item_id"], "path": relative})
-            events.append(runtime.emit(
-                "catalog.item_upserted", branch=branch, task_id=record["task_id"], payload=payload
-            ))
+            _emit_upsert(payload)
     if events and not args.dry_run:
         runtime.persist(events)
     return {
@@ -1083,7 +1081,7 @@ def configure_catalog_parser(subparsers) -> None:
     scan_parser = catalog_sub.add_parser("scan")
     scan_parser.add_argument("--root")
     scan_parser.add_argument("--kind", choices=RESOURCE_KINDS)
-    scan_parser.add_argument("--dry-run", action="store_true")
+    scan_parser.add_argument("--dry-run", action="store_true", help="仅预览变更，不写入账本（无需活动任务）")
     list_parser = catalog_sub.add_parser("list")
     add_catalog_filters(list_parser)
     show_parser = catalog_sub.add_parser("show")

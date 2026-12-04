@@ -10,19 +10,19 @@ _EMAIL = re.compile(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b")
 _WINDOWS_PATH = re.compile(
     r"(?i)(?<![\w])(?:"
     r"[a-z]:[\\/][^\\/\s\"'<>，。；;]+(?:[\\/][^\\/\s\"'<>，。；;]+)*"
-    r"|\\\\[^\\/\s\"'<>，。；;]+[\\/][^\\/\s\"'<>，。；;]+"
+    r"|(?<!\\)\\\\(?:[A-Za-z0-9._-]+|\[[0-9A-Fa-f:]+\]|\?)\\[^\\/\s\"'<>，。；;]+"
     r"(?:[\\/][^\\/\s\"'<>，。；;]+)*"
     r")"
 )
 _HOME_PATH = re.compile(r"(?i)(?<![\w.])/(?:home|users)/[^\s\"'<>，。；;]+")
 _URL_SECRET = re.compile(
     r"(?i)([?&](?:api[_-]?key|access[_-]?token|client[_-]?secret|"
-    r"password|passwd|token|secret|authorization|key)=)[^&#\s\"']+"
+    r"password|passwd|token|secret|authorization|key)=)([^&#\s\"']+)"
 )
 _ASSIGNMENT = re.compile(
     r"(?i)(\b(?:api[_-]?key|access[_-]?token|client[_-]?secret|"
-    r"password|passwd|token|secret|authorization)\b\s*[:=]\s*)"
-    r"(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;&#，；。]+)"
+    r"password|passwd|token|secret|authorization)\b\s*(?::=?|=(?!=))\s*)"
+    r"(\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;&#，；。\"']+)"
 )
 _TOKEN = re.compile(
     r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
@@ -55,21 +55,92 @@ _MATH_DELIMITER = re.compile(
     + re.escape(_BACKSLASH + "[") + ")"
 )
 _LATEX_COMMANDS = frozenset({
-    "alpha", "beta", "cdot", "frac", "gamma", "infty", "lambda", "left",
-    "mapsto", "mathbb", "mathbf", "mathrm", "nabla", "omega", "operatorname",
-    "partial", "right", "sigma", "sqrt", "text", "theta", "times", "to",
+    "alpha", "approx", "bar", "begin", "beta", "boldsymbol", "cdot", "chi",
+    "cos", "delta", "ddot", "div", "dot", "ell", "end", "epsilon", "equiv",
+    "eta", "exists", "exp", "forall", "frac", "gamma", "geq", "hat", "hbar",
+    "infty", "int", "kappa", "lambda", "left", "leftarrow", "leq", "lim",
+    "ln", "mapsto", "mathbb", "mathbf", "mathcal", "mathfrak", "mathrm",
+    "mathscr", "mu", "nabla", "neq", "nu", "omega", "operatorname", "oplus",
+    "otimes", "overline", "partial", "phi", "pi", "pm", "prod", "propto",
+    "psi", "qquad", "quad", "rho", "right", "rightarrow", "sigma", "sim",
+    "simeq", "sin", "sqrt", "subset", "sum", "supset", "tan", "tau", "text",
+    "theta", "tilde", "times", "to", "varepsilon", "varphi", "vec", "xi",
+    "zeta",
 })
+_LATEX_SEGMENT = re.compile(r"(?i)^([a-z]+)(?:$|[{}^_()$,;=+\-*])")
+_REDACTED_VALUE = re.compile(r"(?i)^<redacted(?:-[a-z-]+)?>$")
+_PLACEHOLDER_UNQUOTED = re.compile(
+    r"(?i)^(?:"
+    r"\?(?:\d+)?"
+    r"|%s"
+    r"|%\([a-z_][a-z0-9_]*\)s"
+    r"|:[a-z_][a-z0-9_]*"
+    r"|:\d+"
+    r"|\$\d+"
+    r"|@[a-z_][a-z0-9_]*"
+    r"|none|null|nil|undefined|true|false"
+    r")$"
+)
+
+
+def _split_unbalanced_suffix(value: str) -> tuple[str, str]:
+    """Separate trailing syntax closers or literal line-break escapes from an unquoted token."""
+    pairs = {")": "(", "]": "[", "}": "{"}
+    end = len(value)
+    while end > 0:
+        if end >= 2 and value[end - 2] == _BACKSLASH and value[end - 1] in {"n", "r", "t"}:
+            end -= 2
+            continue
+        if value[end - 1] == ":":
+            end -= 1
+            continue
+        closer = value[end - 1]
+        if closer in pairs:
+            opener = pairs[closer]
+            if value[:end].count(closer) > value[:end].count(opener):
+                end -= 1
+                continue
+        break
+    return value[:end], value[end:]
+
+
+def _is_placeholder_secret(raw_value: str) -> bool:
+    if len(raw_value) >= 2 and raw_value[0] == raw_value[-1] and raw_value[0] in {"'", '"'}:
+        inner = raw_value[1:-1]
+        return inner == "" or bool(_REDACTED_VALUE.fullmatch(inner))
+    core, _ = _split_unbalanced_suffix(raw_value)
+    if not core:
+        return True
+    return bool(_REDACTED_VALUE.fullmatch(core) or _PLACEHOLDER_UNQUOTED.fullmatch(core))
+
+
+def _redact_secret_match(match: re.Match[str]) -> str:
+    raw_value = match.group(2)
+    if _is_placeholder_secret(raw_value):
+        return match.group()
+    if len(raw_value) >= 2 and raw_value[0] == raw_value[-1] and raw_value[0] in {"'", '"'}:
+        return f"{match.group(1)}<redacted>"
+    _, suffix = _split_unbalanced_suffix(raw_value)
+    return f"{match.group(1)}<redacted>{suffix}"
 
 
 def sanitize_public_text(value: str) -> str:
     """Keep the surrounding evidence while removing likely personal data."""
     value = _PRIVATE_KEY_BLOCK.sub("<redacted-private-key>", value)
-    value = _URL_SECRET.sub(r"\1<redacted>", value)
-    value = _ASSIGNMENT.sub(r"\1<redacted>", value)
+    value = _URL_SECRET.sub(_redact_secret_match, value)
+    value = _ASSIGNMENT.sub(_redact_secret_match, value)
     value = _TOKEN.sub("<redacted-token>", value)
     value = _PRIVATE_KEY.sub("<redacted-private-key>", value)
     value = _EMAIL.sub("<redacted-email>", value)
-    value = _WINDOWS_PATH.sub("<redacted-path>", value)
+    text = value
+    value = _WINDOWS_PATH.sub(
+        lambda match: (
+            match.group()
+            if _MATH_DELIMITER.search(text, 0, match.start()) and _is_latex_command_path(match)
+            else "<redacted-path>"
+        ),
+        text,
+    )
     return _HOME_PATH.sub("<redacted-path>", value)
 
 
@@ -88,13 +159,26 @@ def sanitize_public_payload(value: object) -> object:
 
 
 def _is_latex_command_path(match: re.Match[str]) -> bool:
-    """Avoid interpreting TeX control words after a drive-like math token as paths."""
+    """Avoid interpreting TeX control words in math context as Windows paths."""
     value = match.group()
-    drive = re.match(r"(?i)^[a-z]:[\\/](.+)$", value)
-    if not drive:
+    drive = re.match(r"(?i)^[a-z]:\\(.+)$", value)
+    if drive:
+        segments = drive.group(1).split("\\")
+    else:
+        unc = re.match(r"(?i)^\\\\([a-z]+)\\(.+)$", value)
+        if not unc:
+            return False
+        host = unc.group(1)
+        if len(host) > 1 and host.lower() not in _LATEX_COMMANDS:
+            return False
+        segments = unc.group(2).split("\\")
+    if any("/" in segment for segment in segments):
         return False
-    command = re.match(r"(?i)([a-z]+)\b", drive.group(1))
-    return bool(command and command.group(1).lower() in _LATEX_COMMANDS)
+    for segment in segments:
+        command = _LATEX_SEGMENT.match(segment)
+        if not command or command.group(1).lower() not in _LATEX_COMMANDS:
+            return False
+    return True
 
 
 def sensitive_categories(
@@ -110,10 +194,16 @@ def sensitive_categories(
     if scan_paths:
         paths = [] if regex_definition else list(_WINDOWS_PATH.finditer(value))
         if markdown_math:
-            paths = [item for item in paths if not _is_latex_command_path(item)]
+            paths = [
+                item for item in paths
+                if not (_MATH_DELIMITER.search(value, 0, item.start()) and _is_latex_command_path(item))
+            ]
         if paths or _HOME_PATH.search(value):
             categories.add("absolute_path")
-    if _URL_SECRET.search(value) or _ASSIGNMENT.search(value):
+    if (
+        any(not _is_placeholder_secret(match.group(2)) for match in _URL_SECRET.finditer(value))
+        or any(not _is_placeholder_secret(match.group(2)) for match in _ASSIGNMENT.finditer(value))
+    ):
         categories.add("credential")
     if _PRIVATE_KEY.search(value):
         categories.add("private_key")
@@ -127,7 +217,10 @@ def added_line_categories(value: str, path: str) -> set[str]:
     suffix = path.lower().rsplit(".", 1)[-1] if "." in path.rsplit("/", 1)[-1] else ""
     if suffix == "json":
         categories = sensitive_categories(value, scan_paths=False)
-        if _JSON_CREDENTIAL.search(value):
+        if any(
+            not _is_placeholder_secret(f'"{match.group(1)}"')
+            for match in _JSON_CREDENTIAL.finditer(value)
+        ):
             categories.add("credential")
         decoded: list[str] = []
         for match in _JSON_STRING.finditer(value):
@@ -145,10 +238,8 @@ def added_line_categories(value: str, path: str) -> set[str]:
             # Malformed or non-string JSON syntax stays conservative for paths too.
             categories.update(sensitive_categories(value))
         return categories
-    if suffix in {"md", "markdown", "mdown", "mkd"}:
-        math_context = bool(_MATH_DELIMITER.search(value))
-        return sensitive_categories(value, markdown_math=math_context)
-    return sensitive_categories(value)
+    math_context = bool(_MATH_DELIMITER.search(value))
+    return sensitive_categories(value, markdown_math=math_context)
 
 
 def added_json_findings(document: str, added_lines: dict[int, str]) -> set[tuple[int, str]]:
@@ -186,6 +277,14 @@ def added_json_findings(document: str, added_lines: dict[int, str]) -> set[tuple
         except json.JSONDecodeError:
             continue
         if not isinstance(key, str) or key.lower() not in _JSON_CREDENTIAL_NAMES:
+            continue
+        try:
+            member_value = json.loads(member.group("value"))
+        except json.JSONDecodeError:
+            member_value = None
+        if isinstance(member_value, str) and (
+            member_value == "" or bool(_REDACTED_VALUE.fullmatch(member_value))
+        ):
             continue
         key_line = line_at(member.start("key"))
         value_line = line_at(member.start("value"))

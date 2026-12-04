@@ -510,6 +510,105 @@ class DistributionTests(unittest.TestCase):
         self.assertNotEqual(before["source_commit"], after["source_commit"])
         self.assertEqual(before["build_input_fingerprint"], after["build_input_fingerprint"])
 
+    def test_repository_fingerprint_is_invariant_to_text_crlf_vs_lf(self) -> None:
+        files = {
+            "project_hooks/__init__.py": "VERSION = '3.0.0'\n",
+            "project_hooks/ui/web/assets/app.js": "const ok = true;\nconsole.log(ok);\n",
+            "project_hooks/ui/web/assets/styles.css": "body {\n  color: #111;\n}\n",
+            "project_hooks/ui/web/assets/index.html": "<!doctype html>\n<html></html>\n",
+            "project_hooks/ui/web/assets/mark.svg": "<svg>\n  <circle r='1'/>\n</svg>\n",
+            ".github/workflows/ci.yml": "name: ci\non: [push]\n",
+            "scripts/sign.ps1": "param($x)\nWrite-Output $x\n",
+            "requirements-dev.txt": "coverage==7.6.0\nPyYAML==6.0.2\n",
+            ".coveragerc": "[run]\nbranch = True\n",
+            "TEST_BUILD_NOTES.md": "# Notes\n\nline\n",
+        }
+        for rel, text in files.items():
+            path = self.root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(text.encode("utf-8"))
+        self.commit("lf baseline")
+        lf_repo = repository_source_identity(self.root)
+        self.assertEqual(lf_repo["source_tree_algorithm"], "build-input-content-v4")
+        lf_identity = {
+            "build_input_fingerprint": lf_repo["build_input_fingerprint"],
+            "source_tree": lf_repo["source_tree"],
+            "source_tree_algorithm": lf_repo["source_tree_algorithm"],
+        }
+
+        for rel, text in files.items():
+            (self.root / rel).write_bytes(text.replace("\n", "\r\n").encode("utf-8"))
+        crlf_repo = repository_source_identity(self.root)
+        self.assertEqual(crlf_repo["build_input_fingerprint"], lf_repo["build_input_fingerprint"])
+        self.assertTrue(exe_matches_repository(self.root, lf_identity))
+
+        (self.root / "project_hooks/ui/web/assets/app.js").write_bytes(
+            b"const ok = true;\r\nconsole.log(ok);\n"
+        )
+        self.assertTrue(exe_matches_repository(self.root, lf_identity))
+
+        (self.root / "project_hooks/ui/web/assets/app.js").write_bytes(
+            b"const ok = false;\r\nconsole.log(ok);\r\n"
+        )
+        self.assertFalse(exe_matches_repository(self.root, lf_identity))
+
+    def test_repository_fingerprint_preserves_binary_crlf_bytes(self) -> None:
+        source = self.root / "project_hooks/__init__.py"
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"VERSION = 1\n")
+        png = self.root / "project_hooks/ui/windows/assets/sample.png"
+        png.parent.mkdir(parents=True)
+        png_bytes = b"\x89PNG\r\n\x1a\nPAYLOAD"
+        png.write_bytes(png_bytes)
+        nul_blob = self.root / "project_hooks/blob.custom"
+        nul_bytes = b"\x00\x01\r\n\x02"
+        nul_blob.write_bytes(nul_bytes)
+        non_utf8 = self.root / "project_hooks/raw.unknown"
+        non_utf8_bytes = b"\x80\xff\r\nDATA"
+        non_utf8.write_bytes(non_utf8_bytes)
+        self.commit("binary fixtures")
+        before = repository_source_identity(self.root)["build_input_fingerprint"]
+
+        for path, original in (
+            (png, png_bytes),
+            (nul_blob, nul_bytes),
+            (non_utf8, non_utf8_bytes),
+        ):
+            path.write_bytes(original.replace(b"\r\n", b"\n"))
+            self.assertNotEqual(
+                repository_source_identity(self.root)["build_input_fingerprint"],
+                before,
+                msg=f"binary CRLF byte change was ignored for {path.name}",
+            )
+            path.write_bytes(original)
+        self.assertEqual(repository_source_identity(self.root)["build_input_fingerprint"], before)
+
+    def test_exe_matches_repository_v3_legacy_compatibility(self) -> None:
+        from project_hooks.infrastructure.git.build_identity import _build_input_fingerprint
+
+        source = self.root / "project_hooks/__init__.py"
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"VERSION = 1\n")
+        asset = self.root / "project_hooks/ui/web/assets/app.js"
+        asset.parent.mkdir(parents=True)
+        asset.write_bytes(b"const x = 1;\r\n")
+        self.commit("crlf v3 fixture")
+
+        v3_crlf = _build_input_fingerprint(self.root, normalize_eol=False)
+        v3_identity = {
+            "build_input_fingerprint": v3_crlf,
+            "source_tree": v3_crlf,
+            "source_tree_algorithm": "build-input-content-v3",
+        }
+        self.assertTrue(exe_matches_repository(self.root, v3_identity))
+
+        asset.write_bytes(b"const x = 1;\n")
+        self.assertFalse(exe_matches_repository(self.root, v3_identity))
+        self.assertEqual(
+            _build_input_fingerprint(self.root, normalize_eol=False),
+            _build_input_fingerprint(self.root, normalize_eol=True),
+        )
+
     def test_project_root_is_discovered_from_descendant(self) -> None:
         self.init()
         nested = self.root / "resources/analysis/deep"

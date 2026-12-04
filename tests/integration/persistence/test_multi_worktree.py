@@ -902,6 +902,182 @@ class MultiWorktreeTests(unittest.TestCase):
                     mw.start(self.root, args, raw)
                 self.assertIn("超时", str(ctx.exception))
 
+    def test_cleanup_ignores_disposable_caches_but_still_blocks_protected_ignored_outputs(self):
+        migrate_project(self.root)
+        started = self.start("cache-check")
+        path = Path(started["worktree"])
+        gitignore = path / ".gitignore"
+        gitignore.write_text(gitignore.read_text(encoding="utf-8") + "\noutputs/\n", encoding="utf-8")
+        self.command(path, "end", "--result", "completed", "--note", "done", "--attempt-state", "negative",
+                     "--evidence", "cache test", "--conclusion", "neg")
+        git(path, ["add", "."])
+        git(path, ["commit", "-m", "Commit exploration with custom gitignore"])
+
+        disposable_files = [
+            "__pycache__/mod.pyc",
+            "sub/extra.pyc",
+            ".pytest_cache/v/cache/nodeids",
+            ".coverage",
+            ".coverage.1234",
+            "workflow-monitor.exe",
+        ]
+        for rel in disposable_files:
+            target = path / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"cache")
+
+        wf_id = started["workflow_id"]
+        preview = self.command(self.root, "workflow", "close", wf_id, "--cleanup")
+        self.assertEqual(preview["ignored"], [])
+        self.assertEqual(preview["blockers"], [])
+        for rel in disposable_files:
+            self.assertIn(rel, preview["disposable_ignored"])
+
+        protected_files = ["dist/workflow-monitor.exe", "outputs/result.csv"]
+        for rel in protected_files:
+            target = path / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("important output\n", encoding="utf-8")
+
+        blocked_preview = self.command(self.root, "workflow", "close", wf_id, "--cleanup")
+        self.assertEqual(sorted(blocked_preview["ignored"]), protected_files)
+        self.assertIn("先保存已修改、未跟踪或被忽略的工作成果", blocked_preview["blockers"])
+        rejected = self.command(self.root, "workflow", "close", wf_id, "--cleanup", "--confirmed", success=False)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertTrue(path.is_dir())
+
+        for rel in protected_files:
+            (path / rel).unlink()
+
+        closed = self.command(self.root, "workflow", "close", wf_id, "--cleanup", "--confirmed")
+        self.assertEqual(closed["status"], "archived")
+        self.assertTrue(closed["removed"])
+        self.assertFalse(path.exists())
+
+    def test_archive_validated_cleanup_preview_confirmed_and_post_archive_idempotency(self):
+        migrate_project(self.root)
+        registry = registry_for(self.root)
+
+        # Scenario A: one-step preview (no active stable task) -> confirmed archive + cleanup.
+        alpha = self.start("validated-one-step")
+        alpha_path = Path(alpha["worktree"])
+        self.command(alpha_path, "end", "--result", "completed", "--note", "validated alpha",
+                     "--attempt-state", "validated", "--evidence", "all checks green", "--conclusion", "ready")
+        git(alpha_path, ["add", "."])
+        git(alpha_path, ["commit", "-m", "Validated alpha"])
+
+        git(self.root, ["-c", "core.hooksPath=", "merge", "--squash", alpha["branch"]])
+        git(self.root, ["-c", "core.hooksPath=", "commit", "-m", "Squash merge alpha"])
+
+        for rel in ("__pycache__/x.pyc", ".pytest_cache/v/cache/nodeids"):
+            target = alpha_path / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("cache\n", encoding="utf-8")
+
+        preview = self.command(self.root, "exploration", "archive-validated", alpha["branch"], "--cleanup")
+        self.assertTrue(preview["confirmation_required"])
+        self.assertTrue(preview["cleanup"])
+        self.assertEqual(preview["ignored"], [])
+        self.assertEqual(preview["blockers"], [])
+        self.assertIn("__pycache__/x.pyc", preview["disposable_ignored"])
+        self.assertTrue(alpha_path.is_dir())
+        self.assertEqual(git(self.root, ["show-ref", "--verify", "--quiet", f"refs/heads/{alpha['branch']}"], check=False).returncode, 0)
+
+        unstarted = self.command(
+            self.root, "exploration", "archive-validated", alpha["branch"], "--cleanup", "--confirmed",
+            success=False,
+        )
+        self.assertNotEqual(unstarted.returncode, 0)
+        self.assertTrue(alpha_path.is_dir())
+
+        self.command(self.root, "start", "--track", "stable", "--kind", "docs", "--scope", "archive alpha",
+                     "--acceptance", "done", "--git-commit", "never")
+        archived = self.command(
+            self.root, "exploration", "archive-validated", alpha["branch"], "--cleanup", "--confirmed",
+        )
+        self.assertEqual(archived["status"], "archived")
+        self.assertTrue(archived["cleanup"])
+        self.assertTrue(archived["removed"])
+        self.assertFalse(alpha_path.exists())
+        self.assertEqual(
+            git(self.root, ["show-ref", "--verify", "--quiet", f"refs/heads/archive/{alpha['branch']}"], check=False).returncode,
+            0,
+        )
+        self.assertNotEqual(
+            git(self.root, ["show-ref", "--verify", "--quiet", f"refs/heads/{alpha['branch']}"], check=False).returncode,
+            0,
+        )
+        self.command(self.root, "end", "--result", "completed", "--note", "archived alpha")
+        git(self.root, ["-c", "core.hooksPath=", "add", "."])
+        git(self.root, ["-c", "core.hooksPath=", "commit", "-m", "Record alpha archival"])
+
+        # Scenario B: archive without --cleanup first, then clean up leftover worktree idempotently.
+        beta = self.start("validated-two-step")
+        beta_path = Path(beta["worktree"])
+        self.command(beta_path, "end", "--result", "completed", "--note", "validated beta",
+                     "--attempt-state", "validated", "--evidence", "verified", "--conclusion", "ready")
+        git(beta_path, ["add", "."])
+        git(beta_path, ["commit", "-m", "Validated beta"])
+
+        git(self.root, ["-c", "core.hooksPath=", "merge", "--squash", beta["branch"]])
+        git(self.root, ["-c", "core.hooksPath=", "commit", "-m", "Squash merge beta"])
+
+        self.command(self.root, "start", "--track", "stable", "--kind", "docs", "--scope", "archive beta",
+                     "--acceptance", "done", "--git-commit", "never")
+        first_archive = self.command(self.root, "exploration", "archive-validated", beta["branch"])
+        self.assertEqual(first_archive["status"], "archived")
+        self.assertFalse(first_archive["cleanup"])
+        self.assertFalse(first_archive["removed"])
+        self.assertTrue(beta_path.is_dir())
+
+        (beta_path / ".coverage").write_text("cov\n", encoding="utf-8")
+        second_cleanup = self.command(
+            self.root, "exploration", "archive-validated", beta["branch"], "--cleanup", "--confirmed",
+        )
+        self.assertEqual(second_cleanup["status"], "archived")
+        self.assertTrue(second_cleanup["cleanup"])
+        self.assertTrue(second_cleanup["removed"])
+        self.assertFalse(beta_path.exists())
+        beta_row = registry.workflow(beta["workflow_id"])
+        self.assertIsNone(beta_row["path"])
+        self.assertTrue(json.loads(beta_row["closure_json"])["cleanup"])
+        beta_archive_events = [
+            event for event in load_events(self.root / "maintenance/events.jsonl")
+            if event["event_type"] == "attempt.archived"
+            and event["payload"].get("attempt_id") == beta["workflow_id"]
+        ]
+        self.assertEqual(len(beta_archive_events), 1)
+
+        # Scenario C: archive-validated rejects non-validated unified workflows.
+        gamma = self.start("negative-reject")
+        gamma_path = Path(gamma["worktree"])
+        self.command(gamma_path, "end", "--result", "completed", "--note", "neg",
+                     "--attempt-state", "negative", "--evidence", "disproved", "--conclusion", "no")
+        git(gamma_path, ["add", "."])
+        git(gamma_path, ["commit", "-m", "Negative gamma"])
+
+        rejected_preview = self.command(
+            self.root, "exploration", "archive-validated", gamma["branch"], "--cleanup", success=False,
+        )
+        self.assertNotEqual(rejected_preview.returncode, 0)
+        self.assertIn("validated", rejected_preview.stderr)
+
+        rejected_archive = self.command(
+            self.root, "exploration", "archive-validated", gamma["branch"], success=False,
+        )
+        self.assertNotEqual(rejected_archive.returncode, 0)
+        self.assertIn("validated", rejected_archive.stderr)
+        self.assertEqual(registry.workflow(gamma["workflow_id"])["status"], "open")
+
+    def test_archive_validated_cleanup_rejected_in_non_unified_mode(self):
+        self.activate()
+        rejected = self.command(
+            self.root, "exploration", "archive-validated", "experiment/non-unified", "--cleanup",
+            success=False,
+        )
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("仅统一工作流模式支持 --cleanup", rejected.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
