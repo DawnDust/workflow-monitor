@@ -64,6 +64,7 @@ def project_inventory(root: Path):
 
 
 def reconcile_plan(root: Path, items: list[dict], *, item_id=None) -> dict:
+    root = root.resolve()
     occupied = {str(i["path"]).casefold(): i["item_id"] for i in items if i.get("path")}
     missing = [i for i in items if i.get("path") and i.get("status") != "archived"
                and not (root / i["path"]).exists()]
