@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Harden privacy scanning against false positives in LaTeX math strings (escaped LaTeX commands and math-context drive-like expressions) and SQL/non-secret placeholders (`?`, `%s`, `None`/`null`, `==`, `<redacted>`) while preserving real UNC/drive/POSIX paths and credential detection.
+- Normalize UTF-8 text CRLF/LF line endings in build input fingerprinting (`build-input-content-v4`) with binary protection and legacy `v3` compatibility, and extend `.gitattributes` outside the managed block to cover all software repository text and binary build inputs cleanly.
+- Support `exploration archive-validated --cleanup [--confirmed]` with safe disposable cache classification (`__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `*.pyc`/`*.pyo`, `.coverage*`, root `workflow-monitor.exe`) while keeping `.venv`, `build/`, `dist/`, `diagnostics-export/`, and user-ignored research outputs strictly protected.
+- Allow read-only preview CLI commands (`catalog scan --dry-run`, `catalog ingest --dry-run`, `catalog bulk-update --dry-run`, and `privacy sanitize-events` without `--apply`) to execute without an active task, write lock, or side effects.
+
 ## 3.0.0 - 2026-11-27
 
 - Refactor the Desktop Dashboard to a strictly read-only, page-scoped architecture: slim `overview` payloads by ~85.8% (removing unused review payloads and duplicates), add a `settings` fast-path (1.7 KB / ~116 ms) with lazy-loaded raw events, and strip dead write-form action specs/JS/CSS bloat.

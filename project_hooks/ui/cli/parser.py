@@ -218,6 +218,16 @@ def build_parser() -> argparse.ArgumentParser:
     exploration_sub = exploration.add_subparsers(dest="exploration_command", required=True)
     exploration_archive_parser = exploration_sub.add_parser("archive-validated")
     exploration_archive_parser.add_argument("branch", help="已合入 main 的探索分支或 archive 分支")
+    exploration_archive_parser.add_argument(
+        "--cleanup",
+        action="store_true",
+        help="归档后清理统一工作树目录（未加 --confirmed 时返回只读预览）",
+    )
+    exploration_archive_parser.add_argument(
+        "--confirmed",
+        action="store_true",
+        help="确认执行 --cleanup 工作树移除",
+    )
     configure_catalog_parser(sub)
     db = sub.add_parser("db")
     db_sub = db.add_subparsers(dest="db_command", required=True)

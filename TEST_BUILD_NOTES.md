@@ -2,6 +2,11 @@
 
 ## 待测变化
 
+- **3.0.0 P0 收口修复（隐私误报、跨换行符指纹、归档缓存清理、只读预览）**：
+  - 隐私扫描消除 Python/Markdown 中 LaTeX 数学公式（转义 LaTeX 命令与公式内类盘符片段）误报 `absolute_path` 与 SQL/非密钥占位符（`?`、`%s`、`None`/`null`、`==`、`<redacted>`）误报 `credential`，同时保持真实 UNC/盘符/POSIX 路径与真实凭据检出及脱敏幂等。
+  - 构建输入指纹升级为 `build-input-content-v4`，对非二进制 UTF-8 文本统一按 LF 归一化（保护 `.png`/`.ico` 等二进制原样字节并向后兼容 `build-input-content-v3`），同时将仓库 `.gitattributes` 受管块恢复与模板一致并在块外补齐全部前端/脚本/配置文本 `eol=lf` 与二进制规则。
+  - 新增 `exploration archive-validated --cleanup [--confirmed]` 并在 `closure_preview`/`apply_closure` 中将 `__pycache__`、`.pytest_cache`、`.mypy_cache`、`.ruff_cache`、`*.pyc`/`*.pyo`、`.coverage*` 及根目录 `workflow-monitor.exe` 归为可安全忽略的运行缓存，继续严格保护 `.venv`、`build/`、`dist/`、`diagnostics-export/` 与其他用户被忽略输出。
+  - 允许 `catalog scan --dry-run`、`catalog ingest --dry-run`、`catalog bulk-update --dry-run` 与未带 `--apply` 的 `privacy sanitize-events` 在无活动任务时以严格只读方式执行（不抢写锁、不刷新缓存、不写事件）。
 - **3.0.0（Phase 6 + Phase 7 全面清理、Bug 修复与瘦身提速，保留 GitHub Release 能力）**：
   - 修复工作区假冲突检测（跳过非活动 `main` 基线对比、增量哈希变更文件、`workflow_id` 标识）、概览「待拍板」移除历史 `stage.revisions` 堆积、概览健康状态按真实完整度计算而非硬编码「待检查」、移除已下线的 `"workflow"` / `"research-stages"` 死视图。
   - 修复 `SessionStart` 蛇形字段与 `--project` 缓存未命中 bug 及 `PreToolUse` 护栏缺陷（统一至 PS1 并修复 `2>&1`、`git merge-base` 与子工作树越界问题）。
@@ -53,6 +58,8 @@
 ## 项目升级注意事项
 
 使用本地升级入口，不把文件替换当作项目模板升级。实际升级要求无活动任务、干净且同步的 main；只读预览会列出阻塞。不要强制覆盖定制文件，不重新迁移已经完成的程序资料。
+
+- **软件源码仓库 Windows 一次性过渡说明（`v3 -> v4`）**：若当前 `main` 上仍运行旧版 `build-input-content-v3` EXE 且既有前端/配置文本在本地检出为 CRLF，合并新版 `.gitattributes` 后首次执行 `update --from-exe` 前，请先在干净的 `main` 上执行一次 `git checkout-index --force --all` 以将未改动文本刷新为 LF，即可使旧版 EXE 的校验与新版 `build-input-content-v4` 指纹一致；完成此次升级后不再受 CRLF/LF 差异影响。
 
 ## 源码依据
 
