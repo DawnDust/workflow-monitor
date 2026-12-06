@@ -247,6 +247,142 @@ except MutationLockError as exc:
                 self.assertEqual(res.returncode, 0)
                 self.assertEqual(res.stdout.strip(), "0")
 
+    def test_build_identity_git_calls_use_devnull_stdin(self) -> None:
+        from project_hooks.infrastructure.git import build_identity
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch(
+                "project_hooks.infrastructure.git.build_identity.subprocess.run",
+                return_value=subprocess.CompletedProcess(["git"], 0, stdout="abc123\n"),
+            ) as run_mock:
+                self.assertEqual(build_identity._git(root, "rev-parse", "HEAD"), "abc123")
+                self.assertEqual(run_mock.call_args.kwargs["stdin"], subprocess.DEVNULL)
+
+            with patch(
+                "project_hooks.infrastructure.git.build_identity.subprocess.run",
+                return_value=subprocess.CompletedProcess(["git"], 0, stdout=b"a.py\0b.py\0"),
+            ) as run_mock:
+                self.assertEqual(build_identity._untracked_paths(root), ["a.py", "b.py"])
+                self.assertEqual(run_mock.call_args.kwargs["stdin"], subprocess.DEVNULL)
+
+    def test_updater_subprocess_calls_use_devnull_stdin_and_timeout_guard(self) -> None:
+        import urllib.error
+        from project_hooks.infrastructure.system import updater
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            exe = root / "workflow-monitor.exe"
+            exe.write_bytes(b"fake-exe-binary")
+
+            with (
+                patch(
+                    "urllib.request.urlopen",
+                    side_effect=urllib.error.HTTPError("https://example.invalid", 404, "Not Found", {}, None),
+                ),
+                patch(
+                    "project_hooks.infrastructure.system.updater.subprocess.run",
+                    return_value=subprocess.CompletedProcess(["gh"], 0, stdout='{"tag_name": "v1.0.0"}'),
+                ) as run_mock,
+            ):
+                release = updater._load_release_api("https://example.invalid", "repos/a/b/releases/latest")
+                self.assertEqual(release["tag_name"], "v1.0.0")
+                self.assertEqual(run_mock.call_args.kwargs["stdin"], subprocess.DEVNULL)
+                self.assertEqual(run_mock.call_args.kwargs["timeout"], 15)
+
+            with patch(
+                "project_hooks.infrastructure.system.updater.subprocess.run",
+                return_value=subprocess.CompletedProcess(["git"], 0, stdout=b"project_hooks\\x.py\0"),
+            ) as run_mock:
+                self.assertEqual(updater._git_paths(root, "ls-files"), ["project_hooks/x.py"])
+                self.assertEqual(run_mock.call_args.kwargs["stdin"], subprocess.DEVNULL)
+
+            report = {
+                "application_version": "99.0.0",
+                "schema_version": updater.SCHEMA_VERSION,
+                "event_schema": {"minimum": 1, "maximum": updater.SCHEMA_VERSION},
+                "template_version": 18,
+                "template_hashes": updater.template_hashes(),
+                "build_identity": {"build_id": "test-build-id", "mode": "frozen"},
+            }
+            with patch(
+                "project_hooks.infrastructure.system.updater.subprocess.run",
+                return_value=subprocess.CompletedProcess([str(exe)], 0, stdout=json.dumps(report)),
+            ) as run_mock:
+                parsed = updater.inspect_executable(exe, root)
+                self.assertEqual(parsed["application_version"], "99.0.0")
+                self.assertEqual(run_mock.call_args.kwargs["stdin"], subprocess.DEVNULL)
+
+            with (
+                patch("project_hooks.infrastructure.system.updater.inspect_executable", return_value=report),
+                patch("project_hooks.infrastructure.system.updater.preflight_update"),
+                patch("project_hooks.infrastructure.system.updater.validate_project_event_schema"),
+                patch("project_hooks.infrastructure.system.updater.project_version", return_value=None),
+                patch("project_hooks.infrastructure.system.updater.exe_matches_repository", return_value=True),
+                patch(
+                    "project_hooks.infrastructure.system.updater._template_preview",
+                    return_value={"changed": [], "conflicts": []},
+                ),
+                patch("project_hooks.infrastructure.system.updater.cache_executable", return_value=exe),
+            ):
+                with patch(
+                    "project_hooks.infrastructure.system.updater.subprocess.run",
+                    return_value=subprocess.CompletedProcess(
+                        [str(exe)],
+                        0,
+                        stdout=json.dumps({"running_build_id": "test-build-id"}),
+                    ),
+                ) as run_mock:
+                    result = updater.run_local_update(root, exe)
+                    self.assertEqual(result["running_build_id"], "test-build-id")
+                    self.assertEqual(run_mock.call_args.kwargs["stdin"], subprocess.DEVNULL)
+                    self.assertEqual(run_mock.call_args.kwargs["timeout"], 120)
+
+                with patch(
+                    "project_hooks.infrastructure.system.updater.subprocess.run",
+                    side_effect=subprocess.TimeoutExpired(cmd=str(exe), timeout=120),
+                ):
+                    with self.assertRaisesRegex(updater.UpdateError, "本地 EXE 升级执行超时，原运行指针保留"):
+                        updater.run_local_update(root, exe)
+
+    def test_automatic_verification_timeout_cleanup_hardens_taskkill(self) -> None:
+        from unittest.mock import MagicMock
+        from project_hooks.infrastructure.system import automatic_verification
+
+        config = {"verification_commands": {"fast": {"argv": [sys.executable, "-c", "pass"], "timeout_seconds": 0.05}}}
+        verification = {"problems": [{"suite": "fast"}], "profile": "auto"}
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for side_effect in (
+                subprocess.CompletedProcess(["taskkill"], 0),
+                subprocess.TimeoutExpired(cmd="taskkill", timeout=15),
+                OSError("taskkill missing"),
+            ):
+                process = MagicMock()
+                process.pid = 43210
+                process.poll.return_value = None
+                process.wait.side_effect = [subprocess.TimeoutExpired(cmd="fast", timeout=0.05), None]
+
+                with (
+                    patch("project_hooks.infrastructure.system.automatic_verification.verification_fingerprint", return_value="fp"),
+                    patch("project_hooks.infrastructure.system.automatic_verification.git_head", return_value="head"),
+                    patch("project_hooks.infrastructure.system.automatic_verification.os.name", "nt"),
+                    patch("project_hooks.infrastructure.system.automatic_verification.subprocess.Popen", return_value=process),
+                    patch("project_hooks.infrastructure.system.automatic_verification.time.monotonic", side_effect=[0.0, 1.0]),
+                    patch(
+                        "project_hooks.infrastructure.system.automatic_verification.subprocess.run",
+                        side_effect=[side_effect],
+                    ) as run_mock,
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "fast 验证超时"):
+                        automatic_verification.run_missing(root, "task-1", config, verification)
+
+                    run_mock.assert_called_once()
+                    self.assertEqual(run_mock.call_args.args[0], ["taskkill", "/PID", "43210", "/T", "/F"])
+                    self.assertEqual(run_mock.call_args.kwargs["stdin"], subprocess.DEVNULL)
+                    self.assertEqual(run_mock.call_args.kwargs["timeout"], 15)
+
 
 if __name__ == "__main__":
     unittest.main()

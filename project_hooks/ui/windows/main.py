@@ -178,6 +178,12 @@ def main(argv: list[str] | None = None) -> int:
         runtime_project = Path(args[1]).resolve()
     elif args and args[0].startswith("--project="):
         runtime_project = Path(args[0].split("=", 1)[1]).resolve()
+    try:
+        from project_hooks.infrastructure.system.runtime import cleanup_retired_executables
+
+        cleanup_retired_executables(runtime_project)
+    except Exception:
+        pass
     delegated = run_selected_executable(args, portable_root=runtime_project)
     if delegated is not None:
         return delegated

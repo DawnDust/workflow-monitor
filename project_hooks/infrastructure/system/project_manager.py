@@ -33,7 +33,7 @@ from ..persistence.store import (
     validate_projection,
 )
 from ..persistence.database import integrity_check, latest_active_task_id
-from .runtime import write_pointer, cached_executable, legacy_runtime_root
+from .runtime import write_pointer, cached_executable, legacy_runtime_root, replace_root_launcher
 
 
 TEMPLATE_VERSION = 26
@@ -1015,6 +1015,8 @@ def apply_project_update(
                 shutil.copy2(executable_path, shared)
                 shutil.copy2(executable_path.parent / ".exe-sha256", shared.parent / ".exe-sha256")
             write_pointer(target_version, root, shared, build_id=cache_build_id)
+            replacement = replace_root_launcher(root, shared.read_bytes())
+            result["executable_replacement"] = replacement["status"]
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         result["status"] = "needs-attention"
         result["linked_worktree_migration"] = {"status": "incomplete", "reason": str(exc),

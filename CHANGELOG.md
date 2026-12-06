@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Harden runtime executable delegation (short-circuit re-entry in delegated children, add `samefile` `OSError` fallback, isolate `stdin=DEVNULL` unless stdin is required, support relocated repository `current.json` pointers safely), add missing `DEVNULL`/timeout guards across `build_identity`/`updater`/`automatic_verification`, and automatically replace the root `workflow-monitor.exe` in place via retire-and-rollback during `update --from-exe` (cleaning up `runtime/retired/launcher-*.exe` on subsequent launches).
 - Harden privacy scanning against false positives in LaTeX math strings (escaped LaTeX commands and math-context drive-like expressions) and SQL/non-secret placeholders (`?`, `%s`, `None`/`null`, `==`, `<redacted>`) while preserving real UNC/drive/POSIX paths and credential detection.
 - Normalize UTF-8 text CRLF/LF line endings in build input fingerprinting (`build-input-content-v4`) with binary protection and legacy `v3` compatibility, and extend `.gitattributes` outside the managed block to cover all software repository text and binary build inputs cleanly.
 - Support `exploration archive-validated --cleanup [--confirmed]` with safe disposable cache classification (`__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `*.pyc`/`*.pyo`, `.coverage*`, root `workflow-monitor.exe`) while keeping `.venv`, `build/`, `dist/`, `diagnostics-export/`, and user-ignored research outputs strictly protected.

@@ -2,6 +2,10 @@
 
 ## 待测变化
 
+- **运行时委托与根目录升级替换加固**：
+  - 加固 `runtime.py` 委托启动：统一模式下通过 `PROJECT_HOOKS_DELEGATED_EXE` 短路免除子进程重复哈希、为 `samefile` 增加规范路径回退防止沙箱下自举循环、按需透传 `stdin`（非交互命令强制 `stdin=DEVNULL`），并兼容仓库目录重命名后的 `current.json`（保留 `relative_executable` 与外部路径防篡改校验）。
+  - 补齐 `build_identity.py`、`updater.py` 与 `automatic_verification.py` 中剩余 `subprocess.run` 调用的 `stdin=DEVNULL` 与超时保护。
+  - `update --from-exe` 在写完缓存与指针后自动通过 NTFS 重命名退休旧壳并将新版 EXE 安全替换到项目根目录 `workflow-monitor.exe`（支持失败回滚与降级为 `cached-and-selected`），后续启动自动清理遗留 `runtime/retired/launcher-*.exe`。
 - **3.0.0 P0 收口修复（隐私误报、跨换行符指纹、归档缓存清理、只读预览）**：
   - 隐私扫描消除 Python/Markdown 中 LaTeX 数学公式（转义 LaTeX 命令与公式内类盘符片段）误报 `absolute_path` 与 SQL/非密钥占位符（`?`、`%s`、`None`/`null`、`==`、`<redacted>`）误报 `credential`，同时保持真实 UNC/盘符/POSIX 路径与真实凭据检出及脱敏幂等。
   - 构建输入指纹升级为 `build-input-content-v4`，对非二进制 UTF-8 文本统一按 LF 归一化（保护 `.png`/`.ico` 等二进制原样字节并向后兼容 `build-input-content-v3`），同时将仓库 `.gitattributes` 受管块恢复与模板一致并在块外补齐全部前端/脚本/配置文本 `eol=lf` 与二进制规则。

@@ -51,7 +51,18 @@ def run_missing(root: Path, task_id: str, config: dict, verification: dict) -> l
             finally:
                 if process.poll() is None:
                     if os.name == "nt":
-                        subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True)
+                        try:
+                            subprocess.run(
+                                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                                capture_output=True,
+                                stdin=subprocess.DEVNULL,
+                                timeout=15,
+                            )
+                        except (OSError, subprocess.SubprocessError):
+                            try:
+                                process.kill()
+                            except OSError:
+                                pass
                     else:
                         process.kill()
                     process.wait()

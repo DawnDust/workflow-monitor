@@ -203,6 +203,42 @@ class DistributionTests(unittest.TestCase):
         self.assertEqual(result["running_build_id"], "candidate")
         self.assertEqual(result["verification"]["project"], "passed")
 
+    def test_local_update_replaces_root_launcher_when_present(self):
+        from project_hooks.infrastructure.system.updater import run_local_update, template_hashes
+        self.init()
+        self.commit()
+        root_exe = self.root / EXECUTABLE_NAME
+        root_exe.write_bytes(b"old-launcher")
+        exe = Path(self.temp.name) / "candidate.exe"
+        exe.write_bytes(b"candidate-new")
+        identity = {"build_id": "candidate-replace", "mode": "frozen", "channel": "test"}
+        report = {
+            "application_version": CURRENT_VERSION,
+            "build_identity": identity,
+            "template_version": TEMPLATE_VERSION,
+            "template_hashes": template_hashes(),
+            "event_schema": {"minimum": 1, "maximum": SCHEMA_VERSION},
+            "schema_version": SCHEMA_VERSION,
+        }
+        real_run = subprocess.run
+
+        def run(command, *args, **kwargs):
+            if str(command[0]).endswith(".exe"):
+                if command[-1] == "version":
+                    return subprocess.CompletedProcess(command, 0, json.dumps(report), "")
+                selected = Path(command[command.index("--executable-path") + 1])
+                with patch("project_hooks.infrastructure.system.project_manager.build_identity", return_value=identity):
+                    result = apply_project_update(
+                        self.root, CURRENT_VERSION, executable_path=selected, cache_build_id="candidate-replace",
+                    )
+                return subprocess.CompletedProcess(command, 0, json.dumps(result), "")
+            return real_run(command, *args, **kwargs)
+
+        with patch("subprocess.run", side_effect=run):
+            result = run_local_update(self.root, exe)
+        self.assertEqual(result["executable_replacement"], "replaced-root")
+        self.assertEqual(root_exe.read_bytes(), b"candidate-new")
+
     @classmethod
     def setUpClass(cls) -> None:
         cls.seed_temp = tempfile.TemporaryDirectory()
