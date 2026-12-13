@@ -44,6 +44,7 @@ MODULES = (
     "tests.unit.test_agent_hooks",
     "tests.unit.test_cli_read_only",
     "tests.unit.test_worktree_cleanup",
+    "tests.unit.test_runtime_delegation",
 )
 FAST_CLASSES = (
     "tests.unit.test_resource_gate.ResourceGateTests",
@@ -64,6 +65,7 @@ FAST_CLASSES = (
     "tests.unit.test_agent_hooks.AgentHooksTests",
     "tests.unit.test_cli_read_only.CliReadOnlyTests",
     "tests.unit.test_worktree_cleanup.WorktreeCleanupClassifierTests",
+    "tests.unit.test_runtime_delegation.RuntimeDelegationTests",
 )
 CORE_SMOKE = (
     "tests.integration.persistence.test_multi_worktree.MultiWorktreeTests.test_three_real_worktrees_parallel_and_project_progress",

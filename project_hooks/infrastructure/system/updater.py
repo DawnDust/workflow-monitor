@@ -18,7 +18,7 @@ from ..git.build_identity import (
     display_version,
     exe_matches_repository,
 )
-from .runtime import ACTIVE_ENV, UPDATE_CHILD_ENV, cached_executable
+from .runtime import ACTIVE_ENV, UPDATE_CHILD_ENV, cached_executable, replace_root_launcher
 from .project_manager import (TEMPLATE_VERSION, preflight_update,
                              template_files, AGENTS_BLOCK, GITIGNORE_BLOCK, GITATTRIBUTES_BLOCK,
                              AGENTS_BEGIN, AGENTS_END, GITIGNORE_BEGIN, GITIGNORE_END,
@@ -199,6 +199,7 @@ def _load_release_api(url: str, gh_path: str) -> dict:
                 ],
                 text=True,
                 encoding="utf-8",
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 check=False,
                 timeout=15,
@@ -247,7 +248,7 @@ def check_latest_release() -> dict:
 def _git_paths(root: Path, *args: str) -> list[str] | None:
     try:
         completed = subprocess.run(
-            ["git", *args], cwd=root, capture_output=True, timeout=10, check=False,
+            ["git", *args], cwd=root, stdin=subprocess.DEVNULL, capture_output=True, timeout=10, check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -335,8 +336,8 @@ def inspect_executable(executable: Path, root: Path) -> dict:
     env = os.environ.copy()
     env[ACTIVE_ENV] = "1"
     completed = subprocess.run([str(executable), "--project", str(root), "version"],
-                               env=env, text=True, encoding="utf-8", capture_output=True,
-                               timeout=60, check=False)
+                               env=env, text=True, encoding="utf-8", stdin=subprocess.DEVNULL,
+                               capture_output=True, timeout=60, check=False)
     if completed.returncode:
         raise UpdateError(completed.stderr.strip() or "无法读取本地 EXE 身份")
     try:
@@ -394,11 +395,14 @@ def run_local_update(root: Path, executable: Path, *, check_only: bool = False) 
     selected = cache_executable(content, target, root, build_id=identity["build_id"])
     env = os.environ.copy()
     env[ACTIVE_ENV], env[UPDATE_CHILD_ENV] = "1", "1"
-    completed = subprocess.run([
-        str(selected), "--project", str(root), "_apply-update", "--target-version", target,
-        "--minimum-event-schema", str(supported["minimum"]), "--maximum-event-schema", str(supported["maximum"]),
-        "--executable-path", str(selected), "--cache-build-id", identity["build_id"],
-    ], env=env, text=True, encoding="utf-8", capture_output=True, check=False)
+    try:
+        completed = subprocess.run([
+            str(selected), "--project", str(root), "_apply-update", "--target-version", target,
+            "--minimum-event-schema", str(supported["minimum"]), "--maximum-event-schema", str(supported["maximum"]),
+            "--executable-path", str(selected), "--cache-build-id", identity["build_id"],
+        ], env=env, text=True, encoding="utf-8", stdin=subprocess.DEVNULL, capture_output=True, timeout=120, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise UpdateError("本地 EXE 升级执行超时，原运行指针保留") from exc
     if completed.returncode:
         raise UpdateError(completed.stderr.strip() or "本地 EXE 升级失败，原运行指针保留")
     try:
@@ -407,8 +411,11 @@ def run_local_update(root: Path, executable: Path, *, check_only: bool = False) 
         raise UpdateError("本地 EXE 升级回执无法解析") from exc
     if result.get("running_build_id") != identity["build_id"]:
         raise UpdateError("升级回执的实际运行构建不匹配")
+    replacement = result.get("executable_replacement")
+    if not replacement:
+        replacement = replace_root_launcher(root, content, expected_digest=digest)["status"]
     result.update({"source_sync": preview["source_sync"], "source_message": preview["source_message"],
-                   "target_build_identity": identity, "executable_replacement": "cached-and-selected"})
+                   "target_build_identity": identity, "executable_replacement": replacement})
     return result
 
 

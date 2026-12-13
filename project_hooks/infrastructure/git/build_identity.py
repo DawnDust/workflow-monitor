@@ -24,7 +24,7 @@ def _git(root: Path, *args: str) -> str | None:
     try:
         completed = subprocess.run(
             ["git", *args], cwd=root, text=True, encoding="utf-8", errors="replace",
-            capture_output=True, timeout=5, check=False,
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=5, check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -39,6 +39,7 @@ def _untracked_paths(root: Path) -> list[str]:
                 *BUILD_INPUT_PATHS,
             ],
             cwd=root,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=5,
             check=False,
