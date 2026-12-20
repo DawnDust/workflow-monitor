@@ -141,7 +141,8 @@ try {
             Write-Output $ask
             exit 0
         }
-        $wfRe = '^\s*(?:[''"]?(?:\.[\\/])?(?:[^\s''"]*[\\/])?workflow-monitor(?:\.exe)?[''"]?)\b'
+        $wfRe = '^\s*(?:[''"]?(?:\.[\\/])?(?:[^\s''"]*[\\/])?workflow-monitor(?:\.exe)?[''"]?)(?=$|\s)'
+        $wmRiskSubRe = '^\s*(?:[''"]?(?:\.[\\/])?(?:[^\s''"]*[\\/])?workflow-monitor(?:\.exe)?[''"]?)(?:\s+--project(?:=|\s+)(?:''[^'']*''|"[^"]*"|\S+))?\s+(?:update|install|uninstall)(?=$|\s)'
         $targetRe = '(?:maintenance[\\/]events\.jsonl|\.project_hooks[\\/]active-task(?:\.json)?|\.project_hooks[\\/]maintenance\.sqlite3(?:-wal|-shm)?|\.git[\\/]workflow-monitor[\\/]registry\.sqlite3(?:-wal|-shm)?)'
         $opRe = '(?:\b(?:rm|rmdir|del|erase|remove-item|ri|clear-content|set-content|out-file|truncate)\b|(?<!\.)\bsqlite3(?:\.exe)?\b)'
         $redirRe = '(?:^|[\s''"])(?:\d?>>?)\s*[''"]?[^\s;&|]*?' + $targetRe
@@ -158,6 +159,10 @@ try {
         }
         if ($command -match $highRiskRe) {
             Write-Output '{"decision":"force_ask","reason":"\u8be5\u547d\u4ee4\u6d89\u53ca\u5916\u90e8\u4ea4\u4ed8\u6216\u9ad8\u98ce\u9669\u7ef4\u62a4\u64cd\u4f5c\uff0c\u6309 Workflow Monitor \u89c4\u8303\u5fc5\u987b\u83b7\u5f97\u7528\u6237\u660e\u786e\u786e\u8ba4\u3002"}'
+            exit 0
+        }
+        if (($command -match $wfRe) -and ($command -notmatch '(?:&&|\|\||[;&|\r\n`<>]|\$\()') -and ($command -notmatch $opRe) -and ($command -notmatch $targetRe) -and ($command -notmatch $wmRiskSubRe)) {
+            Write-Output '{"decision":"allow"}'
             exit 0
         }
         Write-Output $ask

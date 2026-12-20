@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 
 from ...core.events import new_event
@@ -23,12 +24,40 @@ def primary_root(root):
     return Path(list_worktrees(root)[0]["path"])
 
 
+def _is_under_worktrees_dir(root: Path, candidate: Path) -> bool:
+    try:
+        resolved = candidate.resolve()
+        root_resolved = root.resolve()
+        return resolved != root_resolved and resolved.is_relative_to((root_resolved / ".worktrees").resolve())
+    except OSError:
+        return False
+
+
+def _stale_worktree_path(root: Path, workflow: dict, trees: list[dict]) -> Path | None:
+    if workflow.get("status") != "archived" or workflow.get("workflow_id") == "main":
+        return None
+    wf_path = Path(workflow["path"]) if workflow.get("path") else None
+    if wf_path is not None and wf_path.is_dir() and _is_under_worktrees_dir(root, wf_path):
+        return wf_path
+    branches = {b for b in (workflow.get("branch"), workflow.get("archive_branch")) if b}
+    for tree in trees:
+        if tree.get("bare"):
+            continue
+        tree_path = Path(tree["path"])
+        if tree.get("branch") in branches and tree_path.is_dir() and _is_under_worktrees_dir(root, tree_path):
+            return tree_path
+    return None
+
+
 def project_snapshot(root, *, local_context=None, sync=False, known_primary=False):
     if not known_primary:
         root = primary_root(root)
     registry = registry_for(root) if (root / ".git").exists() else None
     monitor = service.snapshot(root, sync=sync, registry=registry) if registry else None
     tasks = (monitor or {}).get("tasks", [])
+    raw_trees = (monitor or {}).get("worktrees")
+    if raw_trees is None:
+        raw_trees = list_worktrees(root) if (root / ".git").exists() else []
     workflows = registry.workflows() if registry else []
     if not workflows:
         workflows = [{"workflow_id": "main", "branch": "main", "track": "stable",
@@ -40,18 +69,67 @@ def project_snapshot(root, *, local_context=None, sync=False, known_primary=Fals
     grouped = {}
     for task in tasks:
         grouped.setdefault(task.get("workflow_id") or ("main" if task["branch"] == "main" else task["branch"]), []).append(task)
+    managed_paths: set[str] = {str(root.resolve()).casefold()}
     for workflow in workflows:
         group = grouped.get(workflow["workflow_id"], [])
         active = next((task for task in group if task["status"] in OCCUPIED), None)
+        workflow["managed"] = True
         workflow["task_count"] = len(group)
         workflow["current_task"] = active
         workflow["last_task"] = group[-1] if group else None
+        if workflow.get("path"):
+            try:
+                managed_paths.add(str(Path(workflow["path"]).resolve()).casefold())
+            except OSError:
+                pass
         if "closure_json" in workflow:
             closure = workflow.pop("closure_json")
             workflow["closure"] = json.loads(closure) if closure else None
+        stale = _stale_worktree_path(root, workflow, raw_trees)
+        if stale is not None:
+            workflow["stale_worktree_dir"] = True
+            workflow["remediation_command"] = f"workflow close {workflow['workflow_id']} --cleanup --confirmed"
+            if not workflow.get("path"):
+                workflow["stale_worktree_path"] = str(stale)
+            try:
+                managed_paths.add(str(stale.resolve()).casefold())
+            except OSError:
+                pass
+        else:
+            workflow["stale_worktree_dir"] = False
+    enriched_trees = []
+    external_worktrees = []
+    for tree in raw_trees:
+        if tree.get("bare"):
+            continue
+        tree_copy = dict(tree)
+        try:
+            tree_key = str(Path(tree["path"]).resolve()).casefold()
+        except OSError:
+            tree_key = str(tree.get("path", "")).casefold()
+        is_managed = tree_key in managed_paths
+        tree_copy["managed"] = is_managed
+        if not is_managed:
+            tree_copy["status"] = "external"
+            branch = tree.get("branch") or ""
+            external_worktrees.append(tree_copy)
+            workflows.append({
+                "workflow_id": f"external:{branch or Path(tree['path']).name}",
+                "branch": branch,
+                "path": tree["path"],
+                "status": "external",
+                "managed": False,
+                "track": None,
+                "task_count": 0,
+                "current_task": None,
+                "last_task": None,
+                "stale_worktree_dir": False,
+            })
+        enriched_trees.append(tree_copy)
     return {**(monitor or {}), "enabled": bool(registry), "unified": bool(registry and registry.setting("unified")),
-            "tasks": tasks, "workflows": workflows, "worktrees": (monitor or {}).get("worktrees", []),
-            "conflicts": (monitor or {}).get("conflicts", []), "pending_events": (monitor or {}).get("pending_events", 0)}
+            "tasks": tasks, "workflows": workflows, "worktrees": enriched_trees,
+            "external_worktrees": external_worktrees,
+            "pending_events": (monitor or {}).get("pending_events", 0)}
 
 
 def checkout_model(root, branch):
@@ -81,6 +159,14 @@ def workflow_snapshot(root, workflow_id, task_id=None):
                "track": "stable", "worktree_id": "main"}
     if not row:
         raise RegistryError("找不到工作流: " + workflow_id)
+    row = dict(row)
+    trees = list_worktrees(root) if (root / ".git").exists() else []
+    stale = _stale_worktree_path(root, row, trees)
+    if stale is not None:
+        row["stale_worktree_dir"] = True
+        row["remediation_command"] = f"workflow close {workflow_id} --cleanup --confirmed"
+    else:
+        row["stale_worktree_dir"] = False
     branch = row.get("archive_branch") or row["branch"]
     if service.owns_checkout(root, {**row, "branch": branch}):
         workspace = Path(row["path"])
@@ -105,11 +191,7 @@ def workflow_snapshot(root, workflow_id, task_id=None):
     if task_id and not selected:
         raise RegistryError("所选任务不属于当前工作流")
     result = {"workflow": row, "task": selected, "history": history, "workspace_available": bool(workspace),
-              "context": {}, "action_matrix": {"state": {}}, "changes": [], "conflicts": []}
-    if registry:
-        monitor = service.snapshot(root, sync=False)
-        result["conflicts"] = [item for item in monitor["conflicts"] if any(
-            source.get("workflow_id") == workflow_id for source in item["sources"])]
+              "context": {}, "action_matrix": {"state": {}}, "changes": []}
     if workspace:
         model = checkout_model(workspace, branch)
         if (current is not None and selected is current) or selected is None:
@@ -149,29 +231,29 @@ def history_entry(task_id, row, events):
             "status": (row or {}).get("status") or ("completed" if finish else "historical"),
             "result": finish_values.get("result"), "note": finish_values.get("note"),
             "scope": (start or {}).get("payload", {}).get("scope") or record.get("declaration", {}).get("scope"),
-            "verification": finish_values.get("verification", []), "stage_review": finish_values.get("stage_review"),
+            "verification": finish_values.get("verification", []),
             "checkpoint": record.get("checkpoint", {}), "evidence": list(dict.fromkeys(evidence))}
 
 
-def close_workflow(root, workflow_id, *, cleanup=False, confirmed=False):
+def close_workflow(root, workflow_id, *, cleanup=False, confirmed=False, force=False):
     root = primary_root(root)
     registry = registry_for(root)
     lock_dir = repository_context(root).shared_dir
     if not confirmed:
-        return closure_preview(root, registry, workflow_id, cleanup)
+        return closure_preview(root, registry, workflow_id, cleanup, force=force)
     with mutation_lock(lock_dir, command="workflow.close"):
-        plan = closure_preview(root, registry, workflow_id, cleanup)
+        plan = closure_preview(root, registry, workflow_id, cleanup, force=force)
         if plan["blockers"]:
             raise RegistryError("工作流收尾受阻: " + " | ".join(plan["blockers"]))
         path = Path(plan["worktree"]) if plan["worktree"] else None
         if path and path.is_dir():
             state_dir = path / service.settings(path).get("state_dir", ".project_hooks")
             with mutation_lock(state_dir, command="workflow.close", timeout=0.25):
-                plan = closure_preview(root, registry, workflow_id, cleanup)
+                plan = closure_preview(root, registry, workflow_id, cleanup, force=force)
                 if plan["blockers"]:
                     raise RegistryError("工作流收尾受阻: " + " | ".join(plan["blockers"]))
-                return apply_closure(root, registry, plan)
-        return apply_closure(root, registry, plan)
+                return apply_closure(root, registry, plan, force=force)
+        return apply_closure(root, registry, plan, force=force)
 
 
 def _branch_ref_exists(root, branch):
@@ -195,9 +277,15 @@ def _main_journal_events(root):
 
 def _merged_in_main_journal(root, workflow_id):
     return any(
-        event["event_type"] == "exploration.recorded"
-        and event["payload"].get("attempt_id") == workflow_id
-        and event["payload"].get("result") == "validated"
+        (
+            event["event_type"] == "attempt.state_changed"
+            and event["payload"].get("attempt_id") == workflow_id
+            and event["payload"].get("state") == "validated"
+        ) or (
+            event["event_type"] == "exploration.recorded"
+            and event["payload"].get("attempt_id") == workflow_id
+            and event["payload"].get("result") == "validated"
+        )
         for event in _main_journal_events(root)
     )
 
@@ -239,7 +327,7 @@ def _is_disposable_ignored(relative_path: str) -> bool:
     return False
 
 
-def closure_preview(root, registry, workflow_id, cleanup):
+def closure_preview(root, registry, workflow_id, cleanup, *, force=False):
     row = registry.workflow(workflow_id) if registry else None
     if not row or workflow_id == "main":
         raise RegistryError("请选择有效探索工作流")
@@ -294,13 +382,19 @@ def closure_preview(root, registry, workflow_id, cleanup):
             if verdict not in {"negative", "inconclusive", "paused"} and row["status"] != "archived":
                 blockers.append("请先结束任务并保存探索结论")
     elif verdict == "validated" and tip.returncode == 0:
-        from .multi_worktree import assert_integratable
-        try:
-            assert_integratable(root, branch)
-        except RegistryError as exc:
-            blockers.append(str(exc))
-        event = next((event for event in reversed(events) if event["event_type"] == "exploration.recorded"
-                      and event["payload"].get("attempt_id") == workflow_id and event["payload"].get("result") == "validated"), None)
+        event = next(
+            (event for event in reversed(events)
+             if (
+                 event["event_type"] == "attempt.state_changed"
+                 and event["payload"].get("attempt_id") == workflow_id
+                 and event["payload"].get("state") == "validated"
+             ) or (
+                 event["event_type"] == "exploration.recorded"
+                 and event["payload"].get("attempt_id") == workflow_id
+                 and event["payload"].get("result") == "validated"
+             )),
+            None,
+        )
         if event:
             integration = git.integration_evidence(root, "main", ref, required_path=service.settings(root)["maintenance_store"]["journal"],
                                                    required_text=event["event_id"])
@@ -325,27 +419,38 @@ def closure_preview(root, registry, workflow_id, cleanup):
                     disposable_ignored.append(name)
                 else:
                     ignored.append(name)
-            if changes or (cleanup and ignored):
+            if not force and (changes or (cleanup and ignored)):
                 blockers.append("先保存已修改、未跟踪或被忽略的工作成果")
     elif path and row["status"] == "open":
         blockers.append("工作区位置失效")
     return {"workflow_id": workflow_id, "branch": ref, "archive_branch": target, "worktree": str(path) if path else None,
-            "commit": commit, "cleanup": cleanup, "verdict": verdict, "integration": integration,
+            "commit": commit, "cleanup": cleanup, "force": force, "verdict": verdict, "integration": integration,
             "uncommitted": changes, "ignored": ignored, "disposable_ignored": disposable_ignored,
             "blockers": blockers, "confirmation_required": True}
 
 
-def apply_closure(root, registry, plan):
+def apply_closure(root, registry, plan, *, force=False):
     workflow_id = plan["workflow_id"]
     row = registry.workflow(workflow_id)
     path = Path(plan["worktree"]) if plan["worktree"] else None
     cleanup = plan["cleanup"]
-    if path and path.is_dir() and cleanup and (path == root or not path.resolve().is_relative_to(root / ".worktrees")):
+    if path and path.is_dir() and cleanup and (path == root or not _is_under_worktrees_dir(root, path)):
         raise RegistryError("只能清理项目管理目录中的工作区")
     if row["status"] != "archived":
         registry.set_closure(workflow_id, "closing", plan)
     if cleanup and path and path.is_dir():
-        git.run(root, ["worktree", "remove", str(path)])
+        registered_paths = {
+            str(Path(tree["path"]).resolve()).casefold()
+            for tree in list_worktrees(root)
+            if not tree.get("bare")
+        }
+        if str(path.resolve()).casefold() in registered_paths:
+            remove_args = ["worktree", "remove", *(["--force"] if force else []), str(path)]
+            git.run(root, remove_args)
+        elif force and row["status"] == "archived":
+            shutil.rmtree(path)
+        else:
+            git.run(root, ["worktree", "remove", str(path)])
         registry.set_workflow_location(workflow_id, None, None)
     branchless = plan["commit"] == "" and plan["archive_branch"] is None
     if not branchless and plan["branch"] != plan["archive_branch"]:

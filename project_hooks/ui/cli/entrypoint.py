@@ -11,6 +11,7 @@ from ... import __version__
 from .commands import *
 from .parser import build_parser
 from .agent_output import brief_context, verification_view, markdown_view, compact_result
+from ...infrastructure.config_paths import has_project_config
 from ...infrastructure.persistence.project_registry import registry_for
 from ...infrastructure.persistence.transaction import MutationLockError
 from ...infrastructure.system.diagnostics import create_failure_record
@@ -18,6 +19,34 @@ from ...infrastructure.system.runtime import UPDATE_CHILD_ENV
 from ...infrastructure.system.updater import validate_project_event_schema
 from ...infrastructure.system.updater import run_local_update
 from ...infrastructure.system.build_notes import read_build_notes
+from ...infrastructure.system.verification import invocation_fingerprint_cache
+
+
+def _release_unstarted_inplace(root: Path | None, args: argparse.Namespace | None) -> None:
+    if root is None or args is None:
+        return
+    reserved_inplace = getattr(args, "_reserved_inplace", None)
+    if not reserved_inplace:
+        return
+    try:
+        registry = registry_for(root)
+        if registry:
+            multi_worktree.release_unstarted_if_absent(registry, root, *reserved_inplace)
+    except Exception:
+        pass
+
+def detect_project_root(explicit_project: Path | None = None, *, cwd: Path | None = None) -> Path | None:
+    """Resolve explicit --project or walk up from cwd to the nearest workflow config."""
+    if explicit_project is not None:
+        return explicit_project.resolve()
+    current = (cwd or Path.cwd()).resolve()
+    if current.is_file():
+        current = current.parent
+    for candidate in (current, *current.parents):
+        if has_project_config(candidate):
+            return candidate
+    return None
+
 
 def _json_dumps(value: object, args: argparse.Namespace | None = None, raw_args: list[str] | None = None) -> str:
     pretty = bool(getattr(args, "pretty", False)) or ("--pretty" in (raw_args or ()))
@@ -32,6 +61,7 @@ def main(argv: list[str] | None = None) -> int:
     args: argparse.Namespace | None = None
     root: Path | None = None
     writer_context = None
+    cache_context = None
     receipt_task_id = None
     before_events = None
     expanded_args = raw_args
@@ -74,10 +104,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "init":
             root = (args.project or args.path).resolve()
         else:
-            root = args.project.resolve() if args.project else discover_project_root()
+            root = detect_project_root(args.project)
         if root is not None:
             set_project_root(root)
             ROOT = root
+            cache_context = invocation_fingerprint_cache(root)
+            cache_context.__enter__()
             assert_project_version_compatible(args)
             if not command_is_read_only(args) and args.command not in {"worktree", "install", "events", "_apply-update", "update"}:
                 multi_worktree.assert_write_allowed(root, allow_pending=args.command == "start" and args.track in {"research", "experiment", "sandbox"})
@@ -95,16 +127,12 @@ def main(argv: list[str] | None = None) -> int:
                     lock_state_dir,
                     command=".".join(filter(None, [args.command, getattr(args, f"{args.command}_command", None)])),
                     task_id=getattr(args, "task_id", None),
-                    timeout=0.25,
+                    timeout=4.0,
                 )
                 try:
                     pending_writer_context.__enter__()
                 except MutationLockError:
-                    reserved_inplace = getattr(args, "_reserved_inplace", None)
-                    if reserved_inplace:
-                        registry = registry_for(root)
-                        if registry:
-                            registry.release_unstarted_reservation(*reserved_inplace)
+                    _release_unstarted_inplace(root, args)
                     raise
                 writer_context = pending_writer_context
                 before_events = set() if args.command == "init" else {e["event_id"] for e in load_events(journal_path())}
@@ -161,7 +189,12 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "branch-status": output = branch_status()
         elif args.command == "prepare-pr": output = prepare_pr()
         elif args.command == "check":
-            check_repository(raise_on_error=True); output = {"status": "passed"}
+            report = inspect_repository(raise_on_error=True)
+            output = {
+                "status": "passed",
+                "warnings": report["warnings"],
+                "catalog_health": report["catalog_health"],
+            }
         elif args.command == "install":
             output = {"status": install_git_hook(args.force)}
             if len(multi_worktree.list_worktrees(root)) > 1:
@@ -178,10 +211,6 @@ def main(argv: list[str] | None = None) -> int:
                 data = verification_view(verification_data())
                 output = data if args.format == "json" else markdown_view(data, view=args.view)
         elif args.command == "diagnostics": output = diagnostics_command(args)
-        elif args.command == "review":
-            from . import commands as runtime
-            from .review_commands import show
-            output = show(runtime, args)
         elif args.command == "report":
             from . import commands as runtime
             from .reporting import report
@@ -192,8 +221,6 @@ def main(argv: list[str] | None = None) -> int:
                 verification = task_finish_preflight(record)["verification"]
                 verification["problems"] = [item for item in verification["problems"] if item["suite"] == "fast"]
                 output["logs"] = run_missing(root, record["task_id"], config(), verification)
-        elif args.command == "project": output = project_command(args)
-        elif args.command == "stage": output = stage_command(args)
         elif args.command == "attempt": output = get_attempt(current_branch())
         elif args.command in {"history", "explorations"}:
             output = render_records(query_output(args.command, args.limit), args.format)
@@ -214,9 +241,6 @@ def main(argv: list[str] | None = None) -> int:
         cached_brief = None
         if args.command == "start" and isinstance(output, dict):
             cached_brief = brief_data()
-            review_summary = cached_brief.get("review_summary") or {}
-            if review_summary.get("hard_issue_count"):
-                output["review_summary"] = review_summary
         if root is not None and not command_is_read_only(args) and args.command not in {"_apply-update", "events-merge", "pre-commit"}:
             refresh_session_brief_cache(cached_brief)
         if getattr(args, "compact", False) and isinstance(output, dict) and not getattr(args, "check_only", False):
@@ -232,9 +256,10 @@ def main(argv: list[str] | None = None) -> int:
         else: print(_json_dumps(output, args, raw_args))
         return 0
     except Exception as exc:
+        _release_unstarted_inplace(root, args)
         command_parts = [str((args.command if args is not None else (raw_args[0] if raw_args else None)) or "overview")]
-        for attribute in ("diagnostics_command", "db_command", "catalog_command", "project_command",
-                          "stage_command", "attempt_command", "exploration_command", "task_command",
+        for attribute in ("diagnostics_command", "db_command", "catalog_command",
+                          "attempt_command", "exploration_command", "task_command",
                           ):
             value = getattr(args, attribute, None) if args is not None else None
             if value:
@@ -279,6 +304,8 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         if writer_context is not None:
             writer_context.__exit__(None, None, None)
+        if cache_context is not None:
+            cache_context.__exit__(None, None, None)
 
 
 def _multi_dispatch(args):

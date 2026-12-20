@@ -383,6 +383,141 @@ except MutationLockError as exc:
                     self.assertEqual(run_mock.call_args.kwargs["stdin"], subprocess.DEVNULL)
                     self.assertEqual(run_mock.call_args.kwargs["timeout"], 15)
 
+    def test_start_validation_and_rollback_leave_no_zombie_starting_rows(self) -> None:
+        from project_hooks import __version__
+        from project_hooks.infrastructure.git import client as git
+        from project_hooks.infrastructure.persistence.project_registry import registry_for
+        from project_hooks.infrastructure.system.multi_worktree import enable
+        from project_hooks.infrastructure.system.project_manager import initialize_project
+        from project_hooks.ui.cli import entrypoint
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "proj"
+            root.mkdir()
+            git.run(root, ["init", "-b", "main"])
+            git.run(root, ["config", "user.name", "Test"])
+            git.run(root, ["config", "user.email", "test@example.invalid"])
+            initialize_project(root, __version__, unified=False)
+            git.run(root, ["-c", "core.hooksPath=", "add", "."])
+            git.run(root, ["-c", "core.hooksPath=", "commit", "-m", "baseline"])
+            enable(root, apply=True)
+            registry = registry_for(root)
+            self.assertIsNotNone(registry)
+
+            old_root = cli_commands.ROOT
+            try:
+                # 1. Invalid --depends-on fails before reserving any row.
+                rc = entrypoint.main([
+                    "--project", str(root), "start", "--track", "stable",
+                    "--scope", "bad-dep", "--depends-on", "bad-ref", "--compact",
+                ])
+                self.assertEqual(rc, 1)
+                self.assertEqual(registry.tasks(), [])
+
+                # 2. Invalid --stage new on stable fails before reserving any row.
+                rc = entrypoint.main([
+                    "--project", str(root), "start", "--track", "stable",
+                    "--scope", "bad-stage", "--stage", "new", "--compact",
+                ])
+                self.assertEqual(rc, 1)
+                self.assertEqual(registry.tasks(), [])
+
+                # 3. Failure AFTER _reserved_inplace and BEFORE task.started rolls back the starting row.
+                with patch("project_hooks.ui.cli.entrypoint.start_task", side_effect=cli_commands.WorkflowError("boom before started")):
+                    rc = entrypoint.main([
+                        "--project", str(root), "start", "--track", "stable",
+                        "--scope", "rollback-me", "--compact",
+                    ])
+                self.assertEqual(rc, 1)
+                self.assertIsNone(registry.active(root))
+                self.assertEqual(registry.tasks(), [])
+            finally:
+                cli_commands.set_project_root(old_root)
+
+    def test_pre_commit_allows_active_task_without_prior_report_checkpoint(self) -> None:
+        from project_hooks import __version__
+        from project_hooks.infrastructure.git import client as git
+        from project_hooks.infrastructure.system.project_manager import initialize_project
+        from project_hooks.ui.cli import entrypoint
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "proj"
+            root.mkdir()
+            git.run(root, ["init", "-b", "main"])
+            git.run(root, ["config", "user.name", "Test"])
+            git.run(root, ["config", "user.email", "test@example.invalid"])
+            initialize_project(root, __version__, unified=False)
+            git.run(root, ["-c", "core.hooksPath=", "add", "."])
+            git.run(root, ["-c", "core.hooksPath=", "commit", "-m", "baseline"])
+
+            old_root = cli_commands.ROOT
+            try:
+                rc = entrypoint.main([
+                    "--project", str(root), "start", "--track", "stable",
+                    "--scope", "no-report-commit", "--git-commit", "never", "--compact",
+                ])
+                self.assertEqual(rc, 0)
+                cli_commands.set_project_root(root)
+                self.assertFalse(cli_commands.read_active()["state_updated"])
+                (root / "notes.txt").write_text("clean note\n", encoding="utf-8")
+                git.run(root, ["add", "notes.txt"])
+                # Should succeed without requiring prior `report` checkpoint.
+                cli_commands.pre_commit_check()
+                # Privacy check must still reject staged secrets.
+                (root / ".env").write_text("SECRET=1\n", encoding="utf-8")
+                git.run(root, ["add", ".env"])
+                with self.assertRaises(cli_commands.WorkflowError):
+                    cli_commands.pre_commit_check()
+            finally:
+                cli_commands.set_project_root(old_root)
+
+    def test_snapshot_and_work_content_fingerprint_fast_path_and_racy_guard(self) -> None:
+        import time
+        from project_hooks.infrastructure.system import verification
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-b", "main"], cwd=root, check=True, capture_output=True)
+            stable = root / "stable.txt"
+            stable.write_text("unchanged\n", encoding="utf-8")
+            old_ts = time.time() - 10
+            os.utime(stable, (old_ts, old_ts))
+
+            racy = root / "racy.txt"
+            racy.write_text("aa\n", encoding="utf-8")
+
+            old_root = cli_commands.ROOT
+            try:
+                cli_commands.set_project_root(root)
+                baseline = cli_commands.snapshot()
+                expected_fp = verification.work_content_fingerprint(root)
+
+                # Non-racy file matching baseline (size, mtime_ns) skips sha256().
+                with patch("project_hooks.ui.cli.commands.sha256", wraps=cli_commands.sha256) as hash_spy:
+                    snap_fast = cli_commands.snapshot(baseline)
+                hashed_names = [call.args[0].name for call in hash_spy.call_args_list]
+                self.assertNotIn("stable.txt", hashed_names)
+                self.assertIn("racy.txt", hashed_names)
+                self.assertEqual(snap_fast, baseline)
+
+                # Same-size mutation on a recent (racy) file MUST still be detected.
+                racy.write_text("bb\n", encoding="utf-8")
+                snap_after = cli_commands.snapshot(baseline)
+                self.assertEqual(cli_commands.changed(baseline, snap_after), ["racy.txt"])
+
+                # Per-invocation cache reuses exact work_content_fingerprint digest.
+                racy.write_text("aa\n", encoding="utf-8")
+                with verification.invocation_fingerprint_cache(root):
+                    verification.record_invocation_baseline(baseline)
+                    first_fp = verification.work_content_fingerprint(root)
+                    with patch("project_hooks.infrastructure.system.verification.work_content_files",
+                               side_effect=AssertionError("should reuse cached fingerprint")):
+                        second_fp = verification.work_content_fingerprint(root)
+                self.assertEqual(first_fp, expected_fp)
+                self.assertEqual(second_fp, expected_fp)
+            finally:
+                cli_commands.set_project_root(old_root)
+
 
 if __name__ == "__main__":
     unittest.main()

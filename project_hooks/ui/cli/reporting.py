@@ -1,8 +1,7 @@
-"""One semantic report produces task, attempt and optional stage records."""
+"""One semantic report produces task and optional attempt records."""
 
 from __future__ import annotations
 
-import argparse
 import hashlib
 import json
 
@@ -14,8 +13,6 @@ def report(c, args):
     branch = c.assert_active_branch(record)
     attempt = c.get_attempt(branch) if record["git"]["track"] != "stable" else None
     events = []
-    if getattr(args, "main_goal_version", None) is not None:
-        raise c.WorkflowError("主目标版本请使用 project update")
     if getattr(args, "goal", None) not in (None, record["declaration"]["scope"]):
         raise c.WorkflowError("goal 与任务目标不同，请显式新建任务")
     fields = {name: getattr(args, name, None) for name in (
@@ -34,43 +31,29 @@ def report(c, args):
     fields = {name: value for name, value in fields.items() if value is not None}
     try:
         references = {name: c.normalize_references(getattr(args, name))
-                      for name in ("depends_on", "deliverable") if getattr(args, name, None) is not None}
+                      for name in ("deliverable",) if getattr(args, name, None) is not None}
     except ValueError as exc:
         raise c.WorkflowError(str(exc)) from exc
     evidence = getattr(args, "evidence", None) or []
     next_steps = getattr(args, "next", None)
-    stage = getattr(args, "stage_update", None)
-    reviews = getattr(args, "reviews", None)
     if not attempt and any(name in fields for name in ("hypothesis", "progress", "conclusion")):
         raise c.WorkflowError("假设、探索进展和结论仅用于探索任务")
     if attempt and next_steps is not None and len(next_steps) > 3:
         raise c.WorkflowError("探索汇报最多三个下一步")
-    semantic = {"fields": fields, "evidence": evidence, "next": next_steps, "stage": stage, "reviews": reviews, "references": references}
+    semantic = {"fields": fields, "evidence": evidence, "next": next_steps, "references": references}
     signature = hashlib.sha256(json.dumps(semantic, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     fingerprint = c.work_content_fingerprint(c.ROOT)
     task_events = [e for e in c.load_events(c.journal_path()) if e.get("task_id") == record["task_id"]]
     prior = next((e for e in reversed(task_events) if e["event_type"] == "task.checkpointed"), None)
-    if not reviews and prior and prior["payload"].get("report_signature") == signature and prior["payload"].get("workspace_fingerprint") == fingerprint:
+    if prior and prior["payload"].get("report_signature") == signature and prior["payload"].get("workspace_fingerprint") == fingerprint:
         return {"task_id": record["task_id"], "result": "unchanged", "changed_count": 0}
-    if not fields and not evidence and next_steps is None and not stage and not reviews and not references:
+    if not fields and not evidence and next_steps is None and not references:
         if prior and prior["payload"].get("workspace_fingerprint") == fingerprint:
             return {"task_id": record["task_id"], "result": "unchanged", "changed_count": 0}
         if getattr(args, "verify", None):
             fields["current_step"] = "运行快速验证"
         else:
             raise c.WorkflowError("report 需要实际进展；请填写 current_step 或科研记录")
-    if stage:
-        if not isinstance(stage, dict):
-            raise c.WorkflowError("stage_update 必须是对象")
-        linked = (record.get("stage") or {}).get("stage_id")
-        if not linked:
-            raise c.WorkflowError("任务未关联篇章，不能隐式修订")
-        allowed = {"summary", "current_step", "next_step", "blocker", "evidence", "revision", "status", "pause_kind", "pause_note"}
-        if set(stage) - allowed:
-            raise c.WorkflowError("stage_update 包含未知字段")
-        values = {name: None for name in allowed}
-        values.update(stage)
-        c.stage_command(argparse.Namespace(stage_command="update", stage_id=linked, **values), pending_events=events)
     checkpoint = {name: value for name, value in fields.items() if name in {"judgment", "breakpoint", "blocker"}}
     previous_values = {}
     previous_evidence = set()
@@ -112,16 +95,11 @@ def report(c, args):
         fresh = [item for item in evidence if item not in previous_evidence]
         if fresh:
             checkpoint["evidence"] = fresh
-    from .review_commands import prepare, coverage_completion
-    events.extend(prepare(c, record, reviews, events))
     actual_fields = {name for name in checkpoint if name != "source_event_id"}
     if not events and not attempt_changed and not actual_fields and prior and prior["payload"].get("workspace_fingerprint") == fingerprint:
         return {"task_id": record["task_id"], "result": "unchanged", "changed_count": 0}
     checkpoint.update(workspace_fingerprint=fingerprint, report_signature=signature)
     events.append(c.emit("task.checkpointed", branch=branch, task_id=record["task_id"], payload=checkpoint))
-    completed = coverage_completion(c, record, events)
-    if completed:
-        events.append(completed)
     # Persist pending IDs in the existing recovery sidecar before the event batch.
     durable = c._base_active_record(record)
     durable["pending_report"] = events

@@ -162,10 +162,6 @@ class ProjectRegistry:
                     sequence INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE,
                     worktree_id TEXT NOT NULL, path TEXT NOT NULL, event_json TEXT NOT NULL,
                     synced INTEGER NOT NULL DEFAULT 0, error TEXT);
-                CREATE TABLE IF NOT EXISTS migration_conflicts(
-                    conflict_id TEXT PRIMARY KEY, source_json TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS resolutions(
-                    conflict_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, decision_json TEXT NOT NULL);
                 PRAGMA user_version=2;
             """)
             connection.execute(WORKFLOWS_SQL)
@@ -516,21 +512,3 @@ class ProjectRegistry:
                 if prior and prior[0] != encoded:
                     raise RegistryError("历史事件内容冲突: " + event["event_id"])
                 connection.execute("INSERT OR IGNORE INTO audit(event_id,worktree_id,path,event_json,synced) VALUES (?,?,?,?,1)", (event["event_id"], identity, str(root), encoded))
-
-    def migration_conflicts(self, conflicts=None):
-        if conflicts is not None:
-            with self.transaction() as connection:
-                for item in conflicts:
-                    key = uuid.uuid5(uuid.NAMESPACE_URL, canonical_json(item)).hex
-                    connection.execute("INSERT OR IGNORE INTO migration_conflicts VALUES (?,?)", (key, canonical_json(item)))
-        with self.read() as connection:
-            return [json.loads(row[0]) for row in connection.execute("SELECT source_json FROM migration_conflicts")]
-
-    def resolution(self, conflict_id):
-        with self.read() as connection:
-            row = connection.execute("SELECT * FROM resolutions WHERE conflict_id=?", (conflict_id,)).fetchone()
-            return dict(row) if row else None
-
-    def resolve(self, conflict_id, fingerprint, decision):
-        with self.transaction() as connection:
-            connection.execute("INSERT INTO resolutions VALUES (?,?,?) ON CONFLICT(conflict_id) DO UPDATE SET fingerprint=excluded.fingerprint,decision_json=excluded.decision_json", (conflict_id, fingerprint, canonical_json(decision)))

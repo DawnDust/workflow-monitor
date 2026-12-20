@@ -22,7 +22,7 @@ class ProjectTemplateTests(unittest.TestCase):
         for content in (agents, research):
             self.assertIn("sparks", content)
             self.assertIn("plans", content)
-            self.assertIn("tutorials", content)
+            self.assertIn("notes", content)
             self.assertIn("program/", content)
             self.assertTrue("不登记为资料" in content or "不要登记为资料" in content)
             self.assertIn("catalog ID", content)
@@ -61,39 +61,25 @@ class ProjectTemplateTests(unittest.TestCase):
             self.assertIn(f"name: {skill_name}", skill_text)
             self.assertIn("description:", skill_text)
 
-    def test_physics_roadmap_is_optional_guidance_and_managed_template(self):
-        files = template_files()
-        roadmap = files["maintenance/PHYSICS_RESEARCH_ROADMAP.md"]
-        source = (Path(__file__).parents[2] / "maintenance" / "PHYSICS_RESEARCH_ROADMAP.md").read_text(encoding="utf-8")
-
-        self.assertEqual(roadmap, source)
-        self.assertIn("PHYSICS_RESEARCH_ROADMAP.md", files["maintenance/README.md"])
-        self.assertNotIn("`ARCHITECTURE.md`", files["maintenance/README.md"])
-        for name in ("CORE.md", "RESEARCH.md", "PHYSICS_RESEARCH_ROADMAP.md", "OPERATIONS.md"):
-            self.assertIn(f"maintenance/{name}", files)
-        self.assertIn("## 路线总览", roadmap)
-        self.assertIn("$$", roadmap)
-        self.assertIn("理论物理任务", AGENTS_BLOCK)
-        self.assertIn("按需阅读 `maintenance/PHYSICS_RESEARCH_ROADMAP.md`", AGENTS_BLOCK)
-        self.assertIn("不是强制阶段、验收项或门禁", AGENTS_BLOCK)
-        self.assertEqual(default_config()["core_read_order"], ["maintenance/CORE.md"])
-
     def test_phase2_review_streamlining_defaults_and_templates(self):
         files = template_files()
-        self.assertEqual(TEMPLATE_VERSION, 26)
+        self.assertEqual(TEMPLATE_VERSION, 27)
         self.assertEqual(default_config()["review_interval_days"], 0)
+        self.assertEqual(default_config()["core_read_order"], ["maintenance/CORE.md"])
+        self.assertEqual(default_config()["branch_policy"]["exploration_types"], ["experiment"])
         self.assertLessEqual(len(AGENTS_BLOCK), 1060)
         self.assertLessEqual(len(MAINTENANCE_CORE), 900)
         repo_agents = (Path(__file__).parents[2] / "AGENTS.md").read_text(encoding="utf-8")
         self.assertLessEqual(len(repo_agents), 1150)
-        self.assertIn("默认 `reviewed-no-change`", AGENTS_BLOCK)
-        self.assertIn("`review_interval_days` 默认 `0`", MAINTENANCE_CORE)
-        self.assertIn("默认 `reviewed-no-change`", MAINTENANCE_CORE)
-        self.assertIn("`review_interval_days` 默认 `0`", MAINTENANCE_RESEARCH)
-        self.assertIn("`review_interval_days` 默认 `0`", MAINTENANCE_AUTOMATION)
-        self.assertIn("自动将 `stage_review` 设为 `reviewed-no-change`", MAINTENANCE_AUTOMATION)
-        lifecycle_skill = files[".agents/plugins/workflow-monitor/skills/workflow-lifecycle/SKILL.md"]
-        self.assertIn("默认 `reviewed-no-change`", lifecycle_skill)
+        self.assertNotIn("PHYSICS_RESEARCH_ROADMAP.md", files)
+        self.assertNotIn("RESEARCH_UNDERSTANDING_GUIDE.md", files)
+        self.assertNotIn("`ARCHITECTURE.md`", files["maintenance/README.md"])
+        for name in ("CORE.md", "RESEARCH.md", "OPERATIONS.md"):
+            self.assertIn(f"maintenance/{name}", files)
+        self.assertIn("experiment --topic <slug>", AGENTS_BLOCK)
+        self.assertIn("单批直用 `end --compact`", AGENTS_BLOCK)
+        self.assertNotIn("conflict list/show", AGENTS_BLOCK)
+        self.assertNotIn("stage_review", MAINTENANCE_AUTOMATION)
 
 
 if __name__ == "__main__":

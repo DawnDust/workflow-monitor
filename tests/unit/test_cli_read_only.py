@@ -67,8 +67,8 @@ class CliReadOnlyTests(unittest.TestCase):
             (root / "resources/theory").mkdir(parents=True)
             (root / "resources/others/sim-changed").mkdir(parents=True)
 
-            # 1. Unregistered file -> add
-            (root / "resources/reports/fig1.svg").write_text("<svg/>", encoding="utf-8")
+            # 1. Unregistered non-ignored file -> add
+            (root / "resources/reports/summary.md").write_text("# Summary\n", encoding="utf-8")
             # 2. Modified registered file -> update
             modified = root / "resources/data/sample.csv"
             modified.write_text("x\n2\n", encoding="utf-8")
@@ -167,7 +167,7 @@ class CliReadOnlyTests(unittest.TestCase):
             persist.assert_not_called()
 
             by_path = {(change["action"], change["path"]): change["item_id"] for change in result["changes"]}
-            self.assertIn(("add", "resources/reports/fig1.svg"), by_path)
+            self.assertIn(("add", "resources/reports/summary.md"), by_path)
             self.assertEqual(by_path[("update", "resources/data/sample.csv")], "data-1")
             self.assertEqual(by_path[("reconcile", "resources/source/renamed.pdf")], "lit-moved")
             self.assertEqual(by_path[("missing", "resources/theory/gone.md")], "theory-gone")

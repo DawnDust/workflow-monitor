@@ -31,10 +31,17 @@ from project_hooks.infrastructure.persistence.search_projection import search_re
 class MultiWorktreeTests(unittest.TestCase):
     def test_search_skips_integration_for_unvalidated_explorations(self):
         model = checkout_model(self.root, "main")
-        events = [new_event("exploration.recorded", branch="experiment/" + result, task_id=None,
-            payload={"branch": "experiment/" + result, "goal": result, "result": result,
-                     "evidence": "saved", "disposition_ref": ""}, timezone="UTC")
-            for result in ["active", "negative", "inconclusive", "paused"]]
+        events = []
+        for idx, result in enumerate(["active", "negative", "inconclusive", "paused"]):
+            branch = "experiment/" + result
+            attempt_id = f"att-{result}"
+            events.append(new_event("attempt.started", branch=branch, task_id=None,
+                payload={"attempt_id": attempt_id, "track": "experiment", "topic": result,
+                         "base_commit": "0" * 40, "goal": result, "acceptance": ["checked"]},
+                timezone="UTC"))
+            if result != "active":
+                events.append(new_event("attempt.state_changed", branch=branch, task_id=None,
+                    payload={"attempt_id": attempt_id, "state": result}, timezone="UTC"))
         with patch.object(model, "_exploration_integration_status", side_effect=AssertionError("unneeded Git proof")):
             records = search_records(model, events)
         self.assertEqual(len(records), 4)
@@ -125,7 +132,7 @@ class MultiWorktreeTests(unittest.TestCase):
         return registry_for(self.root)
 
     def start(self, topic="alpha"):
-        return self.command(self.root, "start", "--kind", "docs", "--scope", topic, "--acceptance", "inspect output", "--track", "experiment", "--topic", topic, "--stage", "none", "--without-stage-reason", "software test", "--git-commit", "never")
+        return self.command(self.root, "start", "--kind", "docs", "--scope", topic, "--acceptance", "inspect output", "--track", "experiment", "--topic", topic, "--git-commit", "never")
 
     def test_three_real_worktrees_parallel_and_project_progress(self):
         self.activate()
@@ -209,27 +216,6 @@ class MultiWorktreeTests(unittest.TestCase):
             self.command(Path(second["worktree"]), "report", "--current-step", "independent")
         self.assertEqual(next(t for t in snapshot(self.root)["tasks"] if t["task_id"] == second["task_id"])["current_step"], "independent")
 
-    def test_file_overlap_and_research_decision_invalidated_on_change(self):
-        registry = self.activate()
-        first, second = self.start("alpha"), self.start("beta")
-        for task, value in ((first, "left"), (second, "right")):
-            path = Path(task["worktree"])
-            (path / "shared.txt").write_text(value)
-            event = new_event("stage.updated", branch=task["branch"], task_id=task["task_id"], payload={"stage_id": "same-stage", "summary": value}, timezone="UTC")
-            registry.record_events(path, [event])
-        data = snapshot(self.root)
-        self.assertIn("path:shared.txt", {c["object"] for c in data["conflicts"]})
-        conflict = next(c for c in data["conflicts"] if c["object"] == "stage:same-stage")
-        rejected = self.command(self.root, "conflict", "resolve", conflict["conflict_id"], "--fingerprint", conflict["fingerprint"], "--decision", "retain both", "--reason", "need evidence", "--evidence", "two sources", success=False)
-        self.assertNotEqual(rejected.returncode, 0)
-        self.command(self.root, "conflict", "resolve", conflict["conflict_id"], "--fingerprint", conflict["fingerprint"], "--decision", "retain both", "--reason", "need evidence", "--evidence", "two sources", "--confirmed")
-        path = Path(first["worktree"])
-        event = new_event("stage.updated", branch=first["branch"], task_id=first["task_id"], payload={"stage_id": "same-stage", "summary": "new evidence"}, timezone="UTC")
-        registry.record_events(path, [event])
-        conflict = next(c for c in snapshot(self.root)["conflicts"] if c["object"] == "stage:same-stage")
-        self.assertEqual(conflict["status"], "pending")
-        self.assertTrue(conflict["previous_decision_stale"])
-
     def test_removed_worktree_keeps_task_and_marks_unverified(self):
         registry = self.activate()
         task = self.start()
@@ -270,7 +256,7 @@ class MultiWorktreeTests(unittest.TestCase):
         other = Path(self.temp.name) / "legacy second"
         git(self.root, ["worktree", "add", "-b", "experiment/legacy", str(other)])
         for root in (self.root, other):
-            self.command(root, "start", "20261117_duplicate_001", "--kind", "docs", "--scope", "legacy", "--acceptance", "done", "--track", "stable" if root == self.root else "experiment", "--stage", "none", "--without-stage-reason", "test", "--git-commit", "never")
+            self.command(root, "start", "20261117_duplicate_001", "--kind", "docs", "--scope", "legacy", "--acceptance", "done", "--track", "stable" if root == self.root else "experiment", "--git-commit", "never")
         first = new_event("example", branch="main", task_id=None, payload={"side": "first"}, timezone="UTC")
         second = {**first, "payload": {"side": "second"}}
         append_events(self.root / "maintenance/events.jsonl", self.root / ".project_hooks", [first])
@@ -288,7 +274,7 @@ class MultiWorktreeTests(unittest.TestCase):
     def test_crash_after_reservation_can_recover_start(self):
         registry = self.activate()
         task = registry.reserve(self.root, "20261117", track="experiment", topic="recover")
-        arguments = ["start", task["task_id"], "--kind", "docs", "--scope", "recover", "--acceptance", "done", "--track", "experiment", "--topic", "recover", "--stage", "none", "--without-stage-reason", "test", "--git-commit", "never"]
+        arguments = ["start", task["task_id"], "--kind", "docs", "--scope", "recover", "--acceptance", "done", "--track", "experiment", "--topic", "recover", "--git-commit", "never"]
         registry.prepare(task["task_id"], arguments, git(self.root, ["rev-parse", "HEAD"]).stdout.strip())
         result = self.command(self.root, "task", "recover", "--task-id", task["task_id"])
         self.assertTrue(result["recovered"])
@@ -334,6 +320,7 @@ class MultiWorktreeTests(unittest.TestCase):
 
     def test_resource_identity_survives_move_and_parallel_content_edit(self):
         old = "resources/theory/shared.md"
+        (self.root / old).parent.mkdir(parents=True, exist_ok=True)
         (self.root / old).write_text("original\n", encoding="utf-8")
         event = new_event("catalog.item_upserted", branch="main", task_id=None,
                           payload={"item_id": "shared-resource", "kind": "theory", "title": "Shared", "path": old}, timezone="UTC")
@@ -347,14 +334,6 @@ class MultiWorktreeTests(unittest.TestCase):
         (left / old).rename(left / renamed)
         self.command(left, "catalog", "update", "shared-resource", "--path", renamed)
         (right / old).write_text("other conclusion\n", encoding="utf-8")
-        conflict = next(c for c in snapshot(self.root)["conflicts"] if c["object"] == "catalog:shared-resource")
-        self.assertEqual(len(conflict["sources"]), 2)
-        self.assertTrue(conflict["requires_user_decision"])
-
-        chapter_event = new_event("stage.started", branch=first["branch"], task_id=first["task_id"],
-                                  payload={"stage_id": "branch-chapter", "sequence": 1, "title": "Branch chapter",
-                                           "goal": "Check evidence", "acceptance": ["Reviewed"]}, timezone="UTC")
-        append_events(left / "maintenance/events.jsonl", left / ".project_hooks", [chapter_event])
         result = ProjectSearch(self.root, checkout_model(self.root, "main")).load()
         self.assertFalse(result["search_warnings"])
         resources = [item for item in result["search_index"] if item["record_id"] == "shared-resource"]
@@ -363,8 +342,6 @@ class MultiWorktreeTests(unittest.TestCase):
         self.assertIn("main", shared["workspaces"])
         self.assertIn(second["branch"], shared["branches"])
         self.assertEqual(len(resources), 2)
-        chapter = next(item for item in result["search_index"] if item["record_id"] == "branch-chapter")
-        self.assertEqual(chapter["branches"], [first["branch"]])
         self.assertEqual(sum(item["record_id"] == first["task_id"] for item in result["search_index"]), 1)
 
     def test_unified_project_reuses_workflow_with_new_task_and_shared_hook(self):
@@ -382,8 +359,7 @@ class MultiWorktreeTests(unittest.TestCase):
         git(path, ["commit", "-m", "First exploration task"])
         second_id = "20261117_explicit_056"
         second = self.command(self.root, "start", second_id, "--workflow", first["workflow_id"], "--kind", "docs",
-                              "--scope", "second", "--acceptance", "second", "--stage", "none",
-                              "--without-stage-reason", "test")
+                              "--scope", "second", "--acceptance", "second")
         self.assertEqual(second["task_id"], second_id)
         self.assertEqual(second["worktree"], first["worktree"])
         self.assertEqual(second["branch"], first["branch"])
@@ -393,8 +369,6 @@ class MultiWorktreeTests(unittest.TestCase):
         self.assertEqual({task["task_id"] for task in detail["history"]}, {first["task_id"], second_id})
         self.assertEqual(detail["task"]["note"], "first")
         self.assertFalse(detail["action_matrix"]["state"])
-        sources = snapshot(self.root)["conflicts"]
-        self.assertFalse(any(len({s["workflow_id"] for s in c["sources"]}) == 1 for c in sources))
 
     def test_migration_blocks_unfinished_then_preserves_dirty_worktree(self):
         registry = self.activate()
@@ -637,7 +611,15 @@ class MultiWorktreeTests(unittest.TestCase):
         self.assertFalse(legacy_ws["has_completed"])
 
         overview = views.load("overview", force=True)
-        self.assertEqual(overview["workspace_summary"], {"open_count": 2, "active_task_count": 1})
+        expected_summary = {
+            "open_count": 2,
+            "active_task_count": 1,
+            "managed_count": 3,
+            "external_count": 0,
+            "stale_count": 0,
+            "blocked_count": 0,
+        }
+        self.assertEqual(overview["workspace_summary"], expected_summary)
         merge_candidates = [item for item in overview["overview_signals"]["pending_decisions"]
                             if item["kind"] == "merge_candidate"]
         self.assertEqual(merge_candidates, [])
@@ -653,7 +635,7 @@ class MultiWorktreeTests(unittest.TestCase):
 
         # Overview reload after archive still works cleanly (store.py does not fail on attempt.archived).
         overview_after = views.load("overview", force=True)
-        self.assertEqual(overview_after["workspace_summary"], {"open_count": 2, "active_task_count": 1})
+        self.assertEqual(overview_after["workspace_summary"], expected_summary)
 
         # register_legacy_workflows() registers deleted-branch legacy rows as archived directly.
         with registry.transaction() as conn:
@@ -708,14 +690,11 @@ class MultiWorktreeTests(unittest.TestCase):
         full_list = self.command(self.root, "workflow", "list", "--full")
         self.assertTrue(any(item["workflow_id"] == wf_id and item["status"] == "archived" for item in full_list))
 
-        # Default status --all excludes completed/archived tasks; --full includes full tasks/conflicts.
+        # Default status --all excludes completed/archived tasks; --full includes all tasks.
         compact_status = self.command(self.root, "status", "--all")
         self.assertEqual(compact_status["tasks"], [])
-        self.assertEqual(compact_status["pending_conflicts_count"], 0)
-        self.assertNotIn("pending_conflicts", compact_status)
         full_status = self.command(self.root, "status", "--all", "--full")
         self.assertTrue(any(t["task_id"] == started["task_id"] for t in full_status["tasks"]))
-        self.assertIn("conflicts", full_status)
 
         # Default workflow show returns compact summary without closure_json; --full returns full snapshot.
         compact_show = self.command(self.root, "workflow", "show", wf_id)
@@ -829,8 +808,7 @@ class MultiWorktreeTests(unittest.TestCase):
         self.command(wt, "end", "--result", "completed", "--note", "done", "--attempt-state", "negative",
                      "--evidence", "ev", "--conclusion", "neg")
         args = ["start", "--workflow", first["workflow_id"], "--kind", "docs", "--scope", "second",
-                "--acceptance", "done", "--stage", "none", "--without-stage-reason", "test",
-                "--git-commit", "never", "--compact"]
+                "--acceptance", "done", "--git-commit", "never", "--compact"]
         with ThreadPoolExecutor(max_workers=2) as pool:
             results = list(pool.map(lambda _: invoke_workflow(self.root, args, timeout=20), range(2)))
         succeeded = [r for r in results if r.returncode == 0]

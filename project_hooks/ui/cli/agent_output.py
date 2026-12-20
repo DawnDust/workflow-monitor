@@ -26,7 +26,20 @@ def verification_view(context: dict) -> dict:
         ]
     if active:
         result["checkpoint_status"] = context.get("checkpoint_status", active.get("checkpoint_status"))
-    result.update(pick(preflight, ("status", "blockers", "warnings", "pending_resources")))
+    result.update(pick(preflight, ("status", "blockers", "warnings")))
+    pending_resources = preflight.get("pending_resources") or []
+    if pending_resources:
+        warn_messages = {
+            item.get("message")
+            for item in (result.get("warnings") or [])
+            if isinstance(item, dict) and item.get("code") == "RESOURCE_PENDING"
+        }
+        unlisted = [
+            item for item in pending_resources
+            if not (isinstance(item, dict) and item.get("message") in warn_messages)
+        ]
+        if unlisted:
+            result["pending_resources"] = unlisted
     if verification:
         result["verification_status"] = verification.get("status")
     result["next_actions"] = context.get("required_actions") or preflight.get("required_actions") or []
@@ -40,20 +53,64 @@ def _strip_default_tz(value: Any) -> Any:
 
 
 def _is_empty_blocker(value: Any) -> bool:
-    return isinstance(value, str) and value.strip() in {"", "无", "无。"}
+    return isinstance(value, str) and value.strip().lower() in {"", "无", "无。", "none", "none."}
+
+
+def _format_alert_item(entry: Any) -> str:
+    if not isinstance(entry, dict):
+        return str(entry)
+    summary = entry.get("summary")
+    message = entry.get("message")
+    if not message and isinstance(summary, dict):
+        message = summary.get("zh-CN") or summary.get("en")
+    elif not message and isinstance(summary, str):
+        message = summary
+    if not message:
+        return json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
+    next_action = entry.get("next_action")
+    return f"{message}（{next_action}）" if next_action else str(message)
+
+
+def _format_brief_list(field: str, items: list[Any]) -> str:
+    if field == "receipts":
+        formatted = []
+        for item in items:
+            if isinstance(item, dict):
+                failures = item.get("failures") or 0
+                suffix = f"/{failures}fail" if failures else ""
+                formatted.append(f"{item.get('suite')}:{item.get('result')}({item.get('tests', 0)}{suffix})")
+            else:
+                formatted.append(str(item))
+        return ",".join(formatted)
+    if field == "problems":
+        return "；".join(
+            f"{item.get('suite')}:{item.get('reason')}（{item['command']}）"
+            if isinstance(item, dict) and item.get("command")
+            else (f"{item.get('suite')}:{item.get('reason')}" if isinstance(item, dict) else str(item))
+            for item in items
+        )
+    if field in {"warnings", "blockers"}:
+        return "；".join(_format_alert_item(item) for item in items)
+    if field in {"next_actions", "next_steps", "acceptance", "required_suites"}:
+        return "；".join(str(item) for item in items)
+    return json.dumps(items, ensure_ascii=False, separators=(",", ":"))
 
 
 def brief_context(context: dict) -> dict:
     active = context.get("active_task")
     git = pick(context.get("git_state") or {}, ("relation", "upstream_ref", "ahead", "behind", "error"))
+    if not git.get("error"):
+        git.pop("error", None)
     if (git.get("behind") or 0) == 0:
         git.pop("behind", None)
     if (
-        git.get("relation") == "synced"
+        git.get("relation") in {"synced", "local"}
         and not git.get("error")
         and (git.get("ahead") or 0) == 0
     ):
         git.pop("ahead", None)
+    if not git.get("upstream_ref") or (git.get("relation") == "local" and not git.get("error")):
+        git.pop("upstream_ref", None)
     result = {
         "contract": pick(context.get("contract") or {}, ("application_version", "core_read_order")),
         "branch": context.get("branch"),
@@ -79,12 +136,6 @@ def brief_context(context: dict) -> dict:
             if "occurred_at" in last:
                 last["occurred_at"] = _strip_default_tz(last["occurred_at"])
             result["last_completed"] = last
-    stage = context.get("current_stage")
-    if stage:
-        stage_view = pick(stage, ("stage_id", "title", "status", "goal", "blocker", "pause"))
-        if _is_empty_blocker(stage_view.get("blocker")):
-            stage_view.pop("blocker", None)
-        result["stage"] = stage_view
     gate = verification_view(context)
     if not (
         active is None
@@ -95,17 +146,6 @@ def brief_context(context: dict) -> dict:
         and not gate.get("next_actions")
     ):
         result["gate"] = gate
-    warnings = []
-    if context.get("stage_version_conflicts"):
-        warnings.append({"message": "篇章存在分叉判断", "stage_ids": context["stage_version_conflicts"], "next_action": "stage list --all-branches"})
-    if context.get("stage_freshness_warning"):
-        warnings.append(context["stage_freshness_warning"])
-    warnings.extend(context.get("research_attention") or [])
-    if warnings:
-        result["warnings"] = warnings
-    review_summary = context.get("review_summary") or {}
-    if review_summary.get("hard_issue_count"):
-        result["reviews"] = review_summary
     return result
 
 
@@ -118,13 +158,13 @@ def markdown_view(value: dict, *, view: str) -> str:
         "track": "轨道", "lifecycle_phase": "生命周期", "changed_count": "改动数",
         "current_step": "当前进展", "judgment": "判断", "breakpoint": "断点",
         "blocker": "阻塞", "next_steps": "下一步", "last_completed": "最近完成",
-        "stage": "研究篇章", "title": "标题", "goal": "篇章目标", "pause": "暂停",
         "gate": "门禁", "status": "状态", "profile": "验证档位",
         "required_suites": "要求套件", "receipts": "回执", "problems": "回执问题",
         "checkpoint_status": "进展有效性", "verification_status": "测试状态",
         "blockers": "结束阻塞", "warnings": "警告", "next_actions": "必须执行",
     }
     lines = ["# " + ("结束门禁" if view == "verification" else "工作上下文")]
+    active_task_id = value["task"].get("task_id") if isinstance(value.get("task"), dict) else None
     for key, item in value.items():
         if key == "task" and item is None:
             lines.append("- 活动任务：无")
@@ -132,13 +172,39 @@ def markdown_view(value: dict, *, view: str) -> str:
             label = labels.get(key, key)
             if isinstance(item, dict):
                 parts = []
+                rendered_blockers = ""
+                if view == "brief" and key == "gate" and item.get("blockers"):
+                    rendered_blockers = _format_brief_list("blockers", item["blockers"])
                 for field, content in item.items():
                     if view == "brief" and key == "contract" and field == "core_read_order" and content == ["maintenance/CORE.md"]:
                         continue
+                    if view == "brief" and key == "gate" and field == "task_id" and active_task_id and content == active_task_id:
+                        continue
+                    if view == "brief" and key == "gate" and field == "verification_status" and content == item.get("status"):
+                        continue
+                    if view == "brief" and key == "gate" and field == "problems" and isinstance(content, list) and rendered_blockers:
+                        if all(
+                            isinstance(p, dict)
+                            and str(p.get("suite") or "") in rendered_blockers
+                            and str(p.get("reason") or "") in rendered_blockers
+                            and (not p.get("command") or str(p["command"]) in rendered_blockers)
+                            for p in content
+                        ):
+                            continue
+                    if view == "brief" and key == "gate" and field == "next_actions" and isinstance(content, list):
+                        if rendered_blockers and all(str(action) in rendered_blockers for action in content):
+                            continue
                     if content is not None and content != [] and content != {}:
-                        rendered = json.dumps(content, ensure_ascii=False, separators=(",", ":")) if isinstance(content, (dict, list)) else str(_strip_default_tz(content))
+                        if view == "brief" and isinstance(content, list):
+                            rendered = _format_brief_list(field, content)
+                        elif isinstance(content, (dict, list)):
+                            rendered = json.dumps(content, ensure_ascii=False, separators=(",", ":"))
+                        else:
+                            rendered = str(_strip_default_tz(content))
                         parts.append(f"{labels.get(field, field)}={rendered}")
                 lines.append(f"- {label}：" + "；".join(parts))
+            elif view == "brief" and key == "warnings" and isinstance(item, list):
+                lines.append(f"- {label}：{_format_brief_list(key, item)}")
             else:
                 rendered = json.dumps(item, ensure_ascii=False, separators=(",", ":")) if isinstance(item, list) else str(item)
                 lines.append(f"- {label}：{rendered}")
@@ -147,8 +213,8 @@ def markdown_view(value: dict, *, view: str) -> str:
 
 def compact_result(output: dict[str, Any], *, task_id: str | None = None) -> dict:
     result = pick(output, (
-        "task_id", "attempt_id", "result", "branch", "track", "state", "stage_review", "git",
-        "warnings", "deprecation_warnings", "next_actions", "next_step", "changed_count", "logs", "review_summary",
+        "task_id", "attempt_id", "result", "branch", "track", "state", "git",
+        "warnings", "deprecation_warnings", "next_actions", "next_step", "changed_count", "logs",
         "pending_resources", "resource_blockers", "verification_problems", "blocker", "recovery_conditions",
         "worktree", "base_commit", "next", "sync_failures",
         "workflow_id", "entrypoint",

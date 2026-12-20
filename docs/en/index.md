@@ -1,6 +1,6 @@
 # Workflow Monitor user manual
 
-Workflow Monitor is a local Windows Dashboard for AI-assisted scientific Git projects. It makes the current goal, task lifecycle, Research Chapters, attempts, resources, diagnostics, and release state visible in one place.
+Workflow Monitor is a local Windows Dashboard for AI-assisted scientific Git projects. It makes the current goal, task lifecycle, parallel experiments, resources, diagnostics, and release state visible in one place.
 
 ![Workflow Monitor project overview](../assets/workflow-monitor-overview.png)
 
@@ -12,4 +12,4 @@ Workflow Monitor is a local Windows Dashboard for AI-assisted scientific Git pro
 - Changing the interface language never translates user-entered project content or recorded data.
 - Destructive or high-risk lifecycle actions require explicit confirmation in the AI conversation.
 
-Start with [Getting started](getting-started.md), then learn the [Dashboard](workbench.md) and the distinction between [maintenance and research](lifecycle.md).
+Start with [Getting started](getting-started.md), then learn the [Dashboard](workbench.md) and the distinction between [maintenance and experiments](lifecycle.md).

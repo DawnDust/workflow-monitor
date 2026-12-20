@@ -32,8 +32,9 @@
 
 直接在 **Antigravity**、**Codex** 或其他兼容 AI 编码工具中用自然语言描述希望完成的结果：
 
-- **通用规范**：AI 会读取 `AGENTS.md`，加载当前上下文、在首次写入前开始任务、记录重要进展、运行规定测试，并以证据结束任务。
+- **通用规范**：AI 会读取 `AGENTS.md`，写前启动任务（`start --compact`），完成后单步收尾（`end --compact`，`pre-commit` 不再要求先执行 `report`）。在 `.worktrees/<name>` 目录内运行时会自动识别关联工作树（显式 `--project <路径>` 仍可覆盖）。
 - **Antigravity 原生支持**：初始化或升级后的项目会自动生成 `.agents/plugins/workflow-monitor/` 插件，提供按需加载的生命周期/资料/多工作树 Skills，以及 `SessionStart` 上下文注入与 `PreToolUse` 安全护栏（拦截直改 `events.jsonl`、SQLite 与未确认的推送/合并）。
+- **可配置验证**：按需在 `.workflow-monitor/workflow.json` 配置 `verification_commands`（及可选 `verification_inputs`）；`verification_commands` 为空时干净跳过。
 - **查看完整看板**：随时双击项目根目录的 `workflow-monitor.exe`（或由 AI 执行 `Start-Process .\workflow-monitor.exe`）打开独立的只读 WebView2 桌面看板。
 - **沙箱与 Turbo 提示**：在 Antigravity 中，纯只读命令（如 `context`、`status`、`check`）可在沙箱模式下直接运行；当生命周期写入需要更新 `.git/workflow-monitor/` 注册表，或测试执行器需要调用安装在 `C:` 盘等工作区外路径的系统 Python 时，请开启 Turbo 模式或放行对应路径。
 

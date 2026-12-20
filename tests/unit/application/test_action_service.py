@@ -106,7 +106,6 @@ class WorkflowActionTests(unittest.TestCase):
             "verification": {"problems": [{
                 "suite": "full", "reason": "missing", "command": "python scripts/run_tests.py full",
             }]},
-            "linked_stage_id": "stage",
             "project_updated": True,
         })
         self.assertEqual(blocked["status"], "blocked")
@@ -116,38 +115,20 @@ class WorkflowActionTests(unittest.TestCase):
         )
         self.assertNotIn("route", blocked["inferred"])
         self.assertEqual(blocked["inferred"]["main_goal"], "changed")
-        self.assertEqual(blocked["inferred"]["stage_review"], "reviewed-no-change")
-
-        false_update = finish_preflight({
-            "checkpoint_status": "fresh", "verification": {"problems": []},
-            "linked_stage_id": "stage", "stage_changed": False, "stage_review": "updated",
-        })
-        self.assertEqual(false_update["status"], "blocked")
-        self.assertEqual({item["code"] for item in false_update["blockers"]}, {"STAGE_REVIEW_INVALID"})
-
-        conflict = finish_preflight({
-            "checkpoint_status": "fresh", "verification": {"problems": []},
-            "linked_stage_id": "stage", "stage_changed": True, "stage_review": "reviewed-no-change",
-        })
-        self.assertEqual(conflict["status"], "blocked")
-        self.assertEqual({item["code"] for item in conflict["blockers"]}, {"STAGE_REVIEW_CONFLICT"})
+        self.assertNotIn("stage_review", blocked["inferred"])
 
         ready = finish_preflight({
             "checkpoint_status": "fresh", "verification": {"problems": []},
-            "linked_stage_id": "stage", "stage_changed": True,
         })
         self.assertEqual(ready["status"], "ready")
-        self.assertEqual(ready["inferred"]["stage_review"], "updated")
+        self.assertEqual(ready["inferred"]["main_goal"], "unchanged")
 
     def test_finish_preflight_assembler_owns_checkpoint_and_event_facts(self) -> None:
         record = {
             "task_id": "task-1",
             "declaration": {"verification_profile": "auto"},
         }
-        base_events = [
-            {"event_type": "project.profile_updated", "payload": {}},
-            {"event_type": "stage.updated", "payload": {"stage_id": "stage-1"}},
-        ]
+        base_events = []
         cases = {
             "missing": base_events,
             "legacy-unknown": base_events + [{"event_type": "task.checkpointed", "payload": {}}],
@@ -165,13 +146,12 @@ class WorkflowActionTests(unittest.TestCase):
                 with self.subTest(expected=expected):
                     result = assemble_finish_preflight(
                         Path("."), record, events,
-                        linked_stage_id="stage-1", changed_paths=["project_hooks/x.py"],
+                        changed_paths=["project_hooks/x.py"],
                     )
                     self.assertEqual(result["checkpoint_status"], expected)
-                    self.assertTrue(result["facts"]["project_updated"])
-                    self.assertTrue(result["facts"]["stage_changed"])
+                    self.assertFalse(result["facts"]["project_updated"])
                     self.assertNotIn("route", result["inferred"])
-                    self.assertEqual(result["inferred"]["main_goal"], "changed")
+                    self.assertEqual(result["inferred"]["main_goal"], "unchanged")
 
     def test_worktree_requires_three_second_quiet_window(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

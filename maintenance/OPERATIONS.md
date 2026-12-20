@@ -2,9 +2,9 @@
 
 - 新 clone：在主目录放置唯一 EXE，运行 `.\workflow-monitor.exe install`。
 - 升级：在无活动任务、干净且同步的 main 上运行 `.\workflow-monitor.exe update --from-exe <路径>`。首次写入 Schema v6 后不可降级到仅支持 v1-v5 的版本。
-- 恢复：异常中断运行 `task recover`；明确放弃运行 `task abandon --reason <原因>`。
+- 恢复与收尾：异常中断运行 `task recover`；明确放弃运行 `task abandon --reason <原因>`；归档或清理探索工作树统一使用 `workflow close <id> [--cleanup] [--confirmed] [--force]`。
 - 诊断：使用 `diagnostics status/export`；诊断不自动上传。
-- 验证：完成一批相关代码修改后使用 `report --verify fast --compact`；结束时自动补齐同一软件输入指纹的回执（软件改动 `fast/full`，`release` 为 `fast/release`；纯文档和治理改动使用内置检查），持久化与完整性检查可按需运行 `db verify`。
+- 验证：按需在 `.workflow-monitor/workflow.json` 中配置 `verification_commands`（及可选 `verification_inputs` 变更指纹范围）；为空时干净跳过。多批改动可用 `report --verify fast --compact`，持久化与完整性检查可运行 `db verify`。
 - 交付：Dashboard 只读。提交、推送、PR、合并、正式 EXE 构建和发布分别等待用户确认。
 
 ## 本地测试 EXE 交付

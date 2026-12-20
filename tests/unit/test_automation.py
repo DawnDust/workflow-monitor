@@ -5,7 +5,6 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from project_hooks.core.stage_versions import stage_versions, merge_versions, conflicting_stages
 from project_hooks.infrastructure.system.automatic_verification import run_missing
 from project_hooks.core.lifecycle import finish_preflight, lifecycle_step
 
@@ -24,16 +23,6 @@ class AutomationTests(unittest.TestCase):
         self.assertIn("task recover", gate["required_actions"])
         state = dict(active_task={"task_id": "x"}, sidecar={"phase": "active", "record": {"pending_report": [{"event_id": "x"}]}})
         self.assertTrue(lifecycle_step(state)["needs_recovery"])
-
-    def test_branch_versions_preserve_divergence_and_deduplicate_ancestry(self):
-        base = [{"event_id": "a", "event_type": "stage.started", "payload": {"stage_id": "s", "goal": "g"}}]
-        left = base + [{"event_id": "b", "event_type": "stage.revised", "payload": {"stage_id": "s", "summary": "left"}}]
-        right = base + [{"event_id": "c", "event_type": "stage.revised", "payload": {"stage_id": "s", "summary": "right"}}]
-        values = merge_versions(stage_versions(base, "main") + stage_versions(left, "left") + stage_versions(left, "origin/left"))
-        self.assertEqual(len(values), 2)
-        self.assertEqual(conflicting_stages(values), [])
-        self.assertEqual(conflicting_stages(values + stage_versions(right, "right")), ["s"])
-        self.assertEqual(values[1]["summary"], "left")
 
     def test_missing_or_escaping_executor_rejected_before_execution(self):
         verification = {"problems": [{"suite": "fast"}], "profile": "auto"}

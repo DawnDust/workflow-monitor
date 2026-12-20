@@ -115,6 +115,157 @@ class AgentHooksTests(unittest.TestCase):
             {"injectSteps": [{"systemMessage": {"systemMessage": "# 工作上下文\n- 分支：main"}}]},
         )
 
+    def test_plugin_hook_scripts_stay_synced_with_templates(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        hooks_dir = repo_root / ".agents" / "plugins" / "workflow-monitor" / "hooks"
+        self.assertTrue(PLUGIN_SESSION_START_PS1.isascii())
+        self.assertTrue(PLUGIN_PRE_TOOL_GUARD_PS1.isascii())
+        self.assertEqual(
+            (hooks_dir / "session-start.ps1").read_bytes(),
+            PLUGIN_SESSION_START_PS1.encode("utf-8"),
+        )
+        self.assertEqual(
+            (hooks_dir / "pre-tool-guard.ps1").read_bytes(),
+            PLUGIN_PRE_TOOL_GUARD_PS1.encode("utf-8"),
+        )
+
+    @unittest.skipUnless(os.name == "nt", "PowerShell guard script test requires Windows")
+    def test_powershell_session_start_script_cache_freshness_and_fallback(self) -> None:
+        self.assertTrue(PLUGIN_SESSION_START_PS1.isascii())
+        config_dir = self.root / ".workflow-monitor"
+        config_dir.mkdir(parents=True, exist_ok=True)
+        (config_dir / "workflow.json").write_text('{"version": 3}\n', encoding="utf-8")
+        cache_dir = self.root / ".project_hooks"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_file = cache_dir / "session-brief.md"
+        cache_file.write_text("# cached\n", encoding="utf-8", newline="\n")
+        ps1 = self.root / "session-start.ps1"
+        ps1.write_text(PLUGIN_SESSION_START_PS1, encoding="ascii")
+
+        def run_session_start(project_root: Path) -> dict:
+            completed = subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(ps1),
+                ],
+                input=json.dumps({"hook_event_name": "SessionStart", "workspace_paths": [str(project_root)]}),
+                text=True,
+                encoding="utf-8",
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            return json.loads(completed.stdout.strip())
+
+        def compile_stub_exe(target: Path, marker_text: str) -> None:
+            cs_source = (
+                "using System;\n"
+                "public static class Stub {\n"
+                "  public static int Main(string[] args) {\n"
+                f"    Console.WriteLine({json.dumps(json.dumps({'injectSteps': [{'systemMessage': {'systemMessage': marker_text}}]}))});\n"
+                "    return 0;\n"
+                "  }\n"
+                "}\n"
+            )
+            compile_cmd = [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                f"Add-Type -TypeDefinition @'\n{cs_source}'@ -OutputType ConsoleApplication -OutputAssembly '{target}'",
+            ]
+            completed = subprocess.run(compile_cmd, text=True, capture_output=True, check=False)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+
+        def set_mtime(path: Path, ts: float) -> None:
+            os.utime(path, (ts, ts))
+
+        stub_exe = self.root / "workflow-monitor.exe"
+        compile_stub_exe(stub_exe, "# fresh-from-exe")
+
+        # Prepare normal .git dir, events.jsonl, and active-task.json older than cache.
+        base_ts = 1_700_000_000.0
+        git_dir = self.root / ".git"
+        git_dir.mkdir()
+        git_head = git_dir / "HEAD"
+        git_head.write_text("ref: refs/heads/main\n", encoding="utf-8")
+        events_file = self.root / "maintenance" / "events.jsonl"
+        events_file.parent.mkdir(parents=True, exist_ok=True)
+        events_file.write_text("{}\n", encoding="utf-8")
+        active_task = cache_dir / "active-task.json"
+        active_task.write_text("{}\n", encoding="utf-8")
+
+        for p in (git_head, events_file, active_task):
+            set_mtime(p, base_ts)
+        set_mtime(cache_file, base_ts + 10)
+
+        # Fresh cache must be returned without invoking workflow-monitor.exe.
+        self.assertEqual(
+            run_session_start(self.root),
+            {"injectSteps": [{"systemMessage": {"systemMessage": "# cached"}}]},
+        )
+
+        # Each source being newer than session-brief.md invalidates the cache.
+        for label, source in (
+            ("active-task.json", active_task),
+            ("events.jsonl", events_file),
+            (".git/HEAD", git_head),
+        ):
+            set_mtime(source, base_ts + 20)
+            self.assertEqual(
+                run_session_start(self.root),
+                {"injectSteps": [{"systemMessage": {"systemMessage": "# fresh-from-exe"}}]},
+                label,
+            )
+            set_mtime(source, base_ts)
+
+        # Broken executable falls back gracefully to cached text.
+        stub_exe.write_bytes(b"not-a-valid-exe")
+        set_mtime(active_task, base_ts + 20)
+        self.assertEqual(
+            run_session_start(self.root),
+            {"injectSteps": [{"systemMessage": {"systemMessage": "# cached"}}]},
+        )
+
+        # Missing executable also falls back gracefully to cached text.
+        stub_exe.unlink()
+        self.assertEqual(
+            run_session_start(self.root),
+            {"injectSteps": [{"systemMessage": {"systemMessage": "# cached"}}]},
+        )
+
+        # Linked worktree .git file with gitdir: <path> pointing to newer HEAD invalidates cache.
+        wt_root = self.root / ".worktrees" / "exp-1"
+        (wt_root / ".workflow-monitor").mkdir(parents=True)
+        (wt_root / ".workflow-monitor" / "workflow.json").write_text('{"version": 3}\n', encoding="utf-8")
+        wt_cache_dir = wt_root / ".project_hooks"
+        wt_cache_dir.mkdir(parents=True)
+        wt_cache_file = wt_cache_dir / "session-brief.md"
+        wt_cache_file.write_text("# wt-cached\n", encoding="utf-8", newline="\n")
+        wt_git_dir = git_dir / "worktrees" / "exp-1"
+        wt_git_dir.mkdir(parents=True)
+        wt_head = wt_git_dir / "HEAD"
+        wt_head.write_text("ref: refs/heads/experiment/exp-1\n", encoding="utf-8")
+        (wt_root / ".git").write_text(f"gitdir: {wt_git_dir.as_posix()}\n", encoding="utf-8")
+        compile_stub_exe(stub_exe, "# wt-fresh-from-exe")
+
+        set_mtime(wt_head, base_ts)
+        set_mtime(wt_cache_file, base_ts + 10)
+        self.assertEqual(
+            run_session_start(wt_root),
+            {"injectSteps": [{"systemMessage": {"systemMessage": "# wt-cached"}}]},
+        )
+        set_mtime(wt_head, base_ts + 20)
+        self.assertEqual(
+            run_session_start(wt_root),
+            {"injectSteps": [{"systemMessage": {"systemMessage": "# wt-fresh-from-exe"}}]},
+        )
+
     @unittest.skipUnless(os.name == "nt", "PowerShell guard script test requires Windows")
     def test_powershell_pre_tool_guard_script_matches_contract(self) -> None:
         self.assertTrue(PLUGIN_PRE_TOOL_GUARD_PS1.isascii())
@@ -210,6 +361,58 @@ class AgentHooksTests(unittest.TestCase):
             "toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}},
         }))
         self.assertEqual(normal_cmd, {"decision": "ask"})
+
+        for safe_wm in (
+            ".\\workflow-monitor.exe status",
+            "workflow-monitor.exe start --track stable --scope \"fix bug\" --compact",
+            ".\\workflow-monitor.exe report --verify fast --compact",
+            ".\\workflow-monitor.exe end --compact",
+            ".\\workflow-monitor.exe check",
+            ".\\workflow-monitor.exe catalog folder index",
+            f'"{self.root / "workflow-monitor.exe"}" status',
+        ):
+            decision = run_ps1(json.dumps({
+                "hookEventName": "PreToolUse",
+                "cwd": str(self.root),
+                "toolCall": {"name": "run_command", "args": {"CommandLine": safe_wm}},
+            }))
+            self.assertEqual(decision, {"decision": "allow"}, safe_wm)
+
+        for non_allow_wm in (
+            ".\\workflow-monitor.exe update --from-exe other.exe",
+            ".\\workflow-monitor.exe install",
+            ".\\workflow-monitor.exe --project . uninstall",
+            ".\\workflow-monitor.exe status && git status",
+            ".\\workflow-monitor.exe status | Out-File out.txt",
+            ".\\workflow-monitor.exe status > out.txt",
+        ):
+            decision = run_ps1(json.dumps({
+                "hookEventName": "PreToolUse",
+                "cwd": str(self.root),
+                "toolCall": {"name": "run_command", "args": {"CommandLine": non_allow_wm}},
+            }))
+            self.assertEqual(decision, {"decision": "ask"}, non_allow_wm)
+
+        chained_wm_risky = run_ps1(json.dumps({
+            "hookEventName": "PreToolUse",
+            "cwd": str(self.root),
+            "toolCall": {"name": "run_command", "args": {"CommandLine": ".\\workflow-monitor.exe status && .\\workflow-monitor.exe db rebuild"}},
+        }))
+        self.assertEqual(chained_wm_risky["decision"], "force_ask")
+
+        chained_wm_destructive = run_ps1(json.dumps({
+            "hookEventName": "PreToolUse",
+            "cwd": str(self.root),
+            "toolCall": {"name": "run_command", "args": {"CommandLine": ".\\workflow-monitor.exe status; Remove-Item .project_hooks/active-task.json"}},
+        }))
+        self.assertEqual(chained_wm_destructive["decision"], "deny")
+
+        evil_prefix_destructive = run_ps1(json.dumps({
+            "hookEventName": "PreToolUse",
+            "cwd": str(self.root),
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "workflow-monitor.exe-evil rm maintenance/events.jsonl"}},
+        }))
+        self.assertEqual(evil_prefix_destructive["decision"], "deny")
 
         sqlite_suffix_ps1 = run_ps1(json.dumps({
             "hookEventName": "PreToolUse",

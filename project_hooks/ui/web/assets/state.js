@@ -192,3 +192,56 @@ export function filterResourceEntries(index, {query="", issuesOnly=false} = {}) 
     });
   });
 }
+
+export async function copyText(value) {
+  const payload = String(value ?? "");
+  if (!payload) return false;
+  try {
+    if (globalThis.navigator?.clipboard?.writeText) {
+      await globalThis.navigator.clipboard.writeText(payload);
+      return true;
+    }
+  } catch {
+    // Fall back to hidden textarea + execCommand when Clipboard API is restricted.
+  }
+  try {
+    const doc = globalThis.document;
+    if (!doc?.createElement || !doc?.body?.appendChild) return false;
+    const area = doc.createElement("textarea");
+    area.value = payload;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.left = "-9999px";
+    area.style.top = "-9999px";
+    area.style.opacity = "0";
+    doc.body.appendChild(area);
+    area.select?.();
+    area.setSelectionRange?.(0, payload.length);
+    const ok = Boolean(doc.execCommand?.("copy"));
+    area.remove?.();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+export function renderCopyButton(command, label, l, extraClass = "") {
+  const cmd = String(command ?? "").trim();
+  if (!cmd) return "";
+  const copyLabel = label || l("复制命令", "Copy");
+  const doneLabel = l("已复制", "Copied");
+  const failLabel = l("复制失败", "Copy failed");
+  return `<button type="button" class="copy-btn${extraClass ? ` ${extraClass}` : ""}" data-copy-text="${escapeHtml(cmd)}" data-copy-label="${escapeHtml(copyLabel)}" data-copy-done="${escapeHtml(doneLabel)}" data-copy-fail="${escapeHtml(failLabel)}">${escapeHtml(copyLabel)}</button>`;
+}
+
+export function formatElapsed(seconds, l) {
+  const num = Number(seconds);
+  if (!Number.isFinite(num) || num < 0) return "—";
+  const total = Math.floor(num);
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (hours > 0) return l(`${hours} 小时 ${minutes} 分钟`, `${hours}h ${minutes}m`);
+  if (minutes > 0) return l(`${minutes} 分 ${String(secs).padStart(2, "0")} 秒`, `${minutes}m ${String(secs).padStart(2, "0")}s`);
+  return l(`${secs} 秒`, `${secs}s`);
+}

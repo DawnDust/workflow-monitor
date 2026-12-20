@@ -15,19 +15,19 @@
     <aside class="sidebar">
       <div class="brand"><img class="brand-mark" src="workflow-monitor-mark.svg" alt=""><span><b>Workflow</b><small>MONITOR · LAB</small></span></div>
       <nav id="navigation" aria-label="主导航"></nav>
-      <button id="settings-button" class="settings-button"><span>⚙</span><b id="settings-label">设置</b></button>
       <div class="runtime"><span></span>LOCAL · READ ONLY<small id="runtime-version">WebView2</small></div>
     </aside>
     <main class="workspace">
       <header class="topbar">
-        <div><p id="crumb">LOCAL RESEARCH WORKSPACE</p><h1 id="page-title">总览</h1></div>
+        <div><p id="crumb">LOCAL RESEARCH WORKSPACE</p><h1 id="page-title">概览</h1></div>
         <div class="toolbar">
           <button id="theme-toggle" class="icon-button" title="切换主题" aria-label="切换主题">☼</button>
           <button id="refresh-button" class="primary-button">↻ 刷新快照</button>
         </div>
       </header>
       <div id="notice" class="notice hidden" role="status"></div>
-      <section id="status-strip" class="status-strip loading"><span class="pulse"></span><b>正在连接本地数据桥接…</b></section>
+      <div id="db-rebuild-banner" class="db-rebuild-banner hidden" role="alert"></div>
+      <section id="status-strip" class="status-strip hidden"><span class="pulse"></span><b>正在连接本地数据桥接…</b></section>
       <section id="content" tabindex="-1"></section>
     </main>
   </div>

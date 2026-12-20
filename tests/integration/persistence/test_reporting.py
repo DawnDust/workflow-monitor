@@ -51,9 +51,8 @@ class ReportingTests(unittest.TestCase):
     def test_combined_stage_report_reference_and_idempotence(self):
         self.hooks("install")
         self.git("add", ".")
-        self.git("commit", "-m", "installed", check=False)
-        self.begin(track="experiment", topic="one", stage="new",
-                   new_stage=dict(title="One", goal="Investigate", acceptance=["Evidence"]))
+        self.git("-c", "core.hooksPath=.git/no-hooks", "commit", "--allow-empty", "-m", "installed")
+        self.begin(track="experiment", topic="one")
         self.assertEqual(self.git("branch", "--show-current").stdout.strip(), "experiment/one")
         data = dict(current_step="measured", hypothesis="H", conclusion="not supported",
                     evidence=["measurement.csv"], next=["replicate"])
@@ -82,34 +81,22 @@ class ReportingTests(unittest.TestCase):
     def test_manual_research_branch_bootstraps_attempt_and_new_stage(self):
         self.hooks("install")
         self.git("-c", "core.hooksPath=.git/no-hooks", "commit", "--allow-empty", "-m", "installed")
-        self.git("switch", "-c", "research/manual-bootstrap")
-
-        invalid = self.submit("start", dict(
-            kind="analysis", scope="learn the topic", acceptance=["explain the evidence"],
-            track="research", topic="manual-bootstrap", stage="new",
-            new_stage={"title": "missing fields"}, git_commit="never",
-        ), check=False)
-        self.assertNotEqual(invalid.returncode, 0)
-        self.assertEqual(self.events(), [])
+        self.git("switch", "-c", "experiment/manual-bootstrap")
 
         mismatch = self.submit("start", dict(
             kind="analysis", scope="mismatch", acceptance=["reject mismatch"],
-            track="research", topic="different-topic", stage="none",
-            without_stage_reason="testing branch validation", git_commit="never",
+            track="experiment", topic="different-topic", git_commit="never",
         ), check=False)
         self.assertNotEqual(mismatch.returncode, 0)
         self.assertIn("与当前探索分支", mismatch.stderr)
         self.assertEqual(self.events(), [])
 
-        self.begin(track="research", topic="manual-bootstrap", stage="new",
-                   new_stage=dict(title="Manual bootstrap", goal="Learn the topic",
-                                  acceptance=["Explain the evidence"]))
+        self.begin(track="experiment", topic="manual-bootstrap")
         events = self.events()
         self.assertEqual([event["event_type"] for event in events],
-                         ["task.started", "stage.started", "attempt.started"])
+                         ["task.started", "attempt.started"])
         attempt = events[-1]["payload"]
         self.assertEqual(attempt["attempt_id"], events[0]["task_id"])
-        self.assertEqual(attempt["stage_id"], "manual-bootstrap")
         self.assertEqual(attempt["topic"], "manual-bootstrap")
         self.assertEqual(len([event for event in self.events()
                               if event["event_type"] == "attempt.started"]), 1)
@@ -120,12 +107,10 @@ class ReportingTests(unittest.TestCase):
 
         self.hooks("install")
         self.git("-c", "core.hooksPath=.git/no-hooks", "commit", "--allow-empty", "-m", "installed")
-        self.git("switch", "-c", "research/manual-recovery")
+        self.git("switch", "-c", "experiment/manual-recovery")
         args = build_parser().parse_args([
             "start", "20260915_manual_recovery_001", "--kind", "analysis", "--scope", "recover",
-            "--acceptance", "safe", "--track", "research", "--topic", "manual-recovery",
-            "--stage", "new", "--new-stage",
-            json.dumps(dict(title="Recover", goal="Recover", acceptance=["safe"])),
+            "--acceptance", "safe", "--track", "experiment", "--topic", "manual-recovery",
             "--git-commit", "never",
         ])
         original = cli.ROOT
@@ -137,7 +122,7 @@ class ReportingTests(unittest.TestCase):
             self.hooks("task", "recover")
             self.hooks("task", "recover")
             types = [event["event_type"] for event in self.events()]
-            for kind in ("task.started", "stage.started", "attempt.started"):
+            for kind in ("task.started", "attempt.started"):
                 self.assertEqual(types.count(kind), 1)
         finally:
             cli.set_project_root(original)
@@ -246,11 +231,11 @@ class ReportingTests(unittest.TestCase):
         from project_hooks.ui.cli import commands as cli
         from project_hooks.ui.cli.parser import build_parser
         self.hooks("install")
+        self.git("add", ".")
         self.git("-c", "core.hooksPath=.git/no-hooks", "commit", "--allow-empty", "-m", "installed")
         args = build_parser().parse_args([
             "start", "20260915_recover_001", "--kind", "docs", "--scope", "recover", "--acceptance", "safe",
-            "--track", "experiment", "--topic", "recover", "--stage", "new", "--new-stage",
-            json.dumps(dict(title="Recover", goal="Recover", acceptance=["safe"])), "--git-commit", "never"])
+            "--track", "experiment", "--topic", "recover", "--git-commit", "never"])
         original = cli.ROOT
         try:
             cli.set_project_root(self.root)
@@ -260,7 +245,7 @@ class ReportingTests(unittest.TestCase):
             self.hooks("task", "recover")
             self.hooks("task", "recover")
             types = [event["event_type"] for event in self.events()]
-            for kind in ("task.started", "stage.started", "attempt.started"):
+            for kind in ("task.started", "attempt.started"):
                 self.assertEqual(types.count(kind), 1)
         finally:
             cli.set_project_root(original)
