@@ -6,8 +6,10 @@ import hashlib
 import os
 from pathlib import Path
 
+from ...core.catalog import is_missing_acknowledged
 from .resource_layout import (
-    IGNORED_DIRECTORY_NAMES, is_indexable_resource_file, is_simulation_bundle,
+    IGNORED_DIRECTORY_NAMES, _effective_config, _matches_dir_glob, catalog_ignore_rules,
+    is_ignored_resource_path, is_indexable_resource_file, is_simulation_bundle,
     simulation_bundle_metadata, bundle_contains,
 )
 
@@ -22,8 +24,10 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def project_inventory(root: Path):
+def project_inventory(root: Path, *, config: dict | None = None):
     root = root.resolve()
+    cfg = _effective_config(root, config)
+    dir_globs, _ = catalog_ignore_rules(cfg)
     files, directories = [], []
     for current, names, filenames in os.walk(root, followlinks=False):
         base = Path(current)
@@ -37,6 +41,8 @@ def project_inventory(root: Path):
                 return False
             if root.name.casefold() == "resources" and base == root and name.casefold() == "analysis":
                 return False
+            if dir_globs and _matches_dir_glob(name, dir_globs):
+                return False
             return True
 
         names[:] = sorted(name for name in names if name.casefold() not in SEARCH_IGNORES
@@ -47,7 +53,7 @@ def project_inventory(root: Path):
             directories.append(base / name)
         for name in sorted(filenames):
             path = base / name
-            if path.is_symlink() or not is_indexable_resource_file(path, base=root):
+            if path.is_symlink() or not is_indexable_resource_file(path, base=root, config=cfg):
                 continue
             try:
                 relative = path.resolve().relative_to(root).as_posix().casefold()
@@ -59,16 +65,20 @@ def project_inventory(root: Path):
                 continue
             if root.name.casefold() == "resources" and (relative == "analysis" or relative.startswith("analysis/")):
                 continue
+            if is_ignored_resource_path(relative, cfg):
+                continue
             files.append(path)
     return files, directories
 
 
-def reconcile_plan(root: Path, items: list[dict], *, item_id=None) -> dict:
+def reconcile_plan(root: Path, items: list[dict], *, item_id=None, config: dict | None = None) -> dict:
     root = root.resolve()
+    cfg = _effective_config(root, config)
     occupied = {str(i["path"]).casefold(): i["item_id"] for i in items if i.get("path")}
     missing = [i for i in items if i.get("path") and i.get("status") != "archived"
+               and not is_missing_acknowledged(i)
                and not (root / i["path"]).exists()]
-    files, directories = project_inventory(root) if missing else ([], [])
+    files, directories = project_inventory(root, config=cfg) if missing else ([], [])
     hashes = {}
     results = []
     for item in missing:

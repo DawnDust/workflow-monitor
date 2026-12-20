@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import os
 import re
 from urllib.parse import unquote
 from dataclasses import dataclass
 from pathlib import Path
+
+from ...core.catalog import is_missing_acknowledged
+from ..config_paths import has_project_config, read_project_config
 
 
 @dataclass(frozen=True)
@@ -54,7 +58,75 @@ IGNORED_DIRECTORY_NAMES = {
 }
 IGNORED_FILE_NAMES = {".gitkeep", ".ds_store", "thumbs.db", "desktop.ini"}
 IGNORED_FILE_SUFFIXES = (".tmp", ".temp", ".swp", ".swo", ".part")
+DEFAULT_IGNORE_DIR_GLOBS = ("*_assets", "assets", "__pycache__")
+DEFAULT_IGNORE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".bmp", ".ico")
 BUNDLE_ENTRY_TYPE = "bundle"
+_NO_CATALOG_IGNORES = {"catalog": {"ignore_dir_globs": (), "ignore_extensions": ()}}
+
+
+def _effective_config(root: Path | None, config: dict | None) -> dict | None:
+    if config is not None:
+        return config
+    if root is not None and has_project_config(root):
+        try:
+            loaded = read_project_config(root)
+        except (OSError, ValueError):
+            return None
+        return loaded if isinstance(loaded, dict) else None
+    return None
+
+
+def catalog_ignore_rules(config: dict | None = None) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Return normalized (ignore_dir_globs, ignore_extensions) from workflow config or defaults."""
+    catalog_cfg = config.get("catalog") if isinstance(config, dict) else None
+    if not isinstance(catalog_cfg, dict):
+        return DEFAULT_IGNORE_DIR_GLOBS, DEFAULT_IGNORE_EXTENSIONS
+    raw_dirs = catalog_cfg.get("ignore_dir_globs")
+    raw_exts = catalog_cfg.get("ignore_extensions")
+    dir_globs = (
+        tuple(str(entry).strip() for entry in raw_dirs if str(entry).strip())
+        if isinstance(raw_dirs, (list, tuple))
+        else DEFAULT_IGNORE_DIR_GLOBS
+    )
+    extensions = (
+        tuple(
+            (ext if ext.startswith(".") else "." + ext).casefold()
+            for entry in raw_exts
+            if (ext := str(entry).strip())
+        )
+        if isinstance(raw_exts, (list, tuple))
+        else DEFAULT_IGNORE_EXTENSIONS
+    )
+    return dir_globs, extensions
+
+
+def _matches_dir_glob(name: str, dir_globs: tuple[str, ...]) -> bool:
+    folded = name.casefold()
+    return any(fnmatch.fnmatchcase(folded, pattern.casefold()) for pattern in dir_globs)
+
+
+def is_ignored_resource_path(relative: str | Path, config: dict | None = None) -> bool:
+    """Return True when a resource path matches configured asset directory globs or extensions."""
+    raw = relative.as_posix() if isinstance(relative, Path) else str(relative)
+    normalized = raw.replace("\\", "/")
+    if not normalized.strip():
+        return False
+    is_dir = normalized.endswith("/")
+    stripped = normalized.strip("/")
+    if not stripped:
+        return False
+    parts = [part for part in stripped.split("/") if part and part != "."]
+    if not parts:
+        return False
+    dir_globs, extensions = catalog_ignore_rules(config)
+    dir_parts = parts if is_dir else parts[:-1]
+    if dir_globs and any(_matches_dir_glob(part, dir_globs) for part in dir_parts):
+        return True
+    if not is_dir and extensions:
+        suffix = Path(parts[-1]).suffix.casefold()
+        if suffix and suffix in extensions:
+            return True
+    return False
 
 
 def ensure_resource_directories(root: Path) -> list[str]:
@@ -94,7 +166,7 @@ def resource_for_path(relative: str | Path) -> ResourceDirectory | None:
     return None
 
 
-def is_indexable_resource_file(path: Path, *, base: Path) -> bool:
+def is_indexable_resource_file(path: Path, *, base: Path, config: dict | None = None) -> bool:
     try:
         relative = path.relative_to(base)
     except ValueError:
@@ -104,26 +176,33 @@ def is_indexable_resource_file(path: Path, *, base: Path) -> bool:
     name = path.name.casefold()
     if name in IGNORED_FILE_NAMES or name.startswith("~$") or name.endswith("~"):
         return False
-    return not name.endswith(IGNORED_FILE_SUFFIXES)
+    if name.endswith(IGNORED_FILE_SUFFIXES):
+        return False
+    return not is_ignored_resource_path(relative, config)
 
 
-def files_under(root: Path, relative_directory: str) -> list[Path]:
+def files_under(root: Path, relative_directory: str, *, config: dict | None = None) -> list[Path]:
     directory = root / relative_directory
     if not directory.is_dir():
         return []
+    cfg = _effective_config(root, config)
+    dir_globs, _ = catalog_ignore_rules(cfg)
     result: list[Path] = []
     project_root = root.resolve()
     for current, names, filenames in os.walk(directory, followlinks=False):
         base = Path(current)
         kept: list[str] = []
         for name in names:
-            if name.casefold() in IGNORED_DIRECTORY_NAMES:
+            if name.casefold() in IGNORED_DIRECTORY_NAMES or (dir_globs and _matches_dir_glob(name, dir_globs)):
                 continue
             child = base / name
             if child.is_symlink() or child.is_junction():
                 continue
             try:
-                if is_legacy_program_resource(child.relative_to(root)):
+                rel_child = child.relative_to(root)
+                if is_legacy_program_resource(rel_child):
+                    continue
+                if is_ignored_resource_path(rel_child.as_posix() + "/", cfg):
                     continue
             except ValueError:
                 pass
@@ -131,10 +210,13 @@ def files_under(root: Path, relative_directory: str) -> list[Path]:
         names[:] = kept
         for filename in filenames:
             path = base / filename
-            if path.is_symlink() or not path.is_file() or not is_indexable_resource_file(path, base=directory):
+            if path.is_symlink() or not path.is_file() or not is_indexable_resource_file(path, base=directory, config=cfg):
                 continue
             try:
-                if is_legacy_program_resource(path.relative_to(root)):
+                rel_path = path.relative_to(root)
+                if is_legacy_program_resource(rel_path):
+                    continue
+                if is_ignored_resource_path(rel_path, cfg):
                     continue
             except ValueError:
                 pass
@@ -182,7 +264,7 @@ def simulation_bundle_metadata(directory: Path, entrypoint: str | None = None) -
 
     digest = hashlib.sha256()
     total_bytes = 0
-    files = files_under(directory, ".")
+    files = files_under(directory, ".", config=_NO_CATALOG_IGNORES)
     for path in files:
         relative = path.relative_to(directory).as_posix()
         size = path.stat().st_size
@@ -206,7 +288,15 @@ def simulation_bundle_metadata(directory: Path, entrypoint: str | None = None) -
     return result
 
 
-def resource_directory_snapshot(root: Path, items: list[dict], folders: list[dict] | None = None) -> list[dict]:
+def resource_directory_snapshot(
+    root: Path,
+    items: list[dict],
+    folders: list[dict] | None = None,
+    *,
+    config: dict | None = None,
+) -> list[dict]:
+    cfg = _effective_config(root, config)
+    dir_globs, _ = catalog_ignore_rules(cfg)
     presets = {d.relative_path: d for d in RESOURCE_DIRECTORIES if d.required or (root / d.relative_path).is_dir()}
     registered = {f["path"]: f for f in folders or [] if f["status"] != "archived"
                   and not is_legacy_program_resource(f["path"])}
@@ -215,10 +305,10 @@ def resource_directory_snapshot(root: Path, items: list[dict], folders: list[dic
     paths = set(presets) | set(registered)
     base = root / "resources"
     if base.is_dir():
-        import os
         for current, names, _files in os.walk(base, followlinks=False):
             directory = Path(current)
             names[:] = [name for name in names if name.casefold() not in IGNORED_DIRECTORY_NAMES
+                        and not (dir_globs and _matches_dir_glob(name, dir_globs))
                         and not (directory == base and name.casefold() == "analysis")
                         and not (directory / name).is_symlink() and not (directory / name).is_junction()]
             for name in names:
@@ -232,7 +322,7 @@ def resource_directory_snapshot(root: Path, items: list[dict], folders: list[dic
         selected = [i for i in items if i.get("path") and i.get("status") != "archived"
                     and not is_legacy_program_resource(i["path"])
                     and bundle_contains(relative, i["path"])]
-        files = files_under(root, relative)
+        files = files_under(root, relative, config=cfg)
         indexed = {str(i.get("path")).casefold() for i in selected}
         covered = [b for b in bundles if b["path"] == relative or bundle_contains(relative, b["path"])]
         unindexed = [f.relative_to(root).as_posix() for f in files
@@ -253,7 +343,14 @@ def resource_directory_snapshot(root: Path, items: list[dict], folders: list[dic
     return result
 
 
-def catalog_consistency_issues(root: Path, items: list[dict], folders: list[dict] | None = None) -> list[dict]:
+def catalog_consistency_issues(
+    root: Path,
+    items: list[dict],
+    folders: list[dict] | None = None,
+    *,
+    config: dict | None = None,
+) -> list[dict]:
+    cfg = _effective_config(root, config)
     issues = []
     def add(code, message, path, item=None, *, hard=False, evidence=None):
         issues.append({"code": code, "message": message, "path": path,
@@ -291,6 +388,8 @@ def catalog_consistency_issues(root: Path, items: list[dict], folders: list[dict
             add("RESOURCE_PATH_ESCAPE", f"资料路径指向项目外: {relative}", relative, item, hard=True)
             continue
         if not target.exists():
+            if is_missing_acknowledged(item):
+                continue
             label = "模拟资料包" if is_simulation_bundle(item) else "资料文件"
             add("RESOURCE_MISSING", f"{label}不存在: {relative}；请先运行 catalog reconcile", relative, item)
         elif target.is_dir():
@@ -327,7 +426,7 @@ def catalog_consistency_issues(root: Path, items: list[dict], folders: list[dict
     for resource in RESOURCE_DIRECTORIES:
         if resource.required and not (root / resource.relative_path).is_dir():
             add("PRESET_DIRECTORY_MISSING", f"缺少标准资源目录: {resource.relative_path}；请运行 `./workflow-monitor.exe install`", resource.relative_path)
-    for path in files_under(root, "resources"):
+    for path in files_under(root, "resources", config=cfg):
         relative = path.relative_to(root).as_posix()
         resource = resource_for_path(relative)
         if (resource.kind not in OPTIONAL_CATALOG_KINDS and relative.casefold() not in indexed
@@ -354,5 +453,48 @@ def catalog_consistency_issues(root: Path, items: list[dict], folders: list[dict
     return issues
 
 
-def catalog_consistency_errors(root: Path, items: list[dict]) -> list[str]:
-    return [issue["message"] for issue in catalog_consistency_issues(root, items)]
+def catalog_health_summary(
+    root: Path,
+    items: list[dict],
+    folders: list[dict] | None = None,
+    *,
+    config: dict | None = None,
+) -> dict:
+    """Separate hard integrity issues from non-blocking catalog warnings and counts."""
+    cfg = _effective_config(root, config)
+    issues = catalog_consistency_issues(root, items, folders, config=cfg)
+    hard_issues = [issue for issue in issues if issue.get("hard")]
+    warnings = [issue for issue in issues if not issue.get("hard")]
+    active_items = [
+        item for item in items
+        if item.get("status") != "archived"
+        and not is_legacy_program_resource(item.get("path") or "")
+    ]
+    acknowledged_missing_count = 0
+    for item in active_items:
+        relative = item.get("path")
+        if not relative or not is_missing_acknowledged(item):
+            continue
+        target = root / relative
+        try:
+            target.resolve().relative_to(root.resolve())
+        except ValueError:
+            continue
+        if not target.exists():
+            acknowledged_missing_count += 1
+    unregistered_files = sorted({issue["path"] for issue in warnings if issue.get("code") == "RESOURCE_UNINDEXED"})
+    missing_files = sorted({issue["path"] for issue in warnings if issue.get("code") == "RESOURCE_MISSING"})
+    return {
+        "issues": issues,
+        "hard_issues": hard_issues,
+        "warnings": warnings,
+        "registered_count": len(active_items),
+        "unregistered_files": unregistered_files,
+        "missing_files": missing_files,
+        "acknowledged_missing_count": acknowledged_missing_count,
+        "all_registered": not unregistered_files and not missing_files,
+    }
+
+
+def catalog_consistency_errors(root: Path, items: list[dict], *, config: dict | None = None) -> list[str]:
+    return [issue["message"] for issue in catalog_consistency_issues(root, items, config=config)]

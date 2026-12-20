@@ -30,6 +30,62 @@ function Find-Root([object]$payload) {
     }
     return $null
 }
+function Resolve-GitDir([string]$root) {
+    $dotGit = Join-Path $root '.git'
+    if (Test-Path -LiteralPath $dotGit -PathType Container) {
+        return $dotGit
+    }
+    if (Test-Path -LiteralPath $dotGit -PathType Leaf) {
+        $reader = $null
+        try {
+            $reader = New-Object System.IO.StreamReader ($dotGit, [System.Text.Encoding]::UTF8)
+            $firstLine = $reader.ReadLine()
+            if ($firstLine -match '^\s*gitdir:\s*(.+?)\s*$') {
+                $raw = $Matches[1].Trim()
+                if ([System.IO.Path]::IsPathRooted($raw)) {
+                    return [System.IO.Path]::GetFullPath($raw)
+                }
+                return [System.IO.Path]::GetFullPath((Join-Path $root $raw))
+            }
+        } catch {
+            return $null
+        } finally {
+            if ($null -ne $reader) { $reader.Dispose() }
+        }
+    }
+    return $null
+}
+function Test-CacheFresh([string]$root, [string]$cachePath) {
+    if (-not (Test-Path -LiteralPath $cachePath -PathType Leaf)) { return $false }
+    try {
+        $cacheTime = [System.IO.File]::GetLastWriteTimeUtc($cachePath)
+    } catch {
+        return $false
+    }
+    $sources = New-Object System.Collections.Generic.List[string]
+    $sources.Add((Join-Path $root '.project_hooks\active-task.json'))
+    $sources.Add((Join-Path $root 'maintenance\events.jsonl'))
+    $gitDir = Resolve-GitDir $root
+    if ($gitDir) {
+        $sources.Add((Join-Path $gitDir 'HEAD'))
+    }
+    foreach ($src in $sources) {
+        if (Test-Path -LiteralPath $src -PathType Leaf) {
+            try {
+                if ([System.IO.File]::GetLastWriteTimeUtc($src) -gt $cacheTime) {
+                    return $false
+                }
+            } catch {
+                return $false
+            }
+        }
+    }
+    return $true
+}
+function Write-BriefJson([string]$text) {
+    $out = @{ injectSteps = @(@{ systemMessage = @{ systemMessage = $text } }) } | ConvertTo-Json -Depth 5 -Compress
+    Write-Output $out
+}
 try {
     $rawInput = [Console]::In.ReadToEnd()
     if ([string]::IsNullOrWhiteSpace($rawInput)) { Write-Output '{}'; exit 0 }
@@ -37,23 +93,40 @@ try {
     $root = Find-Root $payload
     if ($null -eq $root) { Write-Output '{}'; exit 0 }
     $cache = Join-Path $root '.project_hooks\session-brief.md'
+    $cacheText = $null
     if (Test-Path -LiteralPath $cache -PathType Leaf) {
-        $text = [System.IO.File]::ReadAllText($cache, [System.Text.Encoding]::UTF8).Trim()
-        if ($text) {
-            $out = @{ injectSteps = @(@{ systemMessage = @{ systemMessage = $text } }) } | ConvertTo-Json -Depth 5 -Compress
-            Write-Output $out
-            exit 0
-        }
+        try {
+            $loaded = [System.IO.File]::ReadAllText($cache, [System.Text.Encoding]::UTF8).Trim()
+            if ($loaded) { $cacheText = $loaded }
+        } catch {}
+    }
+    if ($cacheText -and (Test-CacheFresh $root $cache)) {
+        Write-BriefJson $cacheText
+        exit 0
     }
     foreach ($rel in @('workflow-monitor.exe', '..\..\workflow-monitor.exe')) {
         $exe = [System.IO.Path]::GetFullPath((Join-Path $root $rel))
         if (Test-Path -LiteralPath $exe -PathType Leaf) {
-            $res = $rawInput | & $exe --project $root agent-hook 2>$null
-            if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($res)) {
-                Write-Output $res.Trim()
-                exit 0
+            $prevEap = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = 'Continue'
+                $res = $rawInput | & $exe --project $root agent-hook 2>$null
+                if ($LASTEXITCODE -eq 0 -and $null -ne $res) {
+                    $resText = if ($res -is [array]) { ($res -join "`n").Trim() } else { ([string]$res).Trim() }
+                    if ($resText) {
+                        Write-Output $resText
+                        exit 0
+                    }
+                }
+            } catch {
+            } finally {
+                $ErrorActionPreference = $prevEap
             }
         }
+    }
+    if ($cacheText) {
+        Write-BriefJson $cacheText
+        exit 0
     }
     Write-Output '{}'
 } catch {

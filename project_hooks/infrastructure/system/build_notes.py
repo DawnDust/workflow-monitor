@@ -31,8 +31,11 @@ def build_verification(root: Path) -> dict:
     task = active_task(root)
     accepted = []
     if task:
-        accepted = verify_receipts(root, task["task_id"], profile="auto",
-                                   changed_paths=["project_hooks/"])["accepted"]
+        accepted = verify_receipts(
+            root, task["task_id"], profile="auto",
+            changed_paths=["project_hooks/"],
+            config={"verification_commands": {"fast": {}, "full": {}}},
+        )["accepted"]
     by_suite = {item["suite"]: item for item in accepted}
     return {"suites": [{"suite": suite, "status": "passed" if suite in by_suite else "unverified",
                        "evidence": by_suite.get(suite)} for suite in ("fast", "full")],

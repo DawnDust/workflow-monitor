@@ -18,10 +18,8 @@ def assemble_finish_preflight(
     record: dict,
     task_events: Iterable[dict],
     *,
-    linked_stage_id: str | None,
     changed_paths: list[str],
     health_errors: list[str] | None = None,
-    stage_review_result: str | None = None,
     checkpoint_override: str | None = None,
     result: str = "completed",
 ) -> dict:
@@ -30,7 +28,7 @@ def assemble_finish_preflight(
     connection = repository(ensure_database(root / ".project_hooks" / "maintenance.sqlite3", root / "maintenance" / "events.jsonl"))
     try:
         resources = inspect_task_resources(root, record, events,
-            [decode_item(i) for i in connection.catalog_items()], connection.catalog_relations(),
+            [decode_item(i) for i in connection.catalog_items()],
             connection.catalog_folders(), changed_paths)
     finally:
         connection.close()
@@ -51,28 +49,12 @@ def assemble_finish_preflight(
         profile=record["declaration"].get("verification_profile", "auto"),
         changed_paths=changed_paths,
     )
-    stage_changed = any(
-        event["event_type"] in {"stage.started", "stage.updated", "stage.revised", "stage.state_changed"}
-        and event.get("payload", {}).get("stage_id") == linked_stage_id
-        for event in events
-    )
-    if stage_review_result is None and linked_stage_id:
-        reviews = [event for event in events if event["event_type"] == "review.recorded"
-                   and event["branch"] == record["git"]["branch"]
-                   and event["payload"].get("object") == "stage:" + linked_stage_id]
-        if reviews and reviews[-1]["payload"].get("result") in {"updated", "reviewed-no-change"}:
-            stage_review_result = reviews[-1]["payload"]["result"]
     facts = {
         "recovery_required": bool(record.get("pending_report") or record.get("pending_start")),
         "checkpoint_status": checkpoint_status,
         "verification": verification,
         "health_errors": health_errors or [],
-        "linked_stage_id": linked_stage_id,
-        "stage_changed": stage_changed,
-        "stage_review": stage_review_result,
-        "project_updated": any(
-            event["event_type"] == "project.profile_updated" for event in events
-        ),
+        "project_updated": False,
         "result": result,
         "resource_blockers": resources["blockers"],
         "pending_resources": resources["pending"],

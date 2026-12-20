@@ -22,7 +22,7 @@ from ..config_paths import (
 )
 from ..git.build_identity import build_identity
 from ..git import client as git_client
-from .resource_layout import PROGRAM_DIRECTORY, RESOURCE_DIRECTORIES, ensure_resource_directories
+from .resource_layout import PROGRAM_DIRECTORY
 from ...core.events import canonical_json, new_event
 from ..persistence.atomic_io import atomic_replace, safe_unlink
 from ..persistence.store import (
@@ -36,9 +36,33 @@ from ..persistence.database import integrity_check, latest_active_task_id
 from .runtime import write_pointer, cached_executable, legacy_runtime_root, replace_root_launcher
 
 
-TEMPLATE_VERSION = 26
+TEMPLATE_VERSION = 27
 INSTALLATION_PATH = PRIMARY_INSTALLATION_PATH
 CONFIG_PATH = PRIMARY_CONFIG_PATH
+LEAN_RESOURCE_DIRECTORIES = (
+    "resources/plans",
+    "resources/notes",
+    "resources/sparks",
+)
+DEFAULT_CATALOG_CONFIG = {
+    "ignore_dir_globs": ["*_assets", "assets", "__pycache__"],
+    "ignore_extensions": [".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".bmp", ".ico"],
+}
+
+
+def ensure_lean_resource_directories(root: Path) -> list[str]:
+    """Create the minimal preset resource layout without removing existing folders."""
+    created: list[str] = []
+    for relative in LEAN_RESOURCE_DIRECTORIES:
+        directory = root / relative
+        if not directory.is_dir():
+            directory.mkdir(parents=True, exist_ok=True)
+            created.append(relative)
+        placeholder = directory / ".gitkeep"
+        if not placeholder.exists():
+            placeholder.write_text("\n", encoding="utf-8")
+            created.append(f"{relative}/.gitkeep")
+    return created
 AGENTS_BEGIN = "<!-- project-maintenance-hooks:begin -->"
 AGENTS_END = "<!-- project-maintenance-hooks:end -->"
 GITIGNORE_BEGIN = "# project-maintenance-hooks:begin"
@@ -59,16 +83,15 @@ fi
 AGENTS_BLOCK = """<!-- project-maintenance-hooks:begin -->
 ## 项目维护生命周期
 
-- 写用主目录 `.\\workflow-monitor.exe`（工作区加 `--project <路径>`）；本文件即日常契约，已注入上下文不重跑 `context --view brief`。
-- 只读不 `start`/`end`；写前 `start --compact`（`main` 用 `stable`，探索 `research|experiment|sandbox --topic <slug>`，不明询问用户）。
-- 单批直用 `end --compact`（篇章无改默认 `reviewed-no-change`，探索自动提交）；多批按需 `report --verify fast --compact`，受阻 `end --result blocked --blocker ... --next ...`。
-- 资料放 `resources/`（`sparks/`、`plans/`、`tutorials/`）；程序放 `program/`，不登记为资料。首改资料或目录变动查 `catalog folder index`，移动保 `catalog ID`，失效 `catalog reconcile`，保持 `check` 通过。
+- 写用主目录 `.\\workflow-monitor.exe`（在 `.worktrees/<name>` 内自动识别，也可显式 `--project <路径>`）；本文件即日常契约，已注入上下文不重跑 `context --view brief`。
+- 只读不 `start`/`end`；写前 `start --compact`（`main` 用 `stable`，并行探索 `experiment --topic <slug>`，不明询问用户）。
+- 单批直用 `end --compact`（`pre-commit` 不再要求先 `report`，探索自动提交）；多批按需 `report --verify fast --compact`，受阻 `end --result blocked --blocker ... --next ...`。
+- 资料放 `resources/`（预设 `plans/`、`notes/`、`sparks/`），`*_assets` 与图片扩展名自动忽略；程序放 `program/`，不登记为资料。首改资料查 `catalog folder index`，移动保 `catalog ID`，失效 `catalog reconcile` / `catalog acknowledge-missing <id>`。
 - 禁改账本/SQLite/sidecar；崩溃 `task recover`。仅 `validated` 可 PR；push/合并/`task abandon`/`db rebuild`/升级须确认。
-- 理论物理任务按需阅读 `maintenance/PHYSICS_RESEARCH_ROADMAP.md`（不是强制阶段、验收项或门禁）；理解指南见 `RESEARCH_UNDERSTANDING_GUIDE.md`。
 
 ## 多工作树并行
 
-- 探索在 `.worktrees/`，每区一任务；续办 `start --workflow <ID>`，恢复 `task resume`，分歧 `conflict list/show`（历史加 `--full`）。
+- 并行探索在 `.worktrees/`，每区一任务；续办 `start --workflow <ID>`，恢复 `task resume`，收尾 `workflow close <ID> [--cleanup] [--confirmed] [--force]`（历史加 `--full`）。
 
 ## AI 代理简短调用
 
@@ -102,12 +125,11 @@ maintenance/events.jsonl text eol=lf merge=union
 
 MAINTENANCE_README = """# Workflow Monitor 项目维护索引
 
-动态事实只写入 `maintenance/events.jsonl`，SQLite、Context、Dashboard、交接和研究篇章视图均为可重建投影。
+动态事实只写入 `maintenance/events.jsonl`，SQLite、Context 与 Dashboard 均为可重建投影。
 
-- [CORE.md](CORE.md)：新会话、上下文丢失或规范变更时读取的生命周期、轨道、安全、测试和篇章契约。
-- [RESEARCH.md](RESEARCH.md)：研究篇章、探索、Catalog 与 Sparks。
-- [PHYSICS_RESEARCH_ROADMAP.md](PHYSICS_RESEARCH_ROADMAP.md)：理论物理研究路线参考；相关研究任务按需阅读，不作为门禁。
-- [RESEARCH_UNDERSTANDING_GUIDE.md](RESEARCH_UNDERSTANDING_GUIDE.md)：科研结果理解与证明阅读参考，按需使用，不作为门禁。
+- [CORE.md](CORE.md)：新会话、上下文丢失或规范变更时读取的生命周期、轨道、安全与测试契约。
+- [AUTOMATION.md](AUTOMATION.md)：单批/多批生命周期与验证配置。
+- [RESEARCH.md](RESEARCH.md)：并行探索、Catalog 精简预设与忽略规则。
 - [OPERATIONS.md](OPERATIONS.md)：安装、升级、恢复、诊断、交付与发布。
 
 `maintenance/events.jsonl` 只追加且不得改写历史行；`.project_hooks/maintenance.sqlite3` 和测试回执均为本地生成物。
@@ -117,36 +139,30 @@ MAINTENANCE_CORE = """# Workflow Monitor 核心契约
 
 日常契约以根目录 `AGENTS.md` 为唯一权威；本文件仅作人类速查与异常核对索引。
 
-- **生命周期与验证**：详见 [AUTOMATION.md](AUTOMATION.md)（单批 `start --compact → end --compact`，多批 `report --verify fast --compact`；关联篇章无改动默认 `reviewed-no-change`；`review_interval_days` 默认 `0`）。
-- **研究篇章与资料**：详见 [RESEARCH.md](RESEARCH.md)（`resources/` 与 `program/` 分离、`catalog folder index`、`catalog reconcile`）。
-- **安装、恢复与交付**：详见 [OPERATIONS.md](OPERATIONS.md)（`task recover`、本地 EXE 升级与用户确认门禁）。
+- **生命周期与验证**：详见 [AUTOMATION.md](AUTOMATION.md)（单批 `start --compact → end --compact`，`pre-commit` 不再要求先 `report`；`workflow.json` 可配置 `verification_commands` 与 `verification_inputs`）。
+- **探索与资料**：详见 [RESEARCH.md](RESEARCH.md)（`resources/` 预设 `plans/`、`notes/`、`sparks/` 与 `program/` 分离、`*_assets`/图片自动忽略、分层 `check`、`catalog acknowledge-missing`）。
+- **安装、恢复与交付**：详见 [OPERATIONS.md](OPERATIONS.md)（`task recover`、统一 `workflow close`、本地 EXE 升级与用户确认门禁）。
 - **不可变约束**：禁止改写 `maintenance/events.jsonl`、SQLite 或活动 sidecar；push、PR、合并、重建、升级与 `task abandon` 须用户明确确认。
 """
 
-MAINTENANCE_RESEARCH = """# 科研与研究篇章规范
+MAINTENANCE_RESEARCH = """# 探索与资料规范
 
-每个分支最多一个 active 研究篇章。探索任务可创建或修订关联篇章，其他分支版本只读展示；任务引用篇章和探索 ID，不复制目标状态。
+科研资料放在 `resources/` 的精简预设目录（`plans/`、`notes/`、`sparks/`）或已登记自定义文件夹。新建程序、实验代码、Notebook、依赖和运行输出统一放在仓库根目录 `program/`；不登记为资料，也不纳入资料页、catalog 或资料完整性检查，程序仍由 Git 跟踪。灵感和未成形问题放入 `sparks/`，行动方案放入 `plans/`，笔记与学习材料放入 `notes/`。
 
-篇章允许反复推进和关联多轮探索。进入 `paused` 时必须记录 `interruption`（暂时中断）或 `temporary-closure`（暂时收束）及说明；暂停后可插入另一篇章，待其不再 active 后恢复旧篇章。`completed` 与 `cancelled` 永久封存，不得重开。
+Catalog 采用文档级索引，默认自动忽略 `*_assets`、`assets`、`__pycache__` 及常见图片扩展名（可在 `.workflow-monitor/workflow.json` 的 `catalog.ignore_dir_globs` 与 `catalog.ignore_extensions` 自定义，设为空列表可关闭默认规则）。移动已登记资料时保留 catalog ID 并更新路径；操作前刷新 `catalog folder index`，分类不明确时先询问用户。`sparks/` 可自由保存 Markdown，登记到 `catalog` 是可选的；其他资料通过 `catalog` 登记。Markdown 公式使用 Markdown/LaTeX 语法。
 
-新证据改变当前判断时，使用 `stage update --revision ... --summary ... --evidence ...` 或 `report --stage-update` 追加判断修订，并引用至少一项证据。
+`check` 实行分层检查：历史既有缺失与未索引文档仅作非阻塞警告，硬错误仅限配置/账本/数据库损坏或资源越界。对于已知缺失的登记项，可使用 `catalog acknowledge-missing <id> [--reason ...] [--clear]` 确认（不再产生缺失告警）。
 
-探索启动使用 `--stage auto|new|none|篇章ID`；新篇章通过 `--new-stage` 同次创建，无需额外维护周期。已有活动篇章时必须明确暂停原因，不自动替换。维护默认不关联篇章。
-
-科研资料放在 `resources/` 的资料预设或已登记自定义文件夹。新建程序、实验代码、Notebook、依赖和运行输出统一放在仓库根目录 `program/`；不登记为资料，也不纳入资料页、catalog、资料完整性检查或资料审阅，程序仍由 Git 跟踪。灵感和未成形问题放入 `sparks`，形成下一步行动或研究方案后放入 `plans`，成型的来源解读和学习材料放入 `tutorials`。移动已登记资料时保留 catalog ID 并更新路径；操作前刷新 `catalog folder index`，分类不明确时先询问用户。Sparks 可自由保存 Markdown，登记到 `catalog` 是可选的；其他资料通过 `catalog` 登记。Markdown 公式使用 Markdown/LaTeX 语法。
-
-只有证据完整且状态为 `validated` 的探索可准备 Squash PR；合并等待用户明确确认。成功合入 `main` 后，使用 `exploration archive-validated <分支>` 记录归档。
-
-审阅按篇章、探索、资料分类，优先聚焦硬完整性问题、显式判断修订及未审阅变化；周期提醒默认关闭（`review_interval_days` 默认 `0`，按需设正整数开启），稳定参考不作周期提醒，示例只检查完整性；详见 AUTOMATION.md。
+只有证据完整且状态为 `validated` 的探索可准备 Squash PR；合并等待用户明确确认。探索结束或合入后，统一使用 `workflow close <id> [--cleanup] [--confirmed] [--force]` 归档并按需清理工作树。
 """
 
 MAINTENANCE_OPERATIONS = """# 安装、恢复与交付
 
 - 新 clone：在主目录放置唯一 EXE，运行 `.\\workflow-monitor.exe install`。
 - 升级：在无活动任务、干净且同步的 main 上运行 `.\\workflow-monitor.exe update --from-exe <路径>`。首次写入 Schema v6 后不可降级到仅支持 v1-v5 的版本。
-- 恢复：异常中断运行 `task recover`；明确放弃运行 `task abandon --reason <原因>`。
+- 恢复与收尾：异常中断运行 `task recover`；明确放弃运行 `task abandon --reason <原因>`；归档或清理探索工作树统一使用 `workflow close <id> [--cleanup] [--confirmed] [--force]`。
 - 诊断：使用 `diagnostics status/export`；诊断不自动上传。
-- 验证：完成一批相关代码修改后使用 `report --verify fast --compact`；结束时自动补齐同一软件输入指纹的回执（软件改动 `fast/full`，`release` 为 `fast/release`；纯文档和治理改动使用内置检查），持久化与完整性检查可按需运行 `db verify`。
+- 验证：按需在 `.workflow-monitor/workflow.json` 中配置 `verification_commands`（及可选 `verification_inputs` 变更指纹范围）；为空时干净跳过。多批改动可用 `report --verify fast --compact`，持久化与完整性检查可运行 `db verify`。
 - 交付：Dashboard 只读。提交、推送、PR、合并、正式 EXE 构建和发布分别等待用户确认。
 
 ## 本地测试 EXE 交付
@@ -178,6 +194,10 @@ def default_config() -> dict:
         "state_dir": ".project_hooks",
         "backend": "project_hooks",
         "verification_commands": {},
+        "catalog": {
+            "ignore_dir_globs": list(DEFAULT_CATALOG_CONFIG["ignore_dir_globs"]),
+            "ignore_extensions": list(DEFAULT_CATALOG_CONFIG["ignore_extensions"]),
+        },
         "review_interval_days": 0,
         "core_read_order": ["maintenance/CORE.md"],
         "context_command": ".\\workflow-monitor.exe context --view brief --format markdown",
@@ -189,7 +209,7 @@ def default_config() -> dict:
         },
         "branch_policy": {
             "default_branch": "main",
-            "exploration_types": ["research", "experiment", "sandbox"],
+            "exploration_types": ["experiment"],
             "archive_prefix": "archive",
             "success_integration": "squash_pr",
             "require_user_merge_confirmation": True,
@@ -200,13 +220,13 @@ def default_config() -> dict:
 
 MAINTENANCE_AUTOMATION = """# 自动填报与验证
 
-日常使用 `start --compact → end --compact`；长任务中途按需 `report --verify fast --compact`。三个入口均支持 `--input-json <文件或 ->`（`-` 从标准输入读取 JSON）。
+日常采用单次闭环 `start --compact → end --compact`（`pre-commit` 不再要求先执行 `report`）；长任务中途按需 `report --verify fast --compact`。三个入口均支持 `--input-json <文件或 ->`（`-` 从标准输入读取 JSON）。在 `.worktrees/<name>` 目录内运行命令时自动识别当前工作树（显式 `--project <路径>` 仍可覆盖）。
 
-`start` 必填 `--scope`（`--kind` 默认 `code`，`--acceptance` 可选），按需传 `--track` 与 `--topic`。探索 `stage` 默认 `auto`：有活动篇章则关联，无活动篇章可直接无篇章启动，新建用 `--stage new --new-stage '{...}'`。
+`start` 必填 `--scope`（`--kind` 默认 `code`，`--acceptance` 可选），按需传 `--track`（仅 `stable` 或 `experiment`）与 `--topic`。
 
-`end` 省略 `--result`/`--note`/`--attempt-state` 时默认 `completed` 与 `validated`（`hypothesis`/`evidence`/`conclusion` 均可选，仅沉淀理论结论时填写）。探索任务默认在干净归属路径上随 `pre-commit` 自动提交（`--git-commit never` 可禁用）。关联篇章且无修订时，`end` 自动将 `stage_review` 设为 `reviewed-no-change` 且不追加冗余 `review.recorded`；有篇章事件或显式 `--stage-review`/`--reviews` 时按需记录。
+`end` 省略 `--result`/`--note`/`--attempt-state` 时默认 `completed` 与 `validated`（`hypothesis`/`evidence`/`conclusion` 均可选）。探索任务默认在干净归属路径上随 `pre-commit` 自动提交（`--git-commit never` 可禁用）。
 
-`end` 自动补齐 `verification_commands` 定义的本地测试回执；`--check-only` 只读检查门禁。失败时在 stderr 输出单行 JSON 回执及日志路径；恢复用 `task recover`。查询 `status --all`、`workflow list/show`、`conflict list`、`version --compact` 默认输出精简视图，查全量历史加 `--full`。周期提醒默认关闭（`review_interval_days` 默认 `0`），按需通过 `review list/show` 处理硬完整性问题或显式修订。
+验证通过 `.workflow-monitor/workflow.json` 的 `verification_commands` 与可选 `verification_inputs` 配置；`verification_commands` 为空时干净跳过。`--check-only` 只读检查门禁；失败时在 stderr 输出单行 JSON 回执及日志路径；恢复用 `task recover`。查询 `status --all`、`workflow list/show`、`version --compact` 默认输出精简视图，查全量历史加 `--full`。
 """
 
 
@@ -253,6 +273,62 @@ function Find-Root([object]$payload) {
     }
     return $null
 }
+function Resolve-GitDir([string]$root) {
+    $dotGit = Join-Path $root '.git'
+    if (Test-Path -LiteralPath $dotGit -PathType Container) {
+        return $dotGit
+    }
+    if (Test-Path -LiteralPath $dotGit -PathType Leaf) {
+        $reader = $null
+        try {
+            $reader = New-Object System.IO.StreamReader ($dotGit, [System.Text.Encoding]::UTF8)
+            $firstLine = $reader.ReadLine()
+            if ($firstLine -match '^\s*gitdir:\s*(.+?)\s*$') {
+                $raw = $Matches[1].Trim()
+                if ([System.IO.Path]::IsPathRooted($raw)) {
+                    return [System.IO.Path]::GetFullPath($raw)
+                }
+                return [System.IO.Path]::GetFullPath((Join-Path $root $raw))
+            }
+        } catch {
+            return $null
+        } finally {
+            if ($null -ne $reader) { $reader.Dispose() }
+        }
+    }
+    return $null
+}
+function Test-CacheFresh([string]$root, [string]$cachePath) {
+    if (-not (Test-Path -LiteralPath $cachePath -PathType Leaf)) { return $false }
+    try {
+        $cacheTime = [System.IO.File]::GetLastWriteTimeUtc($cachePath)
+    } catch {
+        return $false
+    }
+    $sources = New-Object System.Collections.Generic.List[string]
+    $sources.Add((Join-Path $root '.project_hooks\active-task.json'))
+    $sources.Add((Join-Path $root 'maintenance\events.jsonl'))
+    $gitDir = Resolve-GitDir $root
+    if ($gitDir) {
+        $sources.Add((Join-Path $gitDir 'HEAD'))
+    }
+    foreach ($src in $sources) {
+        if (Test-Path -LiteralPath $src -PathType Leaf) {
+            try {
+                if ([System.IO.File]::GetLastWriteTimeUtc($src) -gt $cacheTime) {
+                    return $false
+                }
+            } catch {
+                return $false
+            }
+        }
+    }
+    return $true
+}
+function Write-BriefJson([string]$text) {
+    $out = @{ injectSteps = @(@{ systemMessage = @{ systemMessage = $text } }) } | ConvertTo-Json -Depth 5 -Compress
+    Write-Output $out
+}
 try {
     $rawInput = [Console]::In.ReadToEnd()
     if ([string]::IsNullOrWhiteSpace($rawInput)) { Write-Output '{}'; exit 0 }
@@ -260,23 +336,40 @@ try {
     $root = Find-Root $payload
     if ($null -eq $root) { Write-Output '{}'; exit 0 }
     $cache = Join-Path $root '.project_hooks\session-brief.md'
+    $cacheText = $null
     if (Test-Path -LiteralPath $cache -PathType Leaf) {
-        $text = [System.IO.File]::ReadAllText($cache, [System.Text.Encoding]::UTF8).Trim()
-        if ($text) {
-            $out = @{ injectSteps = @(@{ systemMessage = @{ systemMessage = $text } }) } | ConvertTo-Json -Depth 5 -Compress
-            Write-Output $out
-            exit 0
-        }
+        try {
+            $loaded = [System.IO.File]::ReadAllText($cache, [System.Text.Encoding]::UTF8).Trim()
+            if ($loaded) { $cacheText = $loaded }
+        } catch {}
+    }
+    if ($cacheText -and (Test-CacheFresh $root $cache)) {
+        Write-BriefJson $cacheText
+        exit 0
     }
     foreach ($rel in @('workflow-monitor.exe', '..\..\workflow-monitor.exe')) {
         $exe = [System.IO.Path]::GetFullPath((Join-Path $root $rel))
         if (Test-Path -LiteralPath $exe -PathType Leaf) {
-            $res = $rawInput | & $exe --project $root agent-hook 2>$null
-            if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($res)) {
-                Write-Output $res.Trim()
-                exit 0
+            $prevEap = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = 'Continue'
+                $res = $rawInput | & $exe --project $root agent-hook 2>$null
+                if ($LASTEXITCODE -eq 0 -and $null -ne $res) {
+                    $resText = if ($res -is [array]) { ($res -join "`n").Trim() } else { ([string]$res).Trim() }
+                    if ($resText) {
+                        Write-Output $resText
+                        exit 0
+                    }
+                }
+            } catch {
+            } finally {
+                $ErrorActionPreference = $prevEap
             }
         }
+    }
+    if ($cacheText) {
+        Write-BriefJson $cacheText
+        exit 0
     }
     Write-Output '{}'
 } catch {
@@ -431,7 +524,8 @@ try {
             Write-Output $ask
             exit 0
         }
-        $wfRe = '^\s*(?:[''"]?(?:\.[\\/])?(?:[^\s''"]*[\\/])?workflow-monitor(?:\.exe)?[''"]?)\b'
+        $wfRe = '^\s*(?:[''"]?(?:\.[\\/])?(?:[^\s''"]*[\\/])?workflow-monitor(?:\.exe)?[''"]?)(?=$|\s)'
+        $wmRiskSubRe = '^\s*(?:[''"]?(?:\.[\\/])?(?:[^\s''"]*[\\/])?workflow-monitor(?:\.exe)?[''"]?)(?:\s+--project(?:=|\s+)(?:''[^'']*''|"[^"]*"|\S+))?\s+(?:update|install|uninstall)(?=$|\s)'
         $targetRe = '(?:maintenance[\\/]events\.jsonl|\.project_hooks[\\/]active-task(?:\.json)?|\.project_hooks[\\/]maintenance\.sqlite3(?:-wal|-shm)?|\.git[\\/]workflow-monitor[\\/]registry\.sqlite3(?:-wal|-shm)?)'
         $opRe = '(?:\b(?:rm|rmdir|del|erase|remove-item|ri|clear-content|set-content|out-file|truncate)\b|(?<!\.)\bsqlite3(?:\.exe)?\b)'
         $redirRe = '(?:^|[\s''"])(?:\d?>>?)\s*[''"]?[^\s;&|]*?' + $targetRe
@@ -448,6 +542,10 @@ try {
         }
         if ($command -match $highRiskRe) {
             Write-Output '{"decision":"force_ask","reason":"\u8be5\u547d\u4ee4\u6d89\u53ca\u5916\u90e8\u4ea4\u4ed8\u6216\u9ad8\u98ce\u9669\u7ef4\u62a4\u64cd\u4f5c\uff0c\u6309 Workflow Monitor \u89c4\u8303\u5fc5\u987b\u83b7\u5f97\u7528\u6237\u660e\u786e\u786e\u8ba4\u3002"}'
+            exit 0
+        }
+        if (($command -match $wfRe) -and ($command -notmatch '(?:&&|\|\||[;&|\r\n`<>]|\$\()') -and ($command -notmatch $opRe) -and ($command -notmatch $targetRe) -and ($command -notmatch $wmRiskSubRe)) {
+            Write-Output '{"decision":"allow"}'
             exit 0
         }
         Write-Output $ask
@@ -512,11 +610,12 @@ description: >-
 # Workflow Monitor 命令速查
 
 - 上下文（仅在 `SessionStart` 未注入时）：`.\\workflow-monitor.exe context --view brief --format markdown`
-- 写前启动（工作区加 `--project <路径>`）：
+- 写前启动（在 `.worktrees/<name>` 内自动识别，也可显式 `--project <路径>`）：
   - `main`：`start --track stable --scope "..." --compact`
   - 探索：`start --track experiment --topic <slug> --scope "..." --compact`
-- 进展与收尾：中途 `report --verify fast --compact`；完成 `end --compact`（关联篇章无改动默认 `reviewed-no-change`）；受阻 `end --result blocked --blocker "..." --next "..."`。
-- 排障与看板：`context --view verification`、`task recover`、`Start-Process .\\workflow-monitor.exe`。
+- 进展与收尾：单批直用 `end --compact`（`pre-commit` 不再要求先 `report`）；多批按需 `report --verify fast --compact`；受阻 `end --result blocked --blocker "..." --next "..."`。
+- 验证配置：在 `workflow.json` 配置 `verification_commands` 与可选 `verification_inputs`（为空时干净跳过）。
+- 排障与看板：`context --view verification`、`task recover`、`Start-Process .\\workflow-monitor.exe`（4 页：`Overview`、`Workspaces`、`Resources`、`Settings`）。
 """
 
 SKILL_CATALOG = """---
@@ -529,38 +628,33 @@ description: >-
 # 科研资料命令速查
 
 - 查目录用途：`.\\workflow-monitor.exe catalog folder index`；新增目录先 `catalog folder add --path ... --name ... --purpose ...`。
-- 归属：`resources/{sparks,plans,tutorials,translations}/` 放资料（`sparks/` 可选登记）；代码与运行输出放 `program/`，不登记。
-- 移动/修复：移动保留原 `catalog ID` 并 `catalog update <id> --path ...`；失效先 `catalog reconcile`，唯一哈希匹配再加 `--apply`。
+- 归属与忽略：`resources/{plans,notes,sparks}/` 放资料（`sparks/` 可选登记）；代码与运行输出放 `program/`，不登记。默认自动忽略 `*_assets` 与常见图片扩展名（可在 `workflow.json` 的 `catalog.ignore_dir_globs` / `catalog.ignore_extensions` 配置）。
+- 移动/修复：移动保留原 `catalog ID` 并 `catalog update <id> --path ...`；失效先 `catalog reconcile`（唯一哈希匹配再加 `--apply`）；已知缺失使用 `catalog acknowledge-missing <id> [--reason ...] [--clear]`。
+- 分层检查：`check` 将历史既有缺失与未索引文档视为非阻塞警告，仅硬错误阻断提交。
 """
 
 SKILL_WORKTREE = """---
 name: multi-worktree-review
 description: >-
-  Use when resuming linked worktrees, checking parallel task status or research
-  conflicts, or inspecting full history on demand.
+  Use when resuming linked worktrees, checking parallel task status, closing
+  completed workflows, or inspecting full history on demand.
 ---
 
 # 多工作树命令速查
 
-- 并行状态：`status --all` / `workflow list` / `workflow show <id>`（全量历史加 `--full`）。
+- 并行状态：`status --all` / `workflow list` / `workflow show <id>`（全量历史加 `--full`）；在 `.worktrees/<name>` 内自动识别当前工作树。
 - 续办与挂起：`start --workflow <id> --scope "..." --compact`、`task pause` / `task resume`。
-- 分歧核对：`conflict list`、`conflict show <id>`；内容取舍与合并须用户确认。
+- 统一收尾：`workflow close <id> [--cleanup] [--confirmed] [--force]`（先预览清理，确认后加 `--confirmed`）。外部未纳管工作树也会在 `Workspaces` 与 `workflow list` 中显示。
 """
 
 
 def template_files() -> dict[str, str]:
-    template_root = Path(__file__).resolve().parents[3]
-    roadmap_source = template_root / "maintenance" / "PHYSICS_RESEARCH_ROADMAP.md"
-    physics_roadmap = roadmap_source.read_text(encoding="utf-8")
-    understanding_guide = (template_root / "maintenance" / "RESEARCH_UNDERSTANDING_GUIDE.md").read_text(encoding="utf-8")
     files = {
         ".githooks/pre-commit": HOOK_TEMPLATE,
         "maintenance/README.md": MAINTENANCE_README,
         "maintenance/CORE.md": MAINTENANCE_CORE,
         "maintenance/AUTOMATION.md": MAINTENANCE_AUTOMATION,
         "maintenance/RESEARCH.md": MAINTENANCE_RESEARCH,
-        "maintenance/PHYSICS_RESEARCH_ROADMAP.md": physics_roadmap,
-        "maintenance/RESEARCH_UNDERSTANDING_GUIDE.md": understanding_guide,
         "maintenance/OPERATIONS.md": MAINTENANCE_OPERATIONS,
         ".agents/plugins/workflow-monitor/plugin.json": PLUGIN_JSON,
         ".agents/plugins/workflow-monitor/hooks.json": PLUGIN_HOOKS_JSON,
@@ -570,7 +664,7 @@ def template_files() -> dict[str, str]:
         ".agents/plugins/workflow-monitor/skills/research-catalog/SKILL.md": SKILL_CATALOG,
         ".agents/plugins/workflow-monitor/skills/multi-worktree-review/SKILL.md": SKILL_WORKTREE,
     }
-    files.update({f"{item.relative_path}/.gitkeep": "\n" for item in RESOURCE_DIRECTORIES if item.required})
+    files.update({f"{relative}/.gitkeep": "\n" for relative in LEAN_RESOURCE_DIRECTORIES})
     files[f"{PROGRAM_DIRECTORY}/.gitkeep"] = "\n"
     return files
 
@@ -648,7 +742,7 @@ def initialize_project(root: Path, application_version: str, *, unified=True) ->
         path = root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8", newline="\n")
-    ensure_resource_directories(root)
+    ensure_lean_resource_directories(root)
     agents = root / "AGENTS.md"
     agents_text = agents.read_text(encoding="utf-8") if agents.is_file() else "# Agent 操作规范\n"
     agents.write_text(
@@ -776,6 +870,7 @@ def migrate_config(root: Path) -> None:
     current["maintenance_store"]["schema_version"] = SCHEMA_VERSION
     current.setdefault("branch_policy", defaults["branch_policy"])
     current.setdefault("git_auto_commit", defaults["git_auto_commit"])
+    current.setdefault("catalog", defaults["catalog"])
     write_json(path, current)
 
 
@@ -791,8 +886,6 @@ def validate_project(root: Path) -> None:
         Path("maintenance/README.md"),
         Path("maintenance/CORE.md"),
         Path("maintenance/RESEARCH.md"),
-        Path("maintenance/PHYSICS_RESEARCH_ROADMAP.md"),
-        Path("maintenance/RESEARCH_UNDERSTANDING_GUIDE.md"),
         Path("maintenance/OPERATIONS.md"),
         Path("maintenance/events.jsonl"),
         Path(".agents/plugins/workflow-monitor/plugin.json"),
@@ -800,9 +893,6 @@ def validate_project(root: Path) -> None:
     ):
         if not (root / relative).is_file():
             raise ProjectManagerError(f"升级后缺少文件: {relative.as_posix()}")
-    for item in RESOURCE_DIRECTORIES:
-        if item.required and not (root / item.relative_path).is_dir():
-            raise ProjectManagerError(f"升级后缺少资源目录: {item.relative_path}")
     if not (root / PROGRAM_DIRECTORY).is_dir():
         raise ProjectManagerError(f"升级后缺少程序目录: {PROGRAM_DIRECTORY}")
     load_events(root / "maintenance/events.jsonl")
@@ -829,35 +919,6 @@ def _preserving_append(journal: Path, event: dict) -> None:
         atomic_replace(name, journal)
     finally:
         safe_unlink(name, ignore_errors=True)
-
-
-def profile_authority_migration(events: list[dict], timezone: str) -> dict | None:
-    profiles = [
-        event for event in events
-        if event["event_type"] == "project.profile_updated" and event["branch"] == "main"
-    ]
-    latest_profile = profiles[-1] if profiles else None
-    if latest_profile and "main_goal_version" in latest_profile["payload"]:
-        return None
-    legacy_states = [
-        event for event in events
-        if event["event_type"] in {"project_state.updated", "legacy.project_state_imported"}
-        and event["branch"] == "main" and event["payload"].get("main_goal_version")
-    ]
-    if not legacy_states:
-        return None
-    legacy = legacy_states[-1]
-    profile = latest_profile["payload"] if latest_profile else {}
-    return new_event(
-        "project.profile_updated", branch="main", task_id=None,
-        payload={
-            "description": profile.get("description", ""),
-            "big_goal": profile.get("big_goal", legacy["payload"].get("goal", "")),
-            "main_goal_version": legacy["payload"]["main_goal_version"],
-            "migration_source_event_id": legacy["event_id"],
-        },
-        timezone=timezone,
-    )
 
 
 def apply_project_update(
@@ -946,15 +1007,9 @@ def apply_project_update(
         for key in conflicts:
             installation["managed_files"][key]["customized"] = True
         write_json(install_path, installation)
-        ensure_resource_directories(root)
+        ensure_lean_resource_directories(root)
         journal = root / "maintenance/events.jsonl"
         timezone = read_project_config(root).get("timezone", "Asia/Shanghai")
-        existing_events = load_events(journal)
-        profile_migration = profile_authority_migration(existing_events, timezone)
-        if profile_migration:
-            _preserving_append(journal, profile_migration)
-            changed.append("maintenance/events.jsonl:project-profile-authority-v4")
-            existing_events.append(profile_migration)
         event = new_event(
             "workflow.upgraded",
             branch="main",

@@ -4,10 +4,11 @@ The Dashboard is an observation and navigation surface. Lifecycle writes are per
 
 ## Main views
 
-- **Overview:** issues and pending decisions, resource/workspace/health metrics, current Research Chapter with on-demand roadmap and understanding guide links, project direction, judgment, breakpoint, and next steps.
-- **Workspaces:** live workflow cycles, task status, uncommitted changes, branch details, and conflict sources across all open or archived worktrees.
-- **Resources:** navigates the standard and custom resource directories and lazily loads registered entries.
-- **History & Search:** filters registered resources, Research Chapters, and historical task receipts by workspace or branch without translating content.
+The Dashboard uses four focused pages:
+
+- **Overview:** issues and pending warnings, **catalog registration health** (registered count, unindexed documents, missing files, and acknowledged missing count), workspace metrics, current goal, judgment, breakpoint, and next steps.
+- **Workspaces:** live workflow cycles, task status, uncommitted changes, branch history, stale worktree alerts, and unmanaged external Git worktrees.
+- **Resources:** navigates the lean preset (`plans/`, `notes/`, `sparks/`) and custom resource directories, showing document-level registration status while auto-ignoring `*_assets` and image extensions.
 - **Settings:** language, status explanations, advanced delivery or diagnostic views, and product information.
 
 ## Settings
@@ -22,13 +23,7 @@ The theme and refresh controls remain in the top bar. They are not part of Setti
 
 ## Resources and Sparks
 
-Resources live under the standard `resources/` directories and can be registered in the catalog. `resources/sparks/` is a low-constraint Markdown idea pool: unregistered Sparks are valid, while optionally registered Sparks appear in resources and cross-record search.
-
-## Research attention
-
-The Overview shows at most three deterministic research-attention signals derived from existing structured facts, such as missing registered resources, explicit contradictory evidence, a blocked chapter, or an active exploration without continuity steps. The same sourced signals enter the AI Context and link only to existing read-only pages. They are not scientific conclusions and never trigger automatic repairs. Unregistered Sparks remain free-form and are not historically tracked.
-
-When `maintenance/PHYSICS_RESEARCH_ROADMAP.md` is present, the Overview offers a “Theoretical Physics Research Roadmap” link that opens it with the system's default Markdown application. The roadmap is guidance, not a required sequence or completion gate; AI reads it only for relevant theoretical-physics research tasks.
+Research materials live under the lean preset directories `resources/plans/`, `resources/notes/`, and `resources/sparks/` (plus any registered custom folders). `resources/sparks/` is a low-constraint Markdown idea pool: unregistered Sparks are valid, while optionally registered Sparks appear in the catalog. Program code, dependencies, notebooks, and runtime outputs belong in the root `program/` folder and are never registered as resources.
 
 ## Diagnostics
 
@@ -36,18 +31,14 @@ Internal failures can create local, rotating, redacted diagnostic records. Expor
 
 ## Resource paths and folders
 
-Resources is a lightweight folder guide and registration list. The left tree shows names, nonzero counts and exceptions. The right side shows the current folder purpose, location and open action, followed only by immediate subfolders and files. Unregistered and missing materials have badges; normal registration needs no repeated status. Details open on demand. Empty folders remain visible, bundle contents need no separate registration, and global search still finds registered materials across folders. Refresh preserves expansion, selection and keyboard focus. The folder panel can collapse in narrow windows. Register custom folders with `catalog folder add --path <directory> --name <name> --purpose <purpose>`; update/list/archive/restore remain compatible.
+Resources provides a lightweight folder index and document-level registration list. The left tree shows names, nonzero counts, and warnings; the right pane shows the current folder purpose, location, and open action, followed by immediate subfolders and files. Unregistered and missing documents carry badges, and refresh preserves expansion, selection, and keyboard focus. Register custom folders with `catalog folder add --path <directory> --name <name> --purpose <purpose>`.
 
-Before every resource create, edit, import, move, rename or delete, the AI rereads the read-only `catalog folder index` (`catalog.folder.index` structured action; `--format json` for JSON). It lists presets, registered, unregistered and missing folders with purposes, hierarchy and counts. Create and register new folders with a name and purpose, then refresh the guide; ask when placement is unclear. Registration guides file management without replacing the filesystem. Import outputs intended for resource management with `catalog ingest <source> --kind output --folder <resources destination>`. Put program code, dependencies and runtime output under the root `program/` folder; do not register them as resources.
+By default, catalog scanning and `check` automatically ignore `*_assets`, `assets`, `__pycache__`, and common image extensions (`.png`, `.jpg`, `.jpeg`, `.gif`, `.svg`, `.webp`, `.bmp`, `.ico`). Customize or disable these rules via `catalog.ignore_dir_globs` and `catalog.ignore_extensions` in `.workflow-monitor/workflow.json` (an empty list disables the default rule).
 
-New presets are `resources/tutorials/` for literature tutorials, `resources/translations/` for translations and `resources/plans/` for next steps from Sparks. The shared `resources/outputs/` directory is optional and is no longer created by default. Existing entries remain. Put program output under the root `program/` folder. Directory kinds provide defaults; move repairs preserve original material kinds.
+Before creating, editing, importing, moving, renaming, or deleting resources, the AI rereads `catalog folder index` (`--format json` for JSON). Import outputs intended for resource management with `catalog ingest <source> --kind output --folder <resources destination>`.
 
-When a registered path is missing, first run `catalog reconcile` for a read-only project search. `catalog reconcile --apply` repairs uniquely identified SHA-256 matches while preserving IDs, metadata and relationships. Scan performs reconciliation before creating entries and reserves unresolved candidates. Names and sizes only suggest candidates. Missing historical hashes, multiple identical copies and unknown destinations require user input. An explicitly confirmed location uses `catalog reconcile --apply --item-id <ID> --path <path>`. Locations outside resources must first be moved back. Files are never automatically moved, deleted or archived.
+When a registered path is missing, first run `catalog reconcile` for a read-only project search. `catalog reconcile --apply` repairs uniquely identified SHA-256 matches while preserving catalog IDs and metadata. When a missing entry is intentionally known and should no longer warn, run `catalog acknowledge-missing <id> [--reason ...]`; pass `--clear` to remove the acknowledgment.
 
-Start records existing resource issues. Repeatable `--depends-on catalog:<ID>` or `--depends-on path:<relative-path>` options on start/report/end declare direct dependencies; `--deliverable` uses the same reference format. Structured input supports these fields. Unrelated, unchanged historical resource issues remain pending in the completion receipt; new issues, missing deliverables and missing direct dependencies still block completed. Global check continues to report all issues, and journal/database integrity gates remain mandatory.
+`check` is layered: pre-existing missing files and unindexed documents are reported as non-blocking warnings, while hard errors are reserved for corrupt configuration, ledger/SQLite issues, or resource paths escaping the repository.
 
-For a genuinely blocked task, use `end --result blocked --note <summary> --blocker <reason> --evidence <evidence> --next <recovery-condition>`. Unfinished verification is recorded accurately. Command failure retains the active task; task abandon requires explicit abandonment. Repairs append workflow events without rewriting historical abandoned outcomes or existing journal lines.
-
-## Understanding guide and historical search
-
-Overview offers an optional understanding guide without scores or gates. Search hides archived records by default and displays archive status separately from Git merge status. Type, archive status, merge status and submitted keywords are combined. Clear restores the defaults of Not archived and All merge statuses; refresh preserves input and filters. About shows bundled test notes and explicitly reports when an older build has none.
+For a genuinely blocked task, use `end --result blocked --note <summary> --blocker <reason> --evidence <evidence> --next <recovery-condition>`. Unfinished verification is recorded accurately. Command failure retains the active task; `task abandon` requires explicit confirmation. Repairs append workflow events without rewriting existing journal lines.

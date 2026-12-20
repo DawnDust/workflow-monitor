@@ -34,31 +34,19 @@ def decode_item(row: dict) -> dict:
     return item
 
 
-def context_payload(items: list[dict], relations: list[dict]) -> dict:
-    selected = {item["item_id"] for item in items}
-    related = [
-        relation for relation in relations
-        if relation["source_id"] in selected or relation["target_id"] in selected
-    ]
-    return {"items": items, "relations": related}
+def is_missing_acknowledged(item: dict) -> bool:
+    """Return True when a catalog item's missing file has been explicitly acknowledged."""
+    return bool((item.get("metadata") or {}).get("missing_acknowledged"))
 
 
-def render_context_markdown(items: list[dict], relations: list[dict]) -> str:
+def context_payload(items: list[dict]) -> dict:
+    return {"items": items}
+
+
+def render_context_markdown(items: list[dict]) -> str:
     lines = ["# 科研资料上下文", ""]
     if not items:
         return "# 科研资料上下文\n\n没有匹配的资料。\n"
-    relation_map: dict[str, list[str]] = {item["item_id"]: [] for item in items}
-    titles = {item["item_id"]: item.get("title") or item["item_id"] for item in items}
-    for relation in relations:
-        source_id, target_id = relation["source_id"], relation["target_id"]
-        if source_id in relation_map:
-            relation_map[source_id].append(
-                f"- {relation['relation_type']} → {titles.get(target_id, target_id)} (`{target_id}`)"
-            )
-        if target_id in relation_map:
-            relation_map[target_id].append(
-                f"- {titles.get(source_id, source_id)} (`{source_id}`) → {relation['relation_type']}"
-            )
     for item in items:
         lines.extend([
             f"## {item.get('title') or item['item_id']}", "",
@@ -76,7 +64,5 @@ def render_context_markdown(items: list[dict], relations: list[dict]) -> str:
         if item.get("metadata"):
             lines.extend(["", "### 扩展信息", ""])
             lines.extend(f"- {key}：{value}" for key, value in item["metadata"].items())
-        if relation_map[item["item_id"]]:
-            lines.extend(["", "### 关联", "", *relation_map[item["item_id"]]])
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"

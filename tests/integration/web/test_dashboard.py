@@ -20,11 +20,7 @@ from project_hooks.ui.web.bridge import (
     WebDashboardBridge,
     asset_root,
 )
-from project_hooks.ui.web.glossary import STATUS_GLOSSARY
-from project_hooks.ui.web.projections import (
-    research_stages,
-    web_snapshot,
-)
+from project_hooks.ui.web.projections import web_snapshot
 
 
 def sample_snapshot() -> dict:
@@ -107,163 +103,57 @@ class FakeProvider:
 
 
 class WebProjectionTests(unittest.TestCase):
-    def test_research_stages_sort_current_and_summary_fallback(self) -> None:
-        projection = research_stages(sample_snapshot())
-        self.assertEqual([row["sequence"] for row in projection["items"]], [2, 1])
-        self.assertEqual(projection["current"]["stage_id"], "stage-2")
-        self.assertEqual(projection["items"][0]["work_summary"], "Implement cards")
-        self.assertEqual(projection["items"][1]["work_summary"], "Foundation completed")
-
     def test_dashboard_assets_include_read_only_research_attention_card(self) -> None:
         script = (Path(__file__).parents[3] / "project_hooks" / "ui" / "web" / "assets" / "app.js").read_text(encoding="utf-8")
         styles = (Path(__file__).parents[3] / "project_hooks" / "ui" / "web" / "assets" / "dashboard-components.css").read_text(encoding="utf-8")
-        self.assertIn('function attentionStatus(c)', script)
-        self.assertIn('class="attention-status ${count ? "needs-attention" : "clear"}"', script)
-        self.assertIn('l("需关注", "Needs attention")', script)
-        self.assertIn('l("无需关注", "Clear")', script)
-        self.assertIn('这不表示研究已完成，也不排除未知风险', script)
-        self.assertIn('.attention-status.needs-attention>summary b', styles)
-        self.assertIn('function attentionCard(c)', script)
-        self.assertIn('data-attention-target', script)
-        self.assertIn('研究注意事项', script)
-        self.assertIn('Research attention', script)
-        self.assertIn('MAX 3 · READ ONLY', script)
-        self.assertIn('function overviewSignalsCard(s)', script)
-        self.assertIn('signalOpen: new Set()', script)
-        self.assertIn('data-signal-key="hard_issues"', script)
-        self.assertIn('data-signal-key="pending_decisions"', script)
-        self.assertIn('details[data-signal-key]', script)
-        self.assertIn('details.signal-strip > summary', styles)
-        self.assertIn('.signal-toggle-hint', styles)
-        self.assertIn('硬异常：无问题（文件完整性 · 目录登记 · 工作区冲突 · 任务状态）', script)
-        self.assertIn('待拍板：无待决策项（待合入探索 · 显式判断修订）', script)
+        self.assertIn("function catalogHealthCard(s)", script)
+        self.assertIn("function activeTaskAndWorkspacesCard(s)", script)
+        self.assertIn("function recentTasksCard(s)", script)
+        self.assertIn("function renderDbRebuildBanner(s)", script)
+        self.assertIn("全部资料已登记", script)
+        self.assertIn("unregistered_commands", script)
+        self.assertIn("missing_commands", script)
+        self.assertIn("ack_command", script)
+        self.assertIn("reconcile_command", script)
+        self.assertIn('data-open-folder="resources"', script)
+        self.assertIn("catalog-health-card", styles)
+        self.assertNotIn("function attentionStatus(", script)
+        self.assertNotIn("function attentionCard(", script)
+        self.assertNotIn("function overviewSignalsCard(", script)
+        self.assertNotIn("function overviewChapters(", script)
+        self.assertNotIn("project_profile", script)
+        self.assertNotIn("stageOpen", script)
 
     def test_dashboard_assets_show_optional_physics_roadmap_entry(self) -> None:
         script = (Path(__file__).parents[3] / "project_hooks" / "ui" / "web" / "assets" / "app.js").read_text(encoding="utf-8")
-        self.assertIn('function guidesSettings()', script)
-        self.assertIn('state.runtime.physics_roadmap_available', script)
-        self.assertIn('state.runtime.research_understanding_guide_available', script)
-        self.assertIn('id="open-physics-research-roadmap"', script)
-        self.assertIn('id="open-understanding-guide"', script)
-        self.assertIn('invoke("open_physics_research_roadmap")', script)
-        self.assertIn('invoke("open_research_understanding_guide")', script)
-        self.assertIn("不构成必经阶段或完成门禁", script)
-
-    def test_research_stages_preserve_revision_and_pause_projection(self) -> None:
-        source = sample_snapshot()
-        source["context"]["stages"][0]["revisions"] = [{
-            "revision": "Evidence overturned the old model", "summary": "New model",
-            "evidence": ["experiment-2"], "occurred_at": "2026-02-02 00:00:00",
-        }]
-        source["context"]["stages"][0]["pause"] = {
-            "kind": "temporary-closure", "note": "Sufficient for now",
-            "occurred_at": "2026-02-03 00:00:00",
-        }
-        source["context"]["stages"][0]["status"] = "paused"
-        projected = research_stages(source)["items"]
-        chapter = next(item for item in projected if item["stage_id"] == "stage-1")
-        self.assertEqual(chapter["revisions"][0]["summary"], "New model")
-        self.assertEqual(chapter["pause"]["kind"], "temporary-closure")
-
-    def test_research_stages_assign_materials_by_task_then_created_time(self) -> None:
-        projection = research_stages(sample_snapshot())
-        by_id = {row["stage_id"]: row for row in projection["items"]}
-        self.assertEqual([item["item_id"] for item in by_id["stage-2"]["materials"]], ["t1"])
-        self.assertEqual([item["item_id"] for item in by_id["stage-1"]["materials"]], ["p1", "s1"])
-        self.assertEqual(projection["unassigned_materials"], [])
-
-    def test_research_stages_assign_attempts_explicitly_then_by_time(self) -> None:
-        source = sample_snapshot()
-        source["attempts"] += [
-            {"attempt_id":"historic", "goal":"Historic", "state":"negative", "track":None,
-             "branch":"research/historic", "stage_id":None, "created_at":"2026-01-10 00:00:00",
-             "conclusion":"No effect", "progress":""},
-            {"attempt_id":"orphan", "goal":"Orphan", "state":"paused", "track":"sandbox",
-             "branch":"sandbox/orphan", "stage_id":None, "created_at":None,
-             "conclusion":"", "progress":"Waiting"},
-        ]
-        projection = research_stages(source)
-        by_id = {row["stage_id"]: row for row in projection["items"]}
-        self.assertEqual(by_id["stage-2"]["explorations"][0]["conclusion"], "Bridge contract works")
-        self.assertEqual(by_id["stage-1"]["explorations"][0]["attempt_id"], "historic")
-        self.assertEqual(by_id["stage-1"]["explorations"][0]["track"], "research")
-        self.assertEqual(projection["unassigned_explorations"][0]["attempt_id"], "orphan")
-
-    def test_research_stages_assign_gap_to_following_stage(self) -> None:
-        source = sample_snapshot()
-        source["context"]["stages"][1].update({
-            "status": "completed", "finished_at": "2026-02-10 00:00:00",
-        })
-        source["context"]["stages"].append({
-            "stage_id": "stage-3", "sequence": 3, "title": "Maintain", "status": "active",
-            "goal": "Maintain", "summary": "", "current_step": "Refine",
-            "started_at": "2026-03-01 00:00:00", "finished_at": None,
-        })
-        source["attempts"] = [{
-            "attempt_id": "gap", "goal": "Gap work", "state": "validated", "track": None,
-            "branch": "experiment/gap", "stage_id": None, "created_at": "2026-02-20 00:00:00",
-            "conclusion": "done", "progress": "",
-        }]
-        projection = research_stages(source)
-        stage3 = next(stage for stage in projection["items"] if stage["stage_id"] == "stage-3")
-        self.assertEqual(stage3["explorations"][0]["attempt_id"], "gap")
-
-    def test_research_stages_choose_highest_sequence_for_overlapping_intervals(self) -> None:
-        source = sample_snapshot()
-        source["context"]["stages"][0]["finished_at"] = None
-        source["catalog_items"][1]["created_at"] = "2026-02-03 00:00:00"
-        projection = research_stages(source)
-        by_id = {row["stage_id"]: row for row in projection["items"]}
-        self.assertEqual([item["item_id"] for item in by_id["stage-2"]["materials"]], ["t1", "p1"])
-        self.assertEqual([item["item_id"] for item in by_id["stage-1"]["materials"]], ["s1"])
-
-    def test_research_stages_without_active_stage_has_no_current(self) -> None:
-        source = sample_snapshot()
-        for stage in source["context"]["stages"]:
-            stage["status"] = "completed"
-        projection = research_stages(source)
-        self.assertIsNone(projection["current"])
-        self.assertFalse(any(stage["is_current"] for stage in projection["items"]))
-
-    def test_research_stages_assign_after_last_and_keep_no_stage_records_unassigned(self) -> None:
-        source = sample_snapshot()
-        source["context"]["stages"][1].update({
-            "status": "completed", "finished_at": "2026-02-10 00:00:00",
-        })
-        source["attempts"] = [{
-            "attempt_id": "late", "goal": "Late work", "state": "validated", "track": None,
-            "branch": "experiment/late", "stage_id": None, "created_at": "2026-04-01 00:00:00",
-            "conclusion": "done", "progress": "",
-        }]
-        projection = research_stages(source)
-        stage2 = next(stage for stage in projection["items"] if stage["stage_id"] == "stage-2")
-        self.assertEqual(stage2["explorations"][0]["attempt_id"], "late")
-
-        source["context"]["stages"] = []
-        without_stages = research_stages(source)
-        self.assertEqual(without_stages["unassigned_explorations"][0]["attempt_id"], "late")
-        self.assertEqual(len(without_stages["unassigned_materials"]), 3)
+        self.assertNotIn("guidesSettings", script)
+        self.assertNotIn("physics_roadmap_available", script)
+        self.assertNotIn("research_understanding_guide_available", script)
+        self.assertNotIn("open_physics_research_roadmap", script)
+        self.assertNotIn("open_research_understanding_guide", script)
+        self.assertNotIn("glossaryText", script)
+        self.assertNotIn('["explain",', script)
+        self.assertIn('["language", l("语言", "Language")]', script)
+        self.assertIn('["advanced", l("高级查看", "Advanced")]', script)
+        self.assertIn('["about", l("关于", "About")]', script)
 
     def test_web_snapshot_does_not_mutate_source(self) -> None:
         source = sample_snapshot()
+        source.pop("search_index", None)
         original = copy.deepcopy(source)
         projected = web_snapshot(source)
         self.assertEqual(source, original)
-        self.assertNotIn("research", source)
-        self.assertIn("research", projected)
-        self.assertIn("stages", projected["research"])
-        self.assertIn("status_glossary", projected)
-        self.assertIn("search_index", projected)
-        self.assertNotIn("evidence_matrix", projected["research"])
-        self.assertNotIn("graph", projected["research"])
-        self.assertNotIn("explorations", projected["research"])
+        self.assertNotIn("research", projected)
+        self.assertNotIn("status_glossary", projected)
+        self.assertNotIn("search_index", projected)
 
     def test_web_snapshot_scopes_projections_by_view(self) -> None:
         source = sample_snapshot()
+        source.pop("search_index", None)
         ov = web_snapshot(source, view="overview")
-        self.assertIn("research", ov)
-        self.assertIn("status_glossary", ov)
-        self.assertEqual(ov["search_index"], [])
+        self.assertNotIn("research", ov)
+        self.assertNotIn("status_glossary", ov)
+        self.assertNotIn("search_index", ov)
         ws = web_snapshot({"branch": "main"}, view="workspaces")
         self.assertNotIn("research", ws)
         self.assertNotIn("status_glossary", ws)
@@ -272,20 +162,20 @@ class WebProjectionTests(unittest.TestCase):
         self.assertNotIn("research", st)
         self.assertNotIn("status_glossary", st)
         self.assertNotIn("search_index", st)
-        sr = web_snapshot({"search_index": [{"id": "1"}]}, view="search")
-        self.assertNotIn("research", sr)
-        self.assertNotIn("status_glossary", sr)
-        self.assertEqual(sr["search_index"], [{"id": "1"}])
+        rs = web_snapshot({"branch": "main", "catalog_items": []}, view="resources")
+        self.assertNotIn("research", rs)
+        self.assertNotIn("status_glossary", rs)
+        self.assertNotIn("search_index", rs)
 
 class WebDashboardBridgeTests(unittest.TestCase):
     def test_slow_search_does_not_block_another_page(self):
         entered, release, workflow_done = threading.Event(), threading.Event(), threading.Event()
         provider = FakeProvider(self.root)
         def load(view, *, force=False):
-            if view == "search":
+            if view == "resources":
                 entered.set()
                 if not release.wait(5):
-                    raise RuntimeError("test did not release search")
+                    raise RuntimeError("test did not release resources")
             return {"branch": view}
         provider.load_view = load
         bridge = WebDashboardBridge(provider)
@@ -293,21 +183,22 @@ class WebDashboardBridgeTests(unittest.TestCase):
         def workspaces():
             responses["workspaces"] = bridge.refresh_view("workspaces")
             workflow_done.set()
-        search = threading.Thread(target=lambda: responses.update(search=bridge.refresh_view("search")))
+        slow = threading.Thread(target=lambda: responses.update(resources=bridge.refresh_view("resources")))
         fast = threading.Thread(target=workspaces)
-        search.start()
+        slow.start()
         try:
             self.assertTrue(entered.wait(2))
             fast.start()
-            self.assertTrue(workflow_done.wait(2), "workspaces waited for the unrelated search request")
-            self.assertNotIn("search", responses)
+            self.assertTrue(workflow_done.wait(2), "workspaces waited for the unrelated resources request")
+            self.assertNotIn("resources", responses)
         finally:
             release.set()
-            search.join(5)
+            slow.join(5)
             if fast.ident is not None:
                 fast.join(5)
         self.assertTrue(responses["workspaces"]["ok"])
-        self.assertTrue(responses["search"]["ok"])
+        self.assertTrue(responses["resources"]["ok"])
+        self.assertEqual(bridge.refresh_view("search")["error"]["code"], "invalid_parameters")
 
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
@@ -356,8 +247,9 @@ class WebDashboardBridgeTests(unittest.TestCase):
             self.assertTrue(previous["data"]["stale"])
             self.assertEqual(previous["data"]["updated_at"], first["data"]["updated_at"])
             self.assertEqual(previous["data"]["snapshot"]["context"]["project_profile"]["big_goal"], "Verify")
-            failure = bridge.refresh_view("search")
+            failure = bridge.refresh_view("resources")
             self.assertIsNone(failure["data"]["snapshot"])
+            self.assertEqual(bridge.refresh_view("search")["error"]["code"], "invalid_parameters")
             self.assertEqual(bridge.refresh_view("invalid")["error"]["code"], "invalid_parameters")
 
     def test_refresh_calls_are_coalesced(self) -> None:
@@ -381,31 +273,6 @@ class WebDashboardBridgeTests(unittest.TestCase):
             self.assertTrue(bridge.reveal_resource_file("t1")["ok"])
             self.assertEqual(runner.call_count, 2)
         self.assertEqual(bridge.reveal_resource_file("fake")["error"]["code"], "not_found")
-
-    def test_physics_roadmap_open_uses_only_fixed_maintenance_path(self) -> None:
-        roadmap = self.root / "maintenance/PHYSICS_RESEARCH_ROADMAP.md"
-        roadmap.parent.mkdir(parents=True)
-        roadmap.write_text("# Research roadmap\n", encoding="utf-8")
-        bridge = WebDashboardBridge(FakeProvider(self.root))
-
-        self.assertTrue(bridge.ready()["data"]["physics_roadmap_available"])
-        with patch("project_hooks.infrastructure.system.external_navigation.open_file_default") as opener:
-            result = bridge.open_physics_research_roadmap()
-        self.assertTrue(result["ok"])
-        self.assertEqual(result["data"]["path"], "maintenance/PHYSICS_RESEARCH_ROADMAP.md")
-        opener.assert_called_once_with(roadmap.resolve())
-
-        with patch("project_hooks.infrastructure.system.external_navigation.open_file_default", side_effect=OSError("no default app")):
-            failed = bridge.open_physics_research_roadmap()
-        self.assertFalse(failed["ok"])
-        self.assertEqual(failed["error"]["code"], "open_failed")
-
-    def test_physics_roadmap_is_hidden_and_open_rejected_when_missing(self) -> None:
-        bridge = WebDashboardBridge(FakeProvider(self.root))
-        self.assertFalse(bridge.ready()["data"]["physics_roadmap_available"])
-        result = bridge.open_physics_research_roadmap()
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["error"]["code"], "missing_path")
 
     def test_registered_nested_folder_open_is_allowed_but_unregistered_is_rejected(self):
         folder = self.root / "resources/theory/nested"
@@ -497,6 +364,7 @@ class WebDashboardBridgeTests(unittest.TestCase):
         class StubModel:
             def __init__(self, root: Path):
                 self.journal_path = root / "maintenance" / "events.jsonl"
+                self.database_path = root / "maintenance" / "project.db"
 
             def branch_provider(self) -> str:
                 return "main"
@@ -548,8 +416,7 @@ class WebDashboardBridgeTests(unittest.TestCase):
             overview = views.load("overview", force=True)
         signals = overview["overview_signals"]
         self.assertEqual([item["kind"] for item in signals["hard_issues"]],
-                         ["integrity", "conflict", "migration_conflict", "sync_failure", "workspace"])
-        self.assertEqual(signals["hard_issues"][0]["target"], "resources")
+                         ["sync_failure", "workspace"])
         self.assertEqual([item["kind"] for item in signals["pending_decisions"]],
                          ["merge_candidate"])
         self.assertEqual(signals["pending_decisions"][0]["branch"], "experiment/validated-1")
@@ -557,7 +424,7 @@ class WebDashboardBridgeTests(unittest.TestCase):
         # Disabled/unavailable workspace registry is skipped gracefully without crashing overview.
         with patch.object(views, "workspaces", side_effect=RuntimeError("registry disabled")):
             degraded = views.load("overview", force=True)
-        self.assertEqual([item["kind"] for item in degraded["overview_signals"]["hard_issues"]], ["integrity"])
+        self.assertEqual(degraded["overview_signals"]["hard_issues"], [])
 
         # Workspaces view attaches branch, project_monitor, and action_matrix via bridge.refresh_view.
         class ViewsProvider:
@@ -654,89 +521,76 @@ class WebDashboardIntegrationTests(unittest.TestCase):
         script = "const sourcePath=" + json.dumps(path) + ";\n" + r"""
           const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
           let source=fs.readFileSync(sourcePath,'utf8').replace(/^import .*;\s*$/gm,'').replace(/initialize\(\);\s*$/,'');
-          const signalEls=[], stageEls=[], targetEls=[];
-          const holder={chapterEl:null};
+          const bannerEl={className:'db-rebuild-banner hidden',innerHTML:''};
           const context={
             console,assert,Map,Set,URLSearchParams,setTimeout,clearTimeout,
-            signalEls,stageEls,targetEls,holder,
-            esc:s=>String(s??''),
-            filterRecords:x=>x,paginate:x=>({items:x}),searchRecords:x=>({items:x}),
-            dispositionCode:()=>'',archiveStatusCode:()=>'',mergeStatusCode:()=>'',
-            ARCHIVE_STATUSES:[],MERGE_STATUSES:[],DISPOSITIONS:{},
-            renderResourceView:()=>'',resourceDetails:()=>'',bindResourceActions:()=>{},
-            glossaryText:(_s,i)=>i,
-            loadLanguage:()=>'zh',saveLanguage:x=>x,
-            createWorkspacePage:()=>({render:()=>{},bind:()=>{}}),workspaceSummary:()=>'',
+            bannerEl,
+            esc:s=>String(s??'').replace(/[&<>'"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'})[c]),
+            paginate:x=>({items:x,page:1,pages:1}),
+            copyText:async()=>true,
+            formatElapsed:s=>`${s}s`,
+            renderCopyButton:(cmd,label)=>`<button data-copy-text="${cmd}">${label}</button>`,
+            renderResourceView:()=>'',resourceDetails:()=>'',
+            loadLanguage:()=>'zh-CN',saveLanguage:x=>x,
+            createWorkspacePage:()=>({show:()=>{},leave:()=>{}}),workspaceSummary:()=>'',
             matchMedia:()=>({matches:false}),
             document:{
-              querySelector:()=>null,
-              getElementById:id=>(id==='overview-current-chapter'?holder.chapterEl:null),
-              querySelectorAll:q=>{
-                if(q==='details[data-signal-key]') return signalEls;
-                if(q==='details[data-stage-id]') return stageEls;
-                if(q==='[data-signal-target]') return targetEls;
-                return [];
-              },
+              querySelector:q=>(q==='#db-rebuild-banner'?bannerEl:null),
+              getElementById:()=>null,
+              querySelectorAll:()=>[],
               activeElement:{},body:{},
             },
             window:{pywebview:{api:{}}},
           };
           const checks=String.raw`
-            assert.equal(state.signalOpen.size, 0);
-            assert.equal(state.stageOpen.size, 0);
-            const calmHtml = overviewSignalsCard({overview_signals:{hard_issues:[],pending_decisions:[]}});
-            assert.ok(calmHtml.includes('signal-strip signal-clear'));
-            assert.ok(!calmHtml.includes('<details'));
+            // 1. Clean green catalog health card (with acknowledged_missing_count note)
+            const greenHtml = catalogHealthCard({
+              catalog_items:[{item_id:'1'}],
+              catalog_health:{all_registered:true,registered_count:6,unregistered_files:[],missing_files:[],acknowledged_missing_count:2},
+            });
+            assert.ok(greenHtml.includes('catalog-health-card healthy'));
+            assert.ok(greenHtml.includes('全部资料已登记 (6 份)'));
+            assert.ok(greenHtml.includes('另有 2 份历史缺失文件已确认忽略'));
+            assert.ok(greenHtml.includes('data-open-folder="resources"'));
 
-            const populatedSnap = {
-              overview_signals:{
-                hard_issues:[{kind:'integrity',title:'Missing',reasons:['missing_file'],target:'resources'}],
-                pending_decisions:[{kind:'revision',title:'Chapter 2',revision:'Rev',summary:'Sum',occurred_at:'2026-01-01',target:'overview'}],
+            // 2. Warning card (unregistered files only) with catalog add copy command
+            const warnHtml = catalogHealthCard({
+              catalog_health:{
+                all_registered:false,registered_count:2,
+                unregistered_files:['resources/notes/new.md'],
+                unregistered_commands:[{path:'resources/notes/new.md',kind:'other',command:'workflow-monitor catalog add resources/notes/new.md'}],
+                missing_files:[],missing_commands:[],
               },
-              research:{stages:{
-                current:{stage_id:'stage-2',sequence:2,title:'Web',status:'active',started_at:'2026-02-01',goal:'Goal 2',materials:[],explorations:[],revisions:[]},
-                items:[{stage_id:'stage-2',sequence:2,title:'Web',status:'active',started_at:'2026-02-01',goal:'Goal 2',materials:[],explorations:[],revisions:[]}],
-                unassigned_materials:[],unassigned_explorations:[],
-              }},
-            };
-            state.snapshot = populatedSnap;
-            const alertHtml = overviewSignalsCard(populatedSnap);
-            assert.ok(alertHtml.includes('<details class="signal-strip signal-alert" data-signal-key="hard_issues" >'));
-            assert.ok(alertHtml.includes('<details class="signal-strip signal-alert" data-signal-key="pending_decisions" >'));
+            });
+            assert.ok(warnHtml.includes('catalog-health-card warning'));
+            assert.ok(warnHtml.includes('resources/notes/new.md'));
+            assert.ok(warnHtml.includes('data-copy-text="workflow-monitor catalog add resources/notes/new.md"'));
 
-            const chapHtml = overviewChapters(populatedSnap);
-            assert.equal(state.stageOpen.size, 0);
-            assert.ok(chapHtml.includes('<details id="overview-current-chapter" class="stage-card current" data-stage-id="stage-2" >'));
+            // 3. Danger card (missing files) with ack_command + reconcile_command copy buttons
+            const dangerHtml = catalogHealthCard({
+              catalog_health:{
+                all_registered:false,registered_count:2,
+                unregistered_files:[],
+                missing_files:['resources/source/lost.pdf'],
+                missing_commands:[{
+                  path:'resources/source/lost.pdf',item_id:'p1',
+                  ack_command:'workflow-monitor catalog ack-missing p1',
+                  reconcile_command:'workflow-monitor catalog reconcile',
+                }],
+              },
+            });
+            assert.ok(dangerHtml.includes('catalog-health-card danger'));
+            assert.ok(dangerHtml.includes('data-copy-text="workflow-monitor catalog ack-missing p1"'));
+            assert.ok(dangerHtml.includes('data-copy-text="workflow-monitor catalog reconcile"'));
 
-            const hardDet = {open:false, dataset:{signalKey:'hard_issues'}, listeners:new Map(), addEventListener(t,f){this.listeners.set(t,f);}};
-            const stageDet = {open:false, dataset:{stageId:'stage-2'}, listeners:new Map(), addEventListener(t,f){this.listeners.set(t,f);}};
-            const revBtn = {dataset:{signalTarget:'overview', signalKind:'revision'}};
-            signalEls.push(hardDet);
-            stageEls.push(stageDet);
-            targetEls.push(revBtn);
-            holder.chapterEl = {open:false, scrolled:null, scrollIntoView(opts){this.scrolled=opts;}};
-            bindDynamic(populatedSnap);
-
-            hardDet.open = true;
-            hardDet.listeners.get('toggle')();
-            assert.equal(state.signalOpen.has('hard_issues'), true);
-            assert.ok(overviewSignalsCard(populatedSnap).includes('data-signal-key="hard_issues" open>'));
-
-            hardDet.open = false;
-            hardDet.listeners.get('toggle')();
-            assert.equal(state.signalOpen.has('hard_issues'), false);
-
-            stageDet.open = true;
-            stageDet.listeners.get('toggle')();
-            assert.equal(state.stageOpen.has('stage-2'), true);
-            stageDet.open = false;
-            stageDet.listeners.get('toggle')();
-            assert.equal(state.stageOpen.has('stage-2'), false);
-
-            revBtn.onclick();
-            assert.equal(state.stageOpen.has('stage-2'), true);
-            assert.equal(holder.chapterEl.open, true);
-            assert.deepEqual(holder.chapterEl.scrolled, {behavior:'smooth', block:'start'});
+            // 4. db_needs_rebuild banner is non-blocking and renders copy button
+            renderDbRebuildBanner({db_needs_rebuild:false});
+            assert.equal(bannerEl.className, 'db-rebuild-banner hidden');
+            assert.equal(bannerEl.innerHTML, '');
+            renderDbRebuildBanner({db_needs_rebuild:true,db_reason:'journal_mismatch',remediation_command:'workflow-monitor db rebuild'});
+            assert.equal(bannerEl.className, 'db-rebuild-banner');
+            assert.ok(bannerEl.innerHTML.includes('workflow-monitor db rebuild'));
+            assert.ok(bannerEl.innerHTML.includes('data-copy-text="workflow-monitor db rebuild"'));
           `;
           vm.runInNewContext(source+'\n'+checks,context);
         """
@@ -750,29 +604,27 @@ class WebDashboardIntegrationTests(unittest.TestCase):
           const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
           let source=fs.readFileSync(sourcePath,'utf8').replace(/^import .*;\s*$/gm,'').replace(/initialize\(\);\s*$/,'');
           const stripEl={className:'',innerHTML:'',textContent:''};
+          const bannerEl={className:'db-rebuild-banner hidden',innerHTML:''};
           const contentEl={innerHTML:'',querySelectorAll:()=>[]};
           const navEl={dataset:{},innerHTML:'',querySelectorAll:()=>[]};
-          const settingsBtn={classList:{toggle:()=>{}},setAttribute:()=>{}};
-          const settingsLabel={textContent:''};
           const refreshBtn={disabled:false};
           const pageTitle={textContent:''};
-          const allChaptersBtn={listeners:new Map(),addEventListener(t,f){this.listeners.set(t,f);}};
+          const openWsBtn={listeners:new Map(),addEventListener(t,f){this.listeners.set(t,f);}};
+          const openResBtn={listeners:new Map(),addEventListener(t,f){this.listeners.set(t,f);}};
           const els={
-            '#status-strip':stripEl,'#content':contentEl,'#navigation':navEl,
-            '#settings-button':settingsBtn,'#settings-label':settingsLabel,
+            '#status-strip':stripEl,'#db-rebuild-banner':bannerEl,'#content':contentEl,'#navigation':navEl,
             '#refresh-button':refreshBtn,'#page-title':pageTitle,
-            '#overview-all-chapters':allChaptersBtn,
+            '#overview-open-workspaces':openWsBtn,'#overview-open-resources':openResBtn,
           };
           const context={
             console,assert,Map,Set,URLSearchParams,setTimeout,clearTimeout,
-            stripEl,contentEl,allChaptersBtn,
+            stripEl,bannerEl,contentEl,openWsBtn,openResBtn,
             esc:s=>String(s??''),
-            filterRecords:x=>x,paginate:x=>({items:x,page:1,pages:1}),
-            searchRecords:rows=>({items:rows,scoped:rows,archive:'unarchived',merge:'all',archiveOptions:['unarchived','all'],mergeOptions:['all']}),
-            dispositionCode:()=>'',archiveStatusCode:()=>'unarchived',mergeStatusCode:()=>'all',
-            ARCHIVE_STATUSES:{},MERGE_STATUSES:{},DISPOSITIONS:{},
-            renderResourceView:()=>'',resourceDetails:()=>'',bindResourceActions:()=>{},
-            glossaryText:(_s,i)=>i,
+            paginate:x=>({items:x,page:1,pages:1}),
+            copyText:async()=>true,
+            formatElapsed:s=>`${s}s`,
+            renderCopyButton:(cmd,label)=>`<button data-copy-text="${cmd}">${label}</button>`,
+            renderResourceView:()=>'RESOURCE_VIEW',resourceDetails:()=>'',
             loadLanguage:()=>'zh-CN',saveLanguage:x=>x,
             createWorkspacePage:()=>({show:()=>{},leave:()=>{}}),
             workspaceSummary:m=>'WS_SUMMARY:'+(m?.workflows?.length||0),
@@ -784,22 +636,22 @@ class WebDashboardIntegrationTests(unittest.TestCase):
               activeElement:{},body:{},
             },
             window:{pywebview:{api:{}},scrollY:0},
-            requestAnimationFrame:()=>{},
           };
           const checks=String.raw`
             const snap={
               branch:'main',
               catalog_items:[{item_id:'1'}],
-              catalog_relations:[{relation_id:'r1'}],
-              attempts:[{attempt_id:'a1'}],
-              attempt:{state:'active'},
-              health:{status:'passed',events:5},
-              overview_signals:{hard_issues:[],pending_decisions:[]},
+              catalog_health:{all_registered:false,registered_count:1,unregistered_files:['resources/a.md'],missing_files:[],unregistered_commands:[{path:'resources/a.md',command:'wm catalog add resources/a.md'}]},
+              active_task:{task_id:'t-1',scope:'Slim UI',status:'blocked',branch:'main',elapsed_seconds:125,changed_paths_count:2,changed_paths:['app.js','styles.css'],blocker:'Need test fix',remediation_commands:['workflow-monitor task resume']},
+              workspace_summary:{managed_count:4,external_count:1,open_count:3,active_task_count:1,blocked_count:1,stale_count:2},
+              recent_tasks:[{task_id:'t-0',time:'2026-12-20 12:00',branch:'main',kind:'stable',result:'completed',summary:'Cleaned docs'}],
               project_monitor:{workflows:[{workflow_id:'main',status:'open'}]},
-              research:{stages:{current:null,items:[{stage_id:'s1',sequence:1,title:'Past',status:'completed'}]}},
-              context:{project_profile:{description:'desc',big_goal:'goal'},overview_state:{judgment:'j',breakpoint:'b',next_steps:[]}},
+              db_needs_rebuild:true,db_reason:'missing',remediation_command:'workflow-monitor db rebuild',
             };
-            for (const p of ['overview','resources','search','settings']) {
+            assert.equal(pages.length, 4);
+            assert.deepEqual(pages.map(p=>p[0]), ['overview','workspaces','resources','settings']);
+
+            for (const p of ['overview','resources','settings']) {
               state.page = p;
               statusStrip(snap);
               assert.equal(stripEl.className, 'status-strip hidden');
@@ -810,61 +662,28 @@ class WebDashboardIntegrationTests(unittest.TestCase):
             assert.equal(stripEl.className, 'status-strip workspaces-status');
             assert.equal(stripEl.innerHTML, 'WS_SUMMARY:1');
 
-            // Loading branch (!s) also keeps #status-strip hidden outside workspaces.
-            snapshots.clear();
+            // Overview keeps rendering data even while db_needs_rebuild banner is active
             state.page = 'overview';
+            snapshots.set('overview', {snapshot:snap, snapshot_revision:'t1', time:'2026-12-20T00:00:00Z'});
             render();
-            assert.equal(stripEl.className, 'status-strip hidden');
-            state.page = 'workspaces';
-            render();
-            assert.equal(stripEl.className, 'status-strip loading');
+            assert.equal(bannerEl.className, 'db-rebuild-banner');
+            assert.ok(contentEl.innerHTML.includes('catalog-health-card warning'));
+            assert.ok(contentEl.innerHTML.includes('Slim UI'));
+            assert.ok(contentEl.innerHTML.includes('125s'));
+            assert.ok(contentEl.innerHTML.includes('Need test fix'));
+            assert.ok(contentEl.innerHTML.includes('workflow-monitor task resume'));
+            assert.ok(contentEl.innerHTML.includes('Cleaned docs'));
+            assert.ok(!contentEl.innerHTML.includes('Research Attention'));
+            assert.ok(!contentEl.innerHTML.includes('当前研究篇章'));
 
-            // Overview renders 3 metric cards, Open workspaces fallback & explicit summary, no 当前任务, no 历史篇章, and #overview-all-chapters.
-            state.page = 'overview';
-            const ovHtml = overview(snap);
-            assert.ok(ovHtml.includes('class="metrics metrics-three"'));
-            assert.equal((ovHtml.match(/<article>/g) || []).length, 3);
-            assert.ok(ovHtml.includes('资料索引'));
-            assert.ok(ovHtml.includes('开放工作区'));
-            assert.ok(ovHtml.includes('全部空闲'));
-            assert.ok(!ovHtml.includes('探索尝试'));
-            assert.ok(ovHtml.includes('系统健康'));
-            assert.ok(!ovHtml.includes('当前任务'));
-            assert.ok(!ovHtml.includes('历史篇章'));
-            assert.ok(ovHtml.includes('id="overview-all-chapters"'));
-
-            const ovWithWs = overview({...snap, workspace_summary:{open_count:3, active_task_count:2}});
-            assert.ok(ovWithWs.includes('开放工作区'));
-            assert.ok(ovWithWs.includes('<b class="">3</b>'));
-            assert.ok(ovWithWs.includes('2 个活动任务'));
-
-            // Search defaults to catalog, has 3 tabs (no exploration, no merge dropdown), and searchWorkspace opens task tab.
-            assert.equal(state.selectedKind, 'catalog');
-            state.selectedKind = 'exploration';
-            const searchHtml = search({...snap, search_index:[], search_scopes:[]});
-            assert.equal(state.selectedKind, 'catalog');
-            assert.ok(searchHtml.includes('data-search-kind="catalog"'));
-            assert.ok(searchHtml.includes('data-search-kind="stage"'));
-            assert.ok(searchHtml.includes('data-search-kind="task"'));
-            assert.ok(!searchHtml.includes('data-search-kind="exploration"'));
-            assert.ok(!searchHtml.includes('search-merge-status'));
-            assert.ok(searchHtml.includes('搜索资料、篇章或任务…'));
-
-            snapshots.set('search', {snapshot:{...snap, search_index:[], search_scopes:[]}, snapshot_revision:'t2', time:'2026-11-24T00:00:00Z'});
-            searchWorkspace('wf-1', false);
-            assert.equal(state.page, 'search');
-            assert.equal(state.selectedKind, 'task');
-            state.page = 'overview';
-            state.selectedWorkspace = '';
-
-            // Clicking #overview-all-chapters routes to search page -> stage tab.
-            snapshots.set('overview', {snapshot:snap, snapshot_revision:'t1', time:'2026-11-24T00:00:00Z'});
-            state.searchPage = 3;
+            // Quick jumps route cleanly
             bindDynamic(snap);
-            allChaptersBtn.listeners.get('click')();
-            assert.equal(state.page, 'search');
-            assert.equal(state.selectedKind, 'stage');
-            assert.equal(state.searchPage, 1);
+            openWsBtn.listeners.get('click')();
+            assert.equal(state.page, 'workspaces');
+            state.page = 'overview';
+            openResBtn.listeners.get('click')();
+            assert.equal(state.page, 'resources');
+            assert.equal(state.resourceIssuesOnly, true);
           `;
           vm.runInNewContext(source+'\n'+checks,context);
         """
@@ -958,21 +777,26 @@ class WebDashboardIntegrationTests(unittest.TestCase):
 
     def test_static_assets_are_local_es_modules_and_packaged(self) -> None:
         root = asset_root()
-        for name in ("index.html", "styles.css", "settings.css", "app.js", "state.js", "i18n.js", "workspace-view.js", "resource-view.js"):
+        for name in ("index.html", "styles.css", "dashboard-components.css", "settings.css", "app.js", "state.js", "i18n.js", "workspace-view.js", "resource-view.js"):
             self.assertTrue((root / name).is_file(), name)
         html = (root / "index.html").read_text(encoding="utf-8")
         script = (root / "app.js").read_text(encoding="utf-8")
         styles = (root / "styles.css").read_text(encoding="utf-8")
         settings_styles = (root / "settings.css").read_text(encoding="utf-8")
+        comp_styles = (root / "dashboard-components.css").read_text(encoding="utf-8")
         workspace = (root / "workspace-view.js").read_text(encoding="utf-8")
         resource = (root / "resource-view.js").read_text(encoding="utf-8")
         self.assertIn('type="module"', html)
         self.assertNotIn("https://", html)
-        self.assertIn('<h1 id="page-title">总览</h1>', html)
+        self.assertNotIn("https://", styles)
+        self.assertNotIn("https://", comp_styles)
+        self.assertIn('<h1 id="page-title">概览</h1>', html)
+        self.assertIn('id="db-rebuild-banner"', html)
+        self.assertNotIn('id="settings-button"', html)
         self.assertIn("prefers-color-scheme", script)
         self.assertIn("location.hash.slice(1)", script)
-        self.assertIn('"Working","Progress recorded"', workspace)
-        self.assertIn('"工作中","进展已记录"', workspace)
+        self.assertIn('"Working", "Progress recorded"', workspace)
+        self.assertIn('"工作中", "进展已记录"', workspace)
         self.assertIn("Checkpoint is stale. Record progress again.", workspace)
         self.assertIn("Checkpoint 已过期，请重新记录进展。", workspace)
         self.assertIn("门禁已通过", workspace)
@@ -983,7 +807,6 @@ class WebDashboardIntegrationTests(unittest.TestCase):
         self.assertIn("Live cycle: Idle", workspace)
         self.assertIn("workspace-lifecycle-meta", workspace)
         self.assertIn("attention-status clear workspace-alerts", workspace)
-        self.assertIn('id="settings-button"', html)
         self.assertIn('href="settings.css"', html)
         self.assertIn('href="workflow-monitor-mark.svg"', html)
         self.assertIn('src="workflow-monitor-mark.svg"', html)
@@ -991,29 +814,40 @@ class WebDashboardIntegrationTests(unittest.TestCase):
         self.assertIn('from "./i18n.js"', script)
         self.assertIn('from "./workspace-view.js"', script)
         for nav_item in (
-            '["overview", "◫", "总览", "Overview"]',
+            '["overview", "◫", "概览", "Overview"]',
             '["workspaces", "⑂", "工作区", "Workspaces"]',
             '["resources", "◇", "资料", "Resources"]',
-            '["search", "⌕", "检索与历史", "History & Search"]',
+            '["settings", "⚙", "设置", "Settings"]',
         ):
             self.assertIn(nav_item, script)
+        self.assertNotIn('["search",', script)
         self.assertNotIn('["workflow",', script)
         self.assertNotIn('["research-stages",', script)
-        self.assertIn("Search this workspace", workspace)
+        self.assertNotIn("Search this workspace", workspace)
+        self.assertNotIn("搜索此工作区", workspace)
         self.assertNotIn("get_workflow_snapshot", workspace)
+        self.assertNotIn('"state update"', workspace)
+        self.assertIn("report --current-step ...", workspace)
+        self.assertIn('id="show-build-notes" class="copy-btn"', script)
+        self.assertIn('snapshots.get("overview")?.snapshot', script)
+        self.assertIn("open_folder", script)
+        self.assertIn("data-open-folder", workspace)
         self.assertIn("refresh_view", script)
-        self.assertIn('data-workspace-row', workspace)
+        self.assertIn("data-workspace-row", workspace)
         self.assertIn("resource-health-bar", resource)
+        self.assertIn("resource-ignore-note", resource)
         self.assertIn('id="resource-search-input"', resource)
         self.assertIn('id="resource-issues-toggle"', resource)
         self.assertIn("data-open-resource-file", resource)
         self.assertIn("data-reveal-resource-file", resource)
-        self.assertNotIn('workflow-back', script)
-        self.assertNotIn("copy_workbench_items", script)
-        self.assertNotIn("data-workbench-kind", script)
-        self.assertNotIn("purpose-chips", script)
-        self.assertNotIn("复制全部登记资料上下文", script)
-        self.assertIn('data-theme=light', styles)
+        # No .stage-* CSS leftovers
+        for css_or_js in (comp_styles, styles, settings_styles, workspace, script):
+            self.assertNotIn("stage-card", css_or_js)
+            self.assertNotIn("stage-list", css_or_js)
+            self.assertNotIn("stage-heading", css_or_js)
+            self.assertNotIn("stage-body", css_or_js)
+            self.assertNotIn("stage-records", css_or_js)
+        self.assertIn("data-theme=light", styles)
         self.assertIn("@media(max-width:720px)", settings_styles)
         self.assertIn(".settings-nav button{justify-content:flex-start", settings_styles)
         build_script = (Path(__file__).resolve().parents[3] / "scripts/build_windows_exe.py").read_text(encoding="utf-8")
@@ -1031,34 +865,22 @@ class WebDashboardIntegrationTests(unittest.TestCase):
         self.assertNotIn('args[0] == "dashboard"', windows_entry)
 
     def test_glossary_and_navigation_are_complete(self) -> None:
-        self.assertEqual(len(STATUS_GLOSSARY), 8)
-        self.assertFalse(any(section in {"决策 Decision", "外置工具 External tool"} for section, _ in STATUS_GLOSSARY))
         script = (asset_root() / "app.js").read_text(encoding="utf-8")
-        self.assertNotIn('["diagnostics","', script)
-        self.assertIn('disclosure("diagnostics"', script)
+        state_script = (asset_root() / "state.js").read_text(encoding="utf-8")
+        resource_script = (asset_root() / "resource-view.js").read_text(encoding="utf-8")
         self.assertIn('page: "overview"', script)
-        self.assertIn('selectedKind: "catalog"', script)
-        self.assertIn('SEARCH_KINDS = new Set(["catalog", "stage", "task"])', script)
-        self.assertNotIn('["exploration",', script)
-        self.assertIn("draftQuery", script)
-        self.assertIn("committedQuery", script)
-        self.assertNotIn('["search_statuses", "合并与归档状态", "Merge and archive status"]', script)
-        self.assertIn('["catalog_status", "资料状态", "Resource status"]', script)
-        self.assertIn('["catalog_meta", "路径与摘要", "Path & summary"]', script)
-        self.assertIn('id="search-archive-status"', script)
-        self.assertNotIn('id="search-merge-status"', script)
-        self.assertNotIn('mergeStatusLabel', script)
-        self.assertIn('id="search-clear-scope"', script)
-        self.assertNotIn('id="search-branch"', script)
-        self.assertIn('["occurred_at", "记录时间", "Recorded at"]', script)
-        self.assertNotIn('["explain","?"', script)
-        self.assertNotIn('["advanced","⋯"', script)
         self.assertIn('settingsSection: "language"', script)
-        self.assertIn('["guides", l("参考指南", "Reference guides")]', script)
-        self.assertIn('data-settings-section', script)
-        self.assertIn('name="language"', script)
-
+        self.assertIn('["language", l("语言", "Language")]', script)
+        self.assertIn('["advanced", l("高级查看", "Advanced")]', script)
         self.assertIn('["about", l("关于", "About")]', script)
+        self.assertNotIn('["guides",', script)
+        self.assertNotIn('["explain",', script)
+        self.assertIn('disclosure("verification", l("验收门禁", "Verification gate")', script)
+        self.assertIn('disclosure("field-sources", l("字段来源", "Field sources")', script)
+        self.assertIn('disclosure("runtime",', script)
+        self.assertIn('disclosure("diagnostics",', script)
+        self.assertIn('disclosure("events",', script)
+        self.assertIn('invoke("load_events"', script)
         self.assertIn("只读安全边界", script)
         self.assertIn("DawnDust", script)
         self.assertIn("https://github.com/DawnDust/workflow-monitor", script)
@@ -1069,90 +891,158 @@ class WebDashboardIntegrationTests(unittest.TestCase):
         self.assertIn("build_identity", script)
         self.assertIn("display_version", script)
         self.assertIn("saveLanguage", script)
-        self.assertIn('["summary", "摘要", "Summary"]', script)
-        self.assertNotIn("knownStatus", script)
-        self.assertIn("selectedKind", script)
-        self.assertIn("compositionstart", script)
-        self.assertIn("changed_sections", script)
-        self.assertNotIn('i===0?"open"', script)
-        self.assertIn("research?.stages", script)
-        self.assertIn("Research Chapters", script)
-        self.assertIn("stageOpen", script)
-        self.assertIn("signalOpen", script)
-        self.assertNotIn("stageExpansionInitialized", script)
-        self.assertIn('<details id="overview-current-chapter" class="stage-card current" data-stage-id=', script)
-        self.assertNotIn("if (current?.stage_id) state.stageOpen.add(current.stage_id);", script)
-        self.assertIn("details[data-stage-id]", script)
-        self.assertIn("details[data-signal-key]", script)
-        self.assertIn("chapterEl.open = true;", script)
-        self.assertIn("No active Research Chapter", script)
-        self.assertNotIn("No past Research Chapters", script)
-        self.assertNotIn("历史篇章", script)
-        self.assertIn('id="overview-all-chapters"', script)
-        self.assertIn("查看全部篇章 →", script)
-        self.assertIn("View all chapters →", script)
-        self.assertNotIn("research-map", script)
-        self.assertNotIn("data-timeline-node", script)
-        self.assertNotIn("<svg", script)
-        self.assertNotIn("exploration-compare", script)
-        self.assertNotIn("function comparison", script)
-        self.assertIn("advancedOpen", script)
-        self.assertNotIn("updateAdvanced", script)
-        self.assertNotIn('disclosure("actions"', script)
-        self.assertIn('invoke("load_events"', script)
-        overview_source = script.split("function overview(s)", 1)[1].split("function dispositionLabel", 1)[0]
-        advanced_source = script.split("function advanced(s)", 1)[1].split("function fillDisclosure", 1)[0]
-        self.assertNotIn('l("验收门禁", "Verification gate")', overview_source)
-        self.assertNotIn('l("字段来源", "Field sources")', overview_source)
-        self.assertNotIn('l("当前任务"', overview_source)
-        self.assertIn('l("资料索引"', overview_source)
-        self.assertIn('l("开放工作区", "Open workspaces")', overview_source)
-        self.assertNotIn('l("探索尝试"', overview_source)
-        self.assertIn('l("系统健康"', overview_source)
-        self.assertIn("metrics-three", script)
-        self.assertNotIn("reviewCard", script)
-        self.assertIn('l("项目描述", "Project description")', overview_source)
-        self.assertIn('l("长期方向", "Long-term direction")', overview_source)
-        self.assertIn("overviewSignalsCard(s)", overview_source)
-        self.assertIn("overviewChapters(s)", overview_source)
-        self.assertIn('disclosure("verification", l("验收门禁", "Verification gate")', advanced_source)
-        self.assertIn('disclosure("field-sources", l("字段来源", "Field sources")', advanced_source)
-        self.assertIn('state.settingsSection !== "advanced"', script)
-        self.assertIn("selectedResourcePath", script)
-        self.assertIn("resourceQuery", script)
-        self.assertIn("resourceIssuesOnly", script)
-        self.assertNotIn('id="search-catalog"', script)
-        self.assertIn('invoke("open_resource_file"', script)
-        self.assertIn('invoke("reveal_resource_file"', script)
-        resource_script = (asset_root() / "resource-view.js").read_text(encoding="utf-8")
+        self.assertIn("copyText", state_script)
+        self.assertIn("navigator?.clipboard?.writeText", state_script)
+        self.assertIn("execCommand", state_script)
+        self.assertIn("catalog_health", resource_script)
+        self.assertIn("ignore_dir_globs", resource_script)
+        self.assertIn("ignore_extensions", resource_script)
         self.assertIn("folder-list", resource_script)
         self.assertIn("resource-breadcrumbs", resource_script)
         self.assertIn("resourceDetails", script)
         self.assertIn("resource_index", resource_script)
         self.assertIn("data-folder-path", script)
         self.assertIn("data-open-resource", script)
-        self.assertIn("x.work_summary", script)
-        self.assertIn("current.material_count", script)
-        self.assertIn("current.exploration_count", script)
-        self.assertNotIn('panel("最近完成"', script)
-        self.assertNotIn("最近完成：", script)
+        self.assertIn('invoke("open_resource_file"', script)
+        self.assertIn('invoke("reveal_resource_file"', script)
+        self.assertNotIn("research?.stages", script)
+        self.assertNotIn("Research Chapters", script)
+        self.assertNotIn("stageOpen", script)
+        self.assertNotIn("overview-all-chapters", script)
+        self.assertNotIn("<svg", script)
+        self.assertIn("advancedOpen", script)
+        self.assertIn('state.settingsSection !== "advanced"', script)
 
     def test_shared_dashboard_visual_styles_remain_after_workbench_retirement(self) -> None:
         html = (asset_root() / "index.html").read_text(encoding="utf-8")
         styles = (asset_root() / "dashboard-components.css").read_text(encoding="utf-8")
+        base_styles = (asset_root() / "styles.css").read_text(encoding="utf-8")
         self.assertIn('href="dashboard-components.css"', html)
         for selector in (
-            ".lifecycle-steps", ".search-controls",
-            ".disclosure", ".glossary", ".stage-card",
-            ".signal-grid", ".signal-strip", ".signal-clear", ".signal-alert",
-            ".resource-health-bar", ".resource-search-bar",
-            ".scope-pill", ".search-tabs", ".status-strip.hidden", ".metrics.metrics-three",
-            "#overview-all-chapters", ".workspace-lifecycle", ".workspace-lifecycle.idle",
+            ".lifecycle-steps", ".disclosure",
+            ".ws-card", ".ws-list", ".ws-heading", ".ws-body", ".ws-records",
+            ".catalog-health-card", ".catalog-health-list", ".cmd-row",
+            ".ws-changes-list", ".ws-history-list",
+            ".badge.external-label", ".badge.stale-label",
+            ".resource-health-bar", ".resource-search-bar", ".resource-ignore-note",
+            ".status-strip.hidden", ".metrics.metrics-three",
+            ".workspace-lifecycle", ".workspace-lifecycle.idle",
             ".workspace-lifecycle-meta",
         ):
             self.assertIn(selector, styles)
+        self.assertIn(".db-rebuild-banner", base_styles)
+        self.assertIn(".copy-btn", base_styles)
+        self.assertNotIn(".stage-card", styles)
+        self.assertNotIn(".stage-list", styles)
         self.assertNotIn(".workbench-browser", styles)
         self.assertNotIn(".workbench-kind-sidebar", styles)
+
+    @unittest.skipUnless(shutil.which("node"), "Node is a development-only optional test runtime")
+    def test_workspace_view_renders_changes_history_external_stale_and_open_folder(self):
+        state_bytes = (asset_root() / "state.js").read_bytes()
+        state_url = "data:text/javascript;base64," + base64.b64encode(state_bytes).decode("ascii")
+        ws_path = asset_root() / "workspace-view.js"
+        ws_source = ws_path.read_text(encoding="utf-8").replace('"./state.js"', json.dumps(state_url))
+        ws_url = "data:text/javascript;base64," + base64.b64encode(ws_source.encode("utf-8")).decode("ascii")
+        res_path = asset_root() / "resource-view.js"
+        res_source = res_path.read_text(encoding="utf-8").replace('"./state.js"', json.dumps(state_url))
+        res_url = "data:text/javascript;base64," + base64.b64encode(res_source.encode("utf-8")).decode("ascii")
+        script = f"""
+          import assert from 'node:assert/strict';
+          import {{createWorkspacePage}} from {json.dumps(ws_url)};
+          import {{renderResourceView}} from {json.dumps(res_url)};
+          const listeners = new Map();
+          const root = {{
+            innerHTML: '',
+            querySelector: () => ({{ addEventListener: () => {{}} }}),
+            querySelectorAll: q => {{
+              if (q === '[data-workspace-row]') {{
+                return [{{ dataset: {{ workspaceRow: 'wf-stale' }}, addEventListener(t, f) {{ listeners.set(t, f); }} }}];
+              }}
+              return [];
+            }},
+          }};
+          globalThis.document = {{ activeElement: null }};
+          globalThis.window = {{ scrollX: 0, scrollY: 0, scrollTo: () => {{}} }};
+          const opened = [];
+          const l = (zh, _en) => zh;
+          const page = createWorkspacePage({{ container: () => root, onOpenFolder: p => opened.push(p), l, language: () => 'zh-CN' }});
+          const monitor = {{
+            workflows: [
+              {{
+                workflow_id: 'wf-stale', track: 'experiment', topic: 'broken-wt',
+                branch: 'experiment/broken-wt', status: 'open', current_status: 'blocked',
+                path: 'E:/repo/.worktrees/broken', open_path: 'E:/repo/.worktrees/broken',
+                managed: true, dirty: true, stale_worktree_dir: true,
+                stale_worktree_path: 'E:/repo/.worktrees/broken',
+                remediation_command: 'workflow-monitor workflow close wf-stale --cleanup --confirmed',
+                changes: [{{ kind: 'M', path: 'app.js' }}, {{ kind: '??', path: 'draft.md' }}],
+                history: [{{ time: '2026-12-20 10:00', kind: 'report', result: 'blocked', summary: 'Waiting on review' }}],
+                issues: ['directory missing'],
+              }},
+            ],
+            external_worktrees: [
+              {{ path: 'E:/repo-ext', branch: 'feat/external-work', dirty: true, changes: [{{ kind: 'M', path: 'README.md' }}] }},
+            ],
+            conflicts: [], migration_conflicts: [], sync_failures: [],
+          }};
+          page.show(monitor, null);
+          let html = root.innerHTML;
+          assert.ok(html.includes('ws-list'));
+          assert.ok(html.includes('ws-card'));
+          assert.ok(!html.includes('stage-card'));
+          assert.ok(!html.includes('stage-list'));
+          assert.ok(html.includes('外部工作树'));
+          assert.equal((html.match(/<span class="badge[^>]*>外部工作树<\/span>/g) || []).length, 1);
+          assert.ok(html.includes('工作树目录已失效'));
+          assert.ok(html.includes('feat/external-work'));
+          assert.ok(!html.includes('搜索此工作区'));
+
+          // Expand stale row to inspect changes, history, remediation copy button
+          listeners.get('click')({{ type: 'click', preventDefault: () => {{}}, repeat: false }});
+          html = root.innerHTML;
+          assert.ok(html.includes('ws-body'));
+          assert.ok(html.includes('app.js'));
+          assert.ok(html.includes('draft.md'));
+          assert.ok(html.includes('Waiting on review'));
+          assert.ok(html.includes('data-copy-text="workflow-monitor workflow close wf-stale --cleanup --confirmed"'));
+
+          // Resource view shows catalog_health summary, priority ordering, and auto-ignore note
+          const resState = {{ selectedResourcePath: 'resources/theory', folderOpen: new Set(['resources']), resourcePage: 1, resourceQuery: '', resourceIssuesOnly: false, language: 'zh-CN', records: new Map() }};
+          const resHtml = renderResourceView({{
+            catalog_health: {{
+              all_registered: false, registered_count: 1,
+              unregistered_files: ['resources/theory/b.md'],
+              unregistered_commands: [{{ path: 'resources/theory/b.md', command: 'wm catalog add resources/theory/b.md' }}],
+              missing_files: ['resources/theory/a.md'],
+              missing_commands: [{{ path: 'resources/theory/a.md', item_id: 'a1', ack_command: 'wm catalog ack-missing a1', reconcile_command: 'wm catalog reconcile' }}],
+            }},
+            ignore_dir_globs: ['*_assets', '__pycache__'],
+            ignore_extensions: ['.png', '.jpg'],
+            resource_index: {{
+              folders: [
+                {{ path: 'resources', label: '资料', registration: 'preset', exists: true }},
+                {{ path: 'resources/theory', label: '理论', registration: 'preset', exists: true }},
+              ],
+              entries: {{
+                'resources/theory': [
+                  {{ name: 'z_ok.md', path: 'resources/theory/z_ok.md', entry_type: 'file', registration: 'registered', kind: 'theory', exists: true }},
+                  {{ name: 'b.md', path: 'resources/theory/b.md', entry_type: 'file', registration: 'unregistered', kind: 'theory', exists: true }},
+                  {{ name: 'a.md', path: 'resources/theory/a.md', entry_type: 'file', registration: 'registered', kind: 'theory', exists: false, status: 'missing' }},
+                ],
+              }},
+            }},
+          }}, resState, l);
+          assert.ok(resHtml.includes('资料登记需处理'));
+          assert.ok(resHtml.includes('*_assets'));
+          assert.ok(resHtml.includes('.png'));
+          const tbodyHtml = resHtml.slice(resHtml.indexOf('<tbody>'));
+          assert.ok(tbodyHtml.indexOf('a.md') < tbodyHtml.indexOf('b.md'));
+          assert.ok(tbodyHtml.indexOf('b.md') < tbodyHtml.indexOf('z_ok.md'));
+          assert.ok(resHtml.includes('data-copy-text="wm catalog add resources/theory/b.md"'));
+          assert.ok(resHtml.includes('data-copy-text="wm catalog ack-missing a1"'));
+        """
+        subprocess.run(["node", "--input-type=module", "-"], input=script, text=True, encoding="utf-8", check=True)
 
     @unittest.skipUnless(shutil.which("node"), "Node is a development-only optional test runtime")
     def test_frontend_state_helpers_without_browser(self) -> None:
@@ -1166,22 +1056,13 @@ class WebDashboardIntegrationTests(unittest.TestCase):
         """
         subprocess.run(["node", "--input-type=module", "-e", script], check=True)
 
-    def test_understanding_guide_and_build_notes_bridge(self):
+    def test_build_notes_bridge(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
-        guide = root / "maintenance/RESEARCH_UNDERSTANDING_GUIDE.md"
         bridge = WebDashboardBridge(FakeProvider(root))
-        self.assertFalse(bridge.ready()["data"]["research_understanding_guide_available"])
-        self.assertEqual(bridge.open_research_understanding_guide()["error"]["code"], "missing_path")
-        guide.parent.mkdir(exist_ok=True)
-        guide.write_text("# Optional guide", encoding="utf-8")
-        self.assertTrue(bridge.ready()["data"]["research_understanding_guide_available"])
-        with patch("project_hooks.infrastructure.system.external_navigation.open_file_default") as opener:
-            self.assertTrue(bridge.open_research_understanding_guide()["ok"])
-            opener.assert_called_once_with(guide.resolve())
-        with patch("project_hooks.infrastructure.system.external_navigation.open_file_default", side_effect=OSError("unavailable")):
-            self.assertEqual(bridge.open_research_understanding_guide()["error"]["code"], "open_failed")
+        self.assertNotIn("research_understanding_guide_available", bridge.ready()["data"])
+        self.assertNotIn("physics_roadmap_available", bridge.ready()["data"])
         with patch("project_hooks.infrastructure.system.build_notes.read_build_notes", return_value={"available":False,"markdown":"此构建未提供测试说明"}):
             self.assertFalse(bridge.get_test_build_notes()["data"]["available"])
 

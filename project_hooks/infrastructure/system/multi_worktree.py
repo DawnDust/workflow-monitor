@@ -26,6 +26,7 @@ from ..persistence.transaction import MutationLockError, mutation_lock, read_wri
 
 RESERVATION_ENV = "WORKFLOW_MONITOR_RESERVATION"
 TOPIC = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+LEGACY_EXPLORATION_TYPES = ("research", "experiment", "sandbox")
 
 
 def settings(root):
@@ -170,8 +171,12 @@ def register_legacy_workflows(registry, primary, trees):
         ):
             registry.archive_legacy_workflow(payload["attempt_id"])
     known = {item["branch"] for item in registry.workflows()}
+    read_policy = {
+        **policy,
+        "exploration_types": list(dict.fromkeys([*policy.get("exploration_types", ()), *LEGACY_EXPLORATION_TYPES])),
+    }
     for branch, path in by_branch.items():
-        classification = classify_branch(branch, policy)
+        classification = classify_branch(branch, read_policy)
         if branch not in known and classification["kind"] == "exploration" and (path / ".git").is_file():
             registry.register_workflow(workflow_id=registry.attempt_id(branch) or classification.get("task_id") or branch,
                                        branch=branch, track=classification["track"], topic=classification["topic"],
@@ -210,7 +215,6 @@ def enable(root, *, apply=False):
         primary = next((item["path"] for item in scan["worktrees"] if not item.get("bare")), str(root))
         registry.configure(primary_root=registry.setting("primary_root") or primary)
         registry.reserve_history(scan["used_ids"])
-        registry.migration_conflicts(scan["conflicts"])
         for journal in scan["journals"]:
             registry.import_events(Path(journal["path"]), [e for e in journal["events"] if e["event_id"] not in scan["conflicting_event_ids"]])
         for item in scan["tasks"]:
@@ -247,11 +251,6 @@ def assert_write_allowed(root, *, allow_pending=False):
     identity = repository_context(root).worktree_id
     if not allow_pending and any(item["worktree_id"] == identity for item in registry.pending()):
         raise RegistryError("本树状态已经保存，但审计同步尚未完成；请先 events sync 或恢复来源路径")
-    current = str(root.resolve()).casefold()
-    for item in registry.migration_conflicts():
-        paths = item.get("paths", []) + ([item["path"]] if item.get("path") else [])
-        if current in {str(Path(p).resolve()).casefold() for p in paths}:
-            raise RegistryError("本工作树有待处置迁移冲突: " + canonical_json(item))
 
 
 def _raise_occupied_worktree(existing: dict) -> None:
@@ -280,6 +279,35 @@ def _assert_target_not_busy(target_path: Path) -> None:
             f"task={writer.get('task_id') or 'none'} acquired={writer.get('acquired_at')}；请在持锁写入结束后重试。",
             owner=writer,
         )
+
+
+def has_task_started_event(root: Path, task_id: str) -> bool:
+    try:
+        config = settings(root)
+        journal = root / config.get("maintenance_store", {}).get("journal", "maintenance/events.jsonl")
+        if not journal.is_file():
+            return False
+        for event in load_events(journal):
+            if event.get("task_id") == task_id and event.get("event_type") == "task.started":
+                return True
+    except (OSError, ValueError, RuntimeError):
+        # If the journal cannot be inspected reliably, refuse speculative cleanup.
+        return True
+    return False
+
+
+def release_unstarted_if_absent(registry: ProjectRegistry, root: Path, task_id: str, token: str) -> bool:
+    if has_task_started_event(root, task_id):
+        return False
+    return registry.release_unstarted_reservation(task_id, token)
+
+
+def _validate_start_args(root: Path, args, *, track: str, target_path: Path | None) -> None:
+    from ...core.resource_gate import normalize_references
+    try:
+        normalize_references(getattr(args, "deliverable", None))
+    except ValueError as exc:
+        raise RegistryError(str(exc)) from exc
 
 
 def _reserve_and_prepare(
@@ -364,10 +392,15 @@ def start(root, args, raw_args):
             _raise_occupied_worktree(existing)
     if target_path is not None:
         _assert_target_not_busy(target_path)
+    _validate_start_args(root, args, track=track, target_path=target_path)
     config = settings(root)
     day = datetime.now(resolve_timezone(config.get("timezone", "Asia/Shanghai"))).strftime("%Y%m%d")
     shared_lock_timeout = 5.0 if target_identity else 30.0
     needs_prepare = False
+    task = None
+    forwarded = None
+    target = None
+    reserved_active = False
     with mutation_lock(repository_context(root).shared_dir, command="worktree.create", timeout=shared_lock_timeout):
         if target_identity:
             existing = registry.active_for_worktree(target_identity)
@@ -384,45 +417,84 @@ def start(root, args, raw_args):
             validate_exploration_start(target, args, base, working_tree=bool(workflow))
         if target_path is not None and target_path.is_dir() and has_project_config(target_path):
             target_state_dir = target_path / settings(target_path).get("state_dir", ".project_hooks")
-            with mutation_lock(target_state_dir, command="start.preflight", timeout=0.25):
+            with mutation_lock(target_state_dir, command="start.preflight", timeout=4.0):
                 task, forwarded = _reserve_and_prepare(
                     registry, root, args, raw_args,
                     day=day, track=track, workflow=workflow, base=base, predecessor=predecessor,
                 )
-                if Path(task["path"]).resolve() == root.resolve():
-                    registry.bind(root, task["task_id"], task["token"])
-                    args._reserved_inplace = (task["task_id"], task["token"])
-                    return None
-                target = Path(task["path"])
+                reserved_active = True
+                try:
+                    if Path(task["path"]).resolve() == root.resolve():
+                        registry.bind(root, task["task_id"], task["token"])
+                        args._reserved_inplace = (task["task_id"], task["token"])
+                        return None
+                    target = Path(task["path"])
+                except Exception:
+                    release_unstarted_if_absent(registry, root, task["task_id"], task["token"])
+                    raise
         else:
             task, forwarded = _reserve_and_prepare(
                 registry, root, args, raw_args,
                 day=day, track=track, workflow=workflow, base=base, predecessor=predecessor,
             )
-            if Path(task["path"]).resolve() == root.resolve():
-                registry.bind(root, task["task_id"], task["token"])
-                args._reserved_inplace = (task["task_id"], task["token"])
-                return None
-            target = Path(task["path"])
-            if not workflow:
-                occupied = next((t for t in list_worktrees(root) if t["branch"] == task["branch"]), None)
-                if occupied:
-                    raise RegistryError("分支已在工作树检出: " + occupied["path"])
-                refs = ["refs/heads/", "refs/remotes/origin/"]
-                if target.exists() or any(git.run(root, ["show-ref", "--verify", "--quiet", prefix + task["branch"]],
-                                                  check=False).returncode == 0 for prefix in refs):
-                    raise RegistryError("目标目录或分支已占用。预留任务：" + task["task_id"])
-                target.parent.mkdir(parents=True, exist_ok=True)
-                git.run(root, ["worktree", "add", "-b", task["branch"], str(target), base])
-                needs_prepare = True
-    if needs_prepare:
-        prepare_checkout(target)
+            reserved_active = True
+            try:
+                if Path(task["path"]).resolve() == root.resolve():
+                    registry.bind(root, task["task_id"], task["token"])
+                    args._reserved_inplace = (task["task_id"], task["token"])
+                    return None
+                target = Path(task["path"])
+                if not workflow:
+                    occupied = next((t for t in list_worktrees(root) if t["branch"] == task["branch"]), None)
+                    if occupied:
+                        raise RegistryError("分支已在工作树检出: " + occupied["path"])
+                    refs = ["refs/heads/", "refs/remotes/origin/"]
+                    if target.exists() or any(git.run(root, ["show-ref", "--verify", "--quiet", prefix + task["branch"]],
+                                                      check=False).returncode == 0 for prefix in refs):
+                        raise RegistryError("目标目录或分支已占用。预留任务：" + task["task_id"])
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    git.run(root, ["worktree", "add", "-b", task["branch"], str(target), base])
+                    needs_prepare = True
+            except Exception:
+                release_unstarted_if_absent(registry, root, task["task_id"], task["token"])
+                raise
     try:
-        child = invoke_workflow(target, forwarded, extra_env={RESERVATION_ENV: task["token"]})
-    except subprocess.TimeoutExpired as exc:
-        raise RegistryError("目标 start 执行超时，已保留任务以便核实或 task recover") from exc
-    if child.returncode:
-        raise RegistryError("目标 start 中断，保留任务以便恢复: " + child.stderr)
+        if needs_prepare:
+            prepare_checkout(target)
+        try:
+            child = invoke_workflow(target, forwarded, extra_env={RESERVATION_ENV: task["token"]})
+        except subprocess.TimeoutExpired as exc:
+            released = False
+            if reserved_active and task is not None:
+                check_root = target if target is not None and target.is_dir() and has_project_config(target) else root
+                try:
+                    released = release_unstarted_if_absent(registry, check_root, task["task_id"], task["token"])
+                except Exception:
+                    released = False
+            if released:
+                raise RegistryError("目标 start 执行超时，已释放未启动的任务预留") from exc
+            raise RegistryError("目标 start 执行超时，已保留任务以便核实或 task recover") from exc
+        if child.returncode:
+            released = False
+            if reserved_active and task is not None:
+                check_root = target if target is not None and target.is_dir() and has_project_config(target) else root
+                try:
+                    released = release_unstarted_if_absent(registry, check_root, task["task_id"], task["token"])
+                except Exception:
+                    released = False
+            if released:
+                raise RegistryError("目标 start 中断，已释放未启动的任务预留: " + child.stderr)
+            raise RegistryError("目标 start 中断，保留任务以便恢复: " + child.stderr)
+    except RegistryError:
+        raise
+    except Exception:
+        if reserved_active and task is not None:
+            check_root = target if target is not None and target.is_dir() and has_project_config(target) else root
+            try:
+                release_unstarted_if_absent(registry, check_root, task["task_id"], task["token"])
+            except Exception:
+                pass
+        raise
     output = json.loads(child.stdout)
     return {**output, "workflow_id": task["workflow_id"], "worktree": str(target), "base_commit": base,
             "entrypoint": str(primary / "workflow-monitor.exe"), "next": "使用项目入口 --project <工作区路径> 继续"}
@@ -463,25 +535,15 @@ def owns_checkout(root, workflow):
 
 
 def validate_exploration_start(root, args, base, *, working_tree=False):
-    from ...core.stage_versions import stage_versions
     config = settings(root)
     relative = config.get("maintenance_store", {}).get("journal", "maintenance/events.jsonl")
     journal = git.run(root, ["show", f"{base}:{relative}"], check=False)
     if journal.returncode:
         raise RegistryError("已提交的 main 缺少维护基线，请先完成安装与提交")
-    events = (load_events(root / relative) if working_tree else
-              [validate_event(json.loads(line)) for line in journal.stdout.splitlines() if line.strip()])
-    stages = stage_versions(events, "base")
-    active = [item for item in stages if item.get("status") == "active"]
-    choice = getattr(args, "stage", "auto")
-    if choice == "new":
-        new_stage = getattr(args, "new_stage", None)
-        if not isinstance(new_stage, dict) or not all(new_stage.get(name) for name in ("title", "goal", "acceptance")) or not isinstance(new_stage["acceptance"], list) or set(new_stage) - {"title", "goal", "acceptance", "stage_id"}:
-            raise RegistryError("新篇章需要 title、goal 和 acceptance 列表")
-        if active and not (isinstance(getattr(args, "previous_stage", None), dict) and args.previous_stage.get("status") == "paused" and args.previous_stage.get("reason")):
-            raise RegistryError("基线存在活动篇章，创建新篇章前需要明确暂停原因")
-    elif choice not in {"auto", "none"} and not any(item["stage_id"] == choice for item in active):
-        raise RegistryError("指定篇章在已提交基线中不存在或未激活")
+    if not working_tree:
+        for line in journal.stdout.splitlines():
+            if line.strip():
+                validate_event(json.loads(line))
 
 
 def recover_start(root, task):
@@ -553,15 +615,6 @@ def change_lifecycle(root, task_id, status, *, reason, evidence=None, next_steps
     registry.record_events(Path(task["path"]), events, worktree_id=task["worktree_id"])
     sync_registry_events(registry)
     return {"task_id": task_id, "state": status, "worktree": task["path"]}
-
-
-def assert_integratable(root, branch):
-    data = snapshot(root, sync=False)
-    if not data:
-        return
-    pending = [c for c in data["conflicts"] if c["requires_user_decision"] and c["status"] == "pending" and any(s["branch"] == branch for s in c["sources"])]
-    if pending:
-        raise RegistryError("相关研究分歧尚待用户确认: " + ", ".join(c["conflict_id"] for c in pending))
 
 
 def process_identity(pid):
@@ -640,9 +693,36 @@ def snapshot(root, *, sync=True, registry=None):
         if archived:
             issues = []
         tasks.append({"task_id": row["task_id"], "workflow_id": row.get("workflow_id"), "kind": record.get("declaration", {}).get("kind"), "track": record.get("git", {}).get("track"), "worktree_id": row["worktree_id"], "worktree": row["path"], "branch": row["branch"], "status": row["status"], "started_at": row["started_at"], "updated_at": row["updated_at"], "current_step": checkpoint.get("current_step", ""), "checkpoint": checkpoint, "workspace": workspace, "dirty": dirty, "verification": "状态待核实" if issues else "normal", "issues": issues, "baseline_commit": record.get("git", {}).get("base_head")})
-    from .worktree_conflicts import detect_conflicts
-    conflicts = detect_conflicts(registry, tasks)
-    return {"enabled": True, "tasks": tasks, "worktrees": trees, "conflicts": conflicts, "migration_in_progress": bool(registry.setting("migration_in_progress")), "migration_conflicts": registry.migration_conflicts(), "sync_failures": failures, "pending_events": len(registry.pending())}
+    managed_paths = {str(root.resolve()).casefold()}
+    for item in workflows.values():
+        if item.get("path"):
+            try:
+                managed_paths.add(str(Path(item["path"]).resolve()).casefold())
+            except OSError:
+                pass
+    for item in tasks:
+        if item.get("worktree"):
+            try:
+                managed_paths.add(str(Path(item["worktree"]).resolve()).casefold())
+            except OSError:
+                pass
+    enriched_trees = []
+    external_worktrees = []
+    for tree in trees:
+        if tree.get("bare"):
+            continue
+        tree_copy = dict(tree)
+        try:
+            tree_key = str(Path(tree["path"]).resolve()).casefold()
+        except OSError:
+            tree_key = str(tree.get("path", "")).casefold()
+        is_managed = tree_key in managed_paths
+        tree_copy["managed"] = is_managed
+        if not is_managed:
+            tree_copy["status"] = "external"
+            external_worktrees.append(tree_copy)
+        enriched_trees.append(tree_copy)
+    return {"enabled": True, "tasks": tasks, "worktrees": enriched_trees, "external_worktrees": external_worktrees, "migration_in_progress": bool(registry.setting("migration_in_progress")), "sync_failures": failures, "pending_events": len(registry.pending())}
 
 
 def remove(root, task_id, *, confirmed=False):

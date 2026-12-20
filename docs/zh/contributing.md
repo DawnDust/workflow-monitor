@@ -4,7 +4,7 @@
 
 ## 架构
 
-Python 应用分为 core、application、infrastructure 和 UI 四层，依赖方向向内；UI 不直接拥有持久化或系统进程能力。除非另有明确批准的迁移方案，否则公共 CLI、WebView2 bridge、事件 Schema 3 和既有项目数据必须保持兼容。
+Python 应用分为 core、application、infrastructure 和 UI 四层，依赖方向向内；UI 不直接拥有持久化或系统进程能力。除非另有明确批准的迁移方案，否则公共 CLI、WebView2 bridge、事件 Schema 6 和既有项目数据必须保持兼容；历史旧事件类型在账本回放时作为 no-op 兼容接受。
 
 ## 文档
 

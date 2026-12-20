@@ -28,7 +28,6 @@ from project_hooks.infrastructure.persistence.read_model import (
     git_state_summary,
     is_auxiliary_task_id,
     is_publication_step,
-    stage_freshness_warning,
 )
 from project_hooks.infrastructure.persistence.store import SCHEMA_VERSION, append_events, ensure_database, load_events, new_event, record_events, rebuild
 from project_hooks.infrastructure.system.verification import (
@@ -198,10 +197,6 @@ class ProjectHooksSqliteTests(unittest.TestCase):
 
     def start(self, task_id: str, *extra: str, commit: str = "never", check: bool = True) -> subprocess.CompletedProcess[str]:
         extra_args = list(extra)
-        if "--track" in extra_args:
-            track = extra_args[extra_args.index("--track") + 1]
-            if track != "stable" and "--without-stage-reason" not in extra_args:
-                extra_args += ["--without-stage-reason", "legacy exploration fixture"]
         return self.hooks("start", task_id, "--kind", "analysis", "--scope", "test database workflow",
                           "--acceptance", "workflow behaves deterministically", "--git-commit", commit,
                           "--task-size", "large" if commit == "always" else "small",
@@ -212,14 +207,12 @@ class ProjectHooksSqliteTests(unittest.TestCase):
                    "--next", "continue testing", "--blocker", "none")
 
     def end(self, task_id: str, *, state: str | None = None,
-            stage_review: str | None = "reviewed-no-change",
+            stage_review: str | None = None,
             check: bool = True) -> subprocess.CompletedProcess[str]:
         args = ["end", task_id, "--result", "completed",
                 "--note", "test completed", "--evidence", "unit test"]
         if state:
             args += ["--attempt-state", state]
-        if stage_review:
-            args += ["--stage-review", stage_review]
         return self.hooks(*args, check=check)
 
     def commit_all(self, message: str) -> None:
@@ -251,6 +244,14 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         self.assertNotEqual(self.hooks("end", "--result", "completed", "--note", "No active", check=False).returncode, 0)
 
     def test_context_views_preserve_full_contract_and_finish_blockers(self) -> None:
+        from project_hooks.infrastructure.config_paths import resolve_config_path
+        config_path = resolve_config_path(self.root)
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        config["verification_commands"] = {
+            suite: {"argv": [sys.executable, "scripts/run_tests.py", suite], "timeout_seconds": 30}
+            for suite in ("fast", "full")
+        }
+        config_path.write_text(json.dumps(config), encoding="utf-8")
         self.start("20260914_view_test_001")
         (self.root / "project_hooks/changed.py").write_text("value = 1\n", encoding="utf-8")
         original = json.loads(self.hooks("context", "--format", "json").stdout)
@@ -260,9 +261,10 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         gate = json.loads(self.hooks("context", "--view", "verification", "--format", "json").stdout)
         self.assertEqual(brief["task"]["acceptance"], full["active_task"]["acceptance"])
         self.assertEqual(gate["blockers"], full["finish_preflight"]["blockers"])
+        self.assertTrue(any("VERIFICATION" in item["code"] for item in gate["blockers"]), gate["blockers"])
         failed = self.hooks("end", "--result", "completed", "--note", "Not tested", "--current-step", "Ready", "--compact", check=False)
         self.assertNotEqual(failed.returncode, 0)
-        self.assertIn("VERIFICATION", failed.stderr)
+        self.assertIn("PH-D300", failed.stderr)
 
     def test_compact_checkpoint_and_attempt_keep_task_identity(self) -> None:
         self.start("20260914_compact_experiment_001", "--track", "experiment", "--topic", "compact")
@@ -295,19 +297,20 @@ class ProjectHooksSqliteTests(unittest.TestCase):
     def test_install_rebuilds_database_and_context_is_available(self) -> None:
         database = self.root / ".project_hooks/maintenance.sqlite3"
         self.assertFalse(database.exists())
-        (self.root / "resources/reports/.gitkeep").unlink()
-        (self.root / "resources/reports").rmdir()
+        (self.root / "resources/notes/.gitkeep").unlink(missing_ok=True)
+        if (self.root / "resources/notes").is_dir():
+            (self.root / "resources/notes").rmdir()
         missing = self.hooks(check=False)
         self.assertNotEqual(missing.returncode, 0)
         self.assertIn(".\\workflow-monitor.exe install", missing.stderr)
         self.assertIn(".\\workflow-monitor.exe check", missing.stderr)
         self.hooks("install")
         self.assertTrue(database.exists())
-        self.assertTrue((self.root / "resources/reports/.gitkeep").is_file())
+        self.assertTrue((self.root / "resources/notes/.gitkeep").is_file())
         overview = self.hooks().stdout
         self.assertIn("项目概览", overview)
-        self.assertIn("项目描述：", overview)
-        self.assertIn("当前研究篇章", overview)
+        self.assertIn("当前目标：", overview)
+        self.assertIn("探索概览", overview)
         self.assertIn("状态：", overview)
         self.assertIn("活动任务：", overview)
         self.assertIn("当前阻塞：", overview)
@@ -319,8 +322,8 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         self.assertNotIn("## 工作断点", output)
         self.assertIn("## 真实断点", output)
         context = json.loads(self.hooks("context", "--format", "json").stdout)
-        self.assertEqual(context["git_state"]["relation"], "unavailable")
-        self.assertEqual(context["research_attention"], [])
+        self.assertEqual(context["git_state"]["relation"], "local")
+        self.assertNotIn("research_attention", context)
         self.assertEqual(self.git("config", "--local", "--get", "core.hooksPath").stdout.strip(), ".githooks")
 
     def test_v4_checkpoint_is_single_source_and_exposes_field_sources(self) -> None:
@@ -371,42 +374,6 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         ):
             rejected = self.hooks(*argv, check=False)
             self.assertNotEqual(rejected.returncode, 0, argv)
-
-    def test_exploration_without_stage_is_blocked_before_branch_or_event(self) -> None:
-        before = (self.root / "maintenance/events.jsonl").read_bytes()
-        rejected = self.hooks(
-            "start", "20260811_stage_bad_v4_001", "--scope", "reject invalid explicit stage",
-            "--git-commit", "never", "--task-size", "small",
-            "--track", "experiment", "--topic", "stage-bad", "--stage", "missing-stage", check=False,
-        )
-        self.assertNotEqual(rejected.returncode, 0)
-        self.assertEqual(self.git("branch", "--show-current").stdout.strip(), "main")
-        self.assertEqual((self.root / "maintenance/events.jsonl").read_bytes(), before)
-
-        direct = self.hooks(
-            "start", "20260811_stage_draft_v4_001", "--scope", "allow exploration without stage",
-            "--git-commit", "never", "--task-size", "small",
-            "--track", "experiment", "--topic", "stage-draft", "--compact",
-        )
-        self.assertEqual(direct.returncode, 0, direct.stderr)
-        direct_payload = json.loads(direct.stdout)
-        self.assertEqual(direct_payload["branch"], "experiment/stage-draft")
-        self.assertEqual(len(direct.stdout.strip().splitlines()), 1)
-        self.end("20260811_stage_draft_v4_001")
-        self.commit_all("direct exploration")
-        self.git("switch", "main")
-
-        allowed = self.start(
-            "20260811_stage_bypass_v4_001", "--track", "experiment", "--topic", "stage-bypass",
-            "--without-stage-reason", "isolated spike",
-        )
-        self.assertEqual(json.loads(allowed.stdout)["branch"], "experiment/stage-bypass")
-        attempt = next(
-            item for item in load_events(self.root / "maintenance/events.jsonl")
-            if item["event_type"] == "attempt.started" and item["payload"]["attempt_id"] == "20260811_stage_bypass_v4_001"
-        )
-        self.assertEqual(attempt["payload"]["without_stage_reason"], "isolated spike")
-        self.assertNotIn("goal", attempt["payload"])
 
     def test_same_timestamp_rebuild_preserves_declaration_before_attempt(self) -> None:
         database = self.root / ".project_hooks/same-time.sqlite3"
@@ -462,6 +429,14 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         )
 
     def test_receipts_become_stale_when_software_inputs_change(self) -> None:
+        from project_hooks.infrastructure.config_paths import resolve_config_path
+        config_path = resolve_config_path(self.root)
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        config["verification_commands"] = {
+            suite: {"argv": [sys.executable, "scripts/run_tests.py", suite], "timeout_seconds": 30}
+            for suite in ("fast", "full")
+        }
+        config_path.write_text(json.dumps(config), encoding="utf-8")
         task_id = "20260811_receipt_stale_v4_001"
         self.start(task_id)
         runner = self.root / "scripts/run_tests.py"
@@ -482,37 +457,6 @@ class ProjectHooksSqliteTests(unittest.TestCase):
             self.root, task_id, profile="auto", changed_paths=["project_hooks/core/events.py"],
         )
         self.assertEqual({item["reason"] for item in stale["problems"]}, {"stale", "missing"})
-
-    def test_stage_review_auto_defaults_and_cannot_claim_false_update(self) -> None:
-        setup_id = "20260811_stage_setup_v4_001"
-        self.start(setup_id)
-        self.update_state()
-        self.hooks(
-            "stage", "start", "schema-v4", "--title", "Schema v4", "--goal", "converge state",
-            "--acceptance", "projection is single source",
-        )
-        self.end(setup_id)
-        task_id = "20260811_stage_review_v4_001"
-        self.start(task_id, "--stage", "schema-v4")
-        self.update_state()
-        false_update = self.hooks(
-            "end", task_id, "--result", "completed",
-            "--note", "reviewed", "--stage-review", "updated", check=False,
-        )
-        self.assertNotEqual(false_update.returncode, 0)
-        self.assertIn("找不到本任务产生的研究篇章事件", false_update.stderr)
-        finished = self.end(task_id, stage_review=None)
-        self.assertEqual(json.loads(finished.stdout)["stage_review"]["result"], "reviewed-no-change")
-
-        edit_id = "20260811_stage_review_v4_002"
-        self.start(edit_id, "--stage", "schema-v4")
-        self.hooks("stage", "update", "schema-v4", "--summary", "updated summary")
-        self.update_state()
-        false_no_change = self.end(edit_id, stage_review="reviewed-no-change", check=False)
-        self.assertNotEqual(false_no_change.returncode, 0)
-        self.assertIn("必须选择 updated", false_no_change.stderr)
-        auto_updated = self.end(edit_id, stage_review=None)
-        self.assertEqual(json.loads(auto_updated.stdout)["stage_review"]["result"], "updated")
 
     def test_ensure_database_recreates_v3_numbered_legacy_schema_and_preserves_active_task(self) -> None:
         database = self.root / ".project_hooks/legacy.sqlite3"
@@ -565,19 +509,22 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         )
 
         connection = ensure_database(database, journal)
-        columns = {
-            row[1] for row in connection.execute("PRAGMA table_info(attempts)").fetchall()
-        }
-        attempt = connection.execute(
-            "SELECT stage_id FROM attempts WHERE attempt_id='task-v3'"
-        ).fetchone()
-        active = connection.execute(
-            "SELECT task_id FROM active_tasks WHERE task_id='active-legacy'"
-        ).fetchone()
-        connection.close()
+        try:
+            columns = {
+                row[1] for row in connection.execute("PRAGMA table_info(attempts)").fetchall()
+            }
+            attempt = connection.execute(
+                "SELECT track, topic FROM attempts WHERE attempt_id='task-v3'"
+            ).fetchone()
+            active = connection.execute(
+                "SELECT task_id FROM active_tasks WHERE task_id='active-legacy'"
+            ).fetchone()
+        finally:
+            connection.close()
 
-        self.assertTrue({"stage_id", "current_step", "progress", "next_step"} <= columns)
-        self.assertEqual(attempt[0], "current-stage")
+        self.assertTrue({"current_step", "progress", "next_step"} <= columns)
+        self.assertNotIn("stage_id", columns)
+        self.assertEqual(tuple(attempt), ("research", "schema-rebuild"))
         self.assertEqual(active[0], "active-legacy")
 
     def test_record_events_preserves_journal_when_projection_fails(self) -> None:
@@ -633,7 +580,7 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         args = cli_module.build_parser().parse_args([
             "start", "20260801_atomic_start_001", "--kind", "analysis",
             "--scope", "verify atomic exploration start", "--acceptance", "no residue",
-            "--track", "research", "--topic", "atomic-start", "--task-size", "small",
+            "--track", "experiment", "--topic", "atomic-start", "--task-size", "small",
             "--git-commit", "never",
         ])
         real_rebuild = rebuild
@@ -658,7 +605,7 @@ class ProjectHooksSqliteTests(unittest.TestCase):
                 with self.assertRaises(cli_module.WorkflowError):
                     cli_module.start_task(args)
             self.assertEqual(self.git("branch", "--show-current").stdout.strip(), "main")
-            self.assertFalse(self.git("show-ref", "--verify", "refs/heads/research/atomic-start", check=False).returncode == 0)
+            self.assertFalse(self.git("show-ref", "--verify", "refs/heads/experiment/atomic-start", check=False).returncode == 0)
             self.assertEqual((self.root / "maintenance/events.jsonl").read_bytes(), before)
             connection = ensure_database(
                 self.root / ".project_hooks/maintenance.sqlite3",
@@ -950,7 +897,7 @@ class ProjectHooksSqliteTests(unittest.TestCase):
 
     def test_task_details_aggregate_explorations_and_events(self) -> None:
         task_id = "20260723_task_detail_001"
-        self.start(task_id, "--track", "research", "--topic", "task-detail")
+        self.start(task_id, "--track", "experiment", "--topic", "task-detail")
         self.update_state("task details ready")
         self.hooks("report", "--hypothesis", "task links are sufficient", "--evidence", "records share task id",
                    "--conclusion", "aggregation is deterministic")
@@ -960,7 +907,7 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         model = MaintenanceReadModel(
             self.root / ".project_hooks/maintenance.sqlite3",
             self.root / "maintenance/events.jsonl",
-            lambda: "research/task-detail",
+            lambda: "experiment/task-detail",
         )
         detail = model.dashboard_snapshot()["task_details"][task_id]
         self.assertEqual(detail["goal"], "test database workflow")
@@ -973,176 +920,9 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         self.assertNotIn("commit", kinds)
         self.assertTrue(all(item["task_id"] == task_id for item in detail["related"]))
 
-    def test_project_stage_and_attempt_progress_are_structured(self) -> None:
-        stable_id = "20260801_stage_setup_001"
-        self.start(stable_id)
-        profile = json.loads(self.hooks(
-            "project", "update", "--description", "A structured research project",
-            "--big-goal", "Keep research auditable",
-        ).stdout)
-        self.assertEqual(profile["big_goal"], "Keep research auditable")
-        stage = json.loads(self.hooks(
-            "stage", "start", "validation", "--title", "Validation",
-            "--goal", "Validate the workflow", "--acceptance", "All checks pass",
-        ).stdout)
-        self.assertEqual(stage["status"], "active")
-        self.hooks(
-            "stage", "update", "validation", "--summary", "Core path implemented",
-            "--current-step", "Run branch experiment", "--next-step", "Review evidence",
-        )
-        duplicate = self.hooks(
-            "stage", "start", "other", "--title", "Other", "--goal", "Other goal",
-            "--acceptance", "Done", check=False,
-        )
-        self.assertIn("已有 active 研究篇章", duplicate.stderr)
-        self.update_state("stage profile ready")
-        self.end(stable_id)
-        self.commit_all("record project profile and stage")
-        self.git("update-ref", "refs/remotes/origin/main", self.git("rev-parse", "HEAD").stdout.strip())
-
-        attempt_id = "20260801_stage_attempt_001"
-        self.start(attempt_id, "--track", "research", "--topic", "stage-progress")
-        self.update_state("attempt progress recorded")
-        self.hooks(
-            "report", "--current-step", "Calibrate model",
-            "--progress", "Baseline completed", "--next", "Run corner cases",
-        )
-        updated = json.loads(self.hooks("attempt", "show").stdout)
-        self.assertEqual(updated["stage_id"], "validation")
-        self.assertEqual(updated["current_step"], "Calibrate model")
-        self.assertEqual(updated["progress"], "Baseline completed")
-        self.end(attempt_id, state="active")
-        self.commit_all("record active stage exploration")
-        self.git("switch", "main")
-
-        context = MaintenanceReadModel(
-            self.root / ".project_hooks/maintenance.sqlite3",
-            self.root / "maintenance/events.jsonl",
-            lambda: "main",
-        ).context()
-        self.assertEqual(context["project_profile"]["description"], "A structured research project")
-        self.assertEqual(context["current_stage"]["stage_id"], "validation")
-        projected = next(item for item in context["active_attempts"] if item["attempt_id"] == attempt_id)
-        self.assertEqual(projected["next_step"], "Run corner cases")
-
-        blocker_id = "20260801_stage_block_001"
-        self.start(blocker_id)
-        blocked_closure = self.hooks(
-            "stage", "update", "validation", "--status", "paused",
-            "--pause-kind", "temporary-closure", "--pause-note", "Enough evidence for now",
-            check=False,
-        )
-        self.assertIn("active 探索", blocked_closure.stderr)
-        blocked = self.hooks(
-            "stage", "update", "validation", "--status", "completed",
-            "--summary", "Done", "--evidence", "tests", check=False,
-        )
-        self.assertIn("active 探索", blocked.stderr)
-        self.update_state("stage remains active")
-        self.end(blocker_id)
-
-    def test_research_chapter_revision_pause_switch_resume_and_seal(self) -> None:
-        task_id = "20260813_chapter_nonlinear_001"
-        self.start(task_id)
-        self.hooks("stage", "start", "chapter-a", "--title", "Chapter A",
-                   "--goal", "Iterate on a hypothesis", "--acceptance", "Evidence converges")
-        missing_summary = self.hooks(
-            "stage", "update", "chapter-a", "--revision", "New evidence changed the model",
-            "--evidence", "experiment-a", check=False)
-        self.assertIn("--summary", missing_summary.stderr)
-        missing_evidence = self.hooks(
-            "stage", "update", "chapter-a", "--revision", "New evidence changed the model",
-            "--summary", "Model B is now preferred", check=False)
-        self.assertIn("--evidence", missing_evidence.stderr)
-        revised = json.loads(self.hooks(
-            "stage", "update", "chapter-a", "--revision", "New evidence rejected model A",
-            "--summary", "Model B is now preferred", "--evidence", "experiment-a").stdout)
-        self.assertEqual(revised["revision"], "New evidence rejected model A")
-        missing_pause = self.hooks("stage", "update", "chapter-a", "--status", "paused", check=False)
-        self.assertIn("--pause-kind", missing_pause.stderr)
-        self.hooks("stage", "update", "chapter-a", "--status", "paused",
-                   "--pause-kind", "temporary-closure", "--pause-note", "Sufficient for now")
-        self.hooks("stage", "start", "chapter-b", "--title", "Chapter B",
-                   "--goal", "Investigate another question", "--acceptance", "Question reviewed")
-        blocked_resume = self.hooks("stage", "update", "chapter-a", "--status", "active", check=False)
-        self.assertIn("已有 active 研究篇章", blocked_resume.stderr)
-        self.hooks("stage", "update", "chapter-b", "--status", "paused",
-                   "--pause-kind", "interruption", "--pause-note", "Return to chapter A")
-        self.hooks("stage", "update", "chapter-a", "--status", "active")
-        shown = json.loads(self.hooks("stage", "show", "chapter-a", "--format", "json").stdout)
-        self.assertEqual(shown["summary"], "Model B is now preferred")
-        self.assertEqual(shown["revisions"][0]["evidence"], ["experiment-a"])
-        self.assertEqual(shown["pause"]["kind"], "temporary-closure")
-        self.hooks("stage", "update", "chapter-a", "--status", "completed",
-                   "--summary", "Evidence converged", "--evidence", "final-review")
-        sealed = self.hooks("stage", "update", "chapter-a", "--status", "active", check=False)
-        self.assertIn("completed 研究篇章不能再更新", sealed.stderr)
-        self.update_state("nonlinear chapter semantics verified")
-        self.end(task_id, stage_review="updated")
-
-    def test_legacy_pause_rebuilds_without_inventing_pause_semantics(self) -> None:
-        task_id = "20260813_chapter_legacy_pause_001"
-        self.start(task_id)
-        self.hooks("stage", "start", "legacy-pause", "--title", "Legacy pause",
-                   "--goal", "Keep old journals readable", "--acceptance", "Projection is compatible")
-        event = new_event(
-            "stage.state_changed", branch="main", task_id=task_id,
-            payload={"stage_id": "legacy-pause", "status": "paused"},
-            timezone="Asia/Shanghai", event_id="legacy-stage-pause",
-        )
-        event["schema_version"] = 4
-        append_events(
-            self.root / "maintenance/events.jsonl", self.root / ".project_hooks", [event],
-        )
-        rebuild(
-            self.root / ".project_hooks/maintenance.sqlite3",
-            self.root / "maintenance/events.jsonl",
-        ).close()
-        context = MaintenanceReadModel(
-            self.root / ".project_hooks/maintenance.sqlite3",
-            self.root / "maintenance/events.jsonl",
-            lambda: "main",
-        ).context()
-        self.assertIsNone(context["current_stage"])
-        self.assertEqual(context["latest_stage"]["pause"]["kind"], "legacy")
-        rendered = self.hooks("context", "--format", "markdown").stdout
-        self.assertIn("历史暂停", rendered)
-        self.assertIn("旧日志未记录", rendered)
-        self.update_state("legacy pause compatibility verified")
-        self.end(task_id, stage_review="updated")
-
-    def test_stage_validation_and_legacy_projects_do_not_infer_profile(self) -> None:
-        context = MaintenanceReadModel(
-            self.root / ".project_hooks/maintenance.sqlite3",
-            self.root / "maintenance/events.jsonl",
-            lambda: "main",
-        ).context()
-        self.assertIsNone(context["project_profile"])
-        self.assertIsNone(context["current_stage"])
-        self.assertIn("project update", action_overview_text(context))
-
-        task_id = "20260801_stage_rules_001"
-        self.start(task_id)
-        invalid = self.hooks(
-            "stage", "start", "Bad_Name", "--title", "Bad", "--goal", "Bad",
-            "--acceptance", "Bad", check=False,
-        )
-        self.assertIn("stage_id", invalid.stderr)
-        too_long = self.hooks(
-            "project", "update", "--description", "x" * 501, check=False,
-        )
-        self.assertIn("500", too_long.stderr)
-        self.update_state("validation checked")
-        self.end(task_id)
-
-
-
-
-
-
     def test_search_index_includes_exploration_records(self) -> None:
         task_id = "20260723_search_index_001"
-        self.start(task_id, "--track", "research", "--topic", "search-index")
+        self.start(task_id, "--track", "experiment", "--topic", "search-index")
         self.update_state("search index complete")
         self.hooks("report", "--hypothesis", "search is complete", "--evidence", "all kinds mapped",
                    "--conclusion", "shared index works")
@@ -1150,7 +930,7 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         snapshot = MaintenanceReadModel(
             self.root / ".project_hooks/maintenance.sqlite3",
             self.root / "maintenance/events.jsonl",
-            lambda: "research/search-index",
+            lambda: "experiment/search-index",
         ).dashboard_snapshot()
         self.assertEqual({"task", "exploration"}, {item["kind"] for item in snapshot["search_index"]})
         exploration = next(item for item in snapshot["search_index"] if item["kind"] == "exploration")
@@ -1214,9 +994,9 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         self.assertFalse(result["network_actions_performed"])
 
     def test_validated_exploration_can_be_archived_after_squash_merge(self) -> None:
-        branch = "research/integrated-success"
+        branch = "experiment/integrated-success"
         task_id = "20260722_integrated_success_001"
-        self.start(task_id, "--track", "research", "--topic", "integrated-success")
+        self.start(task_id, "--track", "experiment", "--topic", "integrated-success")
         self.update_state("validated and ready")
         self.hooks("report", "--hypothesis", "hypothesis holds", "--evidence", "independent checks passed",
                    "--conclusion", "validated")
@@ -1228,35 +1008,35 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         self.git("merge", "--squash", branch)
         self.commit_all("squash merge successful exploration")
         self.git("update-ref", "refs/remotes/origin/main", "HEAD")
-        self.git("branch", "-m", branch, "archive/research/integrated-success")
+        self.git("branch", "-m", branch, "archive/experiment/integrated-success")
 
         stable = "20260722_archive_success_001"
         started = self.start(stable, check=False)
         self.assertEqual(started.returncode, 0, started.stderr)
         self.update_state("record successful exploration archival")
         archive_result = self.hooks(
-            "exploration", "archive-validated", "archive/research/integrated-success",
+            "exploration", "archive-validated", "archive/experiment/integrated-success",
             check=False,
         )
         self.assertEqual(archive_result.returncode, 0, archive_result.stderr)
         archived = json.loads(archive_result.stdout)
         self.assertEqual(archived["state"], "validated")
-        self.assertEqual(archived["branch"], "archive/research/integrated-success")
+        self.assertEqual(archived["branch"], "archive/experiment/integrated-success")
         self.assertEqual(archived["commit"], exploration_commit)
         self.assertTrue(archived["archived"])
-        self.assertEqual(self.git("show-ref", "--verify", "--quiet", "refs/heads/archive/research/integrated-success", check=False).returncode, 0)
-        self.assertNotEqual(self.git("show-ref", "--verify", "--quiet", "refs/heads/research/integrated-success", check=False).returncode, 0)
+        self.assertEqual(self.git("show-ref", "--verify", "--quiet", "refs/heads/archive/experiment/integrated-success", check=False).returncode, 0)
+        self.assertNotEqual(self.git("show-ref", "--verify", "--quiet", "refs/heads/experiment/integrated-success", check=False).returncode, 0)
 
         events = load_events(self.root / "maintenance/events.jsonl")
         archive_events = [event for event in events
                           if event["event_type"] == "attempt.archived"
-                          and event["payload"].get("archive_branch") == "archive/research/integrated-success"]
+                          and event["payload"].get("archive_branch") == "archive/experiment/integrated-success"]
         self.assertEqual(len(archive_events), 1)
         self.assertEqual(archive_events[0]["payload"]["disposition"], "validated-integrated")
         self.assertEqual(archive_events[0]["payload"]["integrated_commit"], exploration_commit)
 
         repeated = json.loads(self.hooks(
-            "exploration", "archive-validated", "archive/research/integrated-success",
+            "exploration", "archive-validated", "archive/experiment/integrated-success",
         ).stdout)
         self.assertTrue(repeated["already_recorded"])
         self.update_state("archive event recorded")
@@ -1268,7 +1048,9 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         ).dashboard_snapshot()
         archived_record = next(
             item for item in snapshot["search_index"]
-            if item["kind"] == "exploration" and item["branch"] == "archive/research/integrated-success"
+            if item["kind"] == "exploration"
+            and item["branch"] == branch
+            and "archive/experiment/integrated-success" in item["search_text"]
         )
         self.assertEqual(archived_record["summary"], "validated")
         self.assertEqual(archived_record["status"], "已归档")
@@ -1311,7 +1093,9 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         self.assertEqual({item["task_id"] for item in events[:2]}, {first_task, second_task})
         recorded = [
             event for event in load_events(self.root / "maintenance/events.jsonl")
-            if event["event_type"] == "exploration.recorded" and event["branch"] == branch
+            if event["event_type"] == "attempt.state_changed"
+            and event["branch"] == branch
+            and event["payload"].get("state") == "validated"
         ]
         self.assertEqual(len(recorded), 2)
 
@@ -1411,7 +1195,7 @@ class ProjectHooksSqliteTests(unittest.TestCase):
 
     def test_validated_attempt_requires_all_evidence_fields(self) -> None:
         task_id = "20260722_missing_001"
-        self.start(task_id, "--track", "research", "--topic", "missing-proof")
+        self.start(task_id, "--track", "experiment", "--topic", "missing-proof")
         finished = self.hooks("end", task_id, "--compact")
         self.assertEqual(finished.returncode, 0, finished.stderr)
         self.assertEqual(len(finished.stdout.strip().splitlines()), 1)
@@ -1430,7 +1214,7 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         self.hooks("end", "20260722_stable_reject_001", "--compact")
 
     def test_branch_switch_is_detected(self) -> None:
-        self.start("20260722_switch_001", "--track", "sandbox", "--topic", "switch-check")
+        self.start("20260722_switch_001", "--track", "experiment", "--topic", "switch-check")
         self.git("switch", "main")
         for command in (("status",), ("pre-commit",)):
             result = self.hooks(*command, check=False)
@@ -1439,16 +1223,16 @@ class ProjectHooksSqliteTests(unittest.TestCase):
 
     def test_unsafe_exploration_starts_fail_without_active_task(self) -> None:
         (self.root / "dirty.txt").write_text("dirty", encoding="utf-8")
-        result = self.start("20260722_dirty_001", "--track", "research", "--topic", "dirty", check=False)
+        result = self.start("20260722_dirty_001", "--track", "experiment", "--topic", "dirty", check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(json.loads(self.hooks("status").stdout)["active"])
         (self.root / "dirty.txt").unlink()
-        bad = self.start("20260722_bad_001", "--track", "research", "--topic", "Bad_Name", check=False)
+        bad = self.start("20260722_bad_001", "--track", "experiment", "--topic", "Bad_Name", check=False)
         self.assertNotEqual(bad.returncode, 0)
 
     def test_abandoning_a_task_does_not_mark_its_exploration_abandoned(self):
-        branch = "research/abandoned-display"
-        self.start("20260722_abandoned_display_001", "--track", "research", "--topic", "abandoned-display")
+        branch = "experiment/abandoned-display"
+        self.start("20260722_abandoned_display_001", "--track", "experiment", "--topic", "abandoned-display")
         self.hooks("task", "abandon", "--reason", "Explicitly abandoned fixture")
         snapshot = MaintenanceReadModel(
             self.root / ".project_hooks/maintenance.sqlite3",
@@ -1499,7 +1283,6 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         self.start(task)
         original = self.register_paper()
         self.hooks("catalog", "add", "--id", "note", "--kind", "theory", "--title", "Logical note")
-        self.hooks("catalog", "link", "note", "uses", "paper")
         target = self.root / "resources/translations/renamed.pdf"
         (self.root / original["path"]).rename(target)
         journal = (self.root / "maintenance/events.jsonl").read_bytes()
@@ -1514,7 +1297,7 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         self.assertEqual(updated["path"], "resources/translations/renamed.pdf")
         self.assertEqual(updated["metadata"]["sha256"], original["metadata"]["sha256"])
         context = json.loads(self.hooks("catalog", "context", "--format", "json").stdout)
-        self.assertEqual(context["relations"][0]["target_id"], "paper")
+        self.assertIn("items", context)
         events = self.events()
         self.assertTrue(any(e["payload"].get("reconciliation") for e in events))
         self.assertEqual(json.loads(self.hooks("catalog", "scan").stdout)["changes"], [])
@@ -1575,45 +1358,12 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         self.assertEqual(finished["result"], "completed")
         self.assertTrue(finished["pending_resources"])
         self.assertEqual(finished["git"]["status"], "committed")
-        self.assertNotEqual(self.hooks("check", check=False).returncode, 0)
+        check_result = self.hooks("check", check=False)
+        self.assertEqual(check_result.returncode, 0, check_result.stderr)
+        check_payload = json.loads(check_result.stdout)
+        self.assertTrue(check_payload["warnings"])
+        self.assertTrue(check_payload["catalog_health"]["missing_files"])
         self.assertFalse(any(e["event_type"] == "task.finished" and e["payload"]["result"] == "abandoned" for e in self.events()))
-
-    def test_missing_direct_dependency_blocks_completed_and_allows_explicit_blocked(self):
-        previous = "20260930_dependencies_001"
-        self.start(previous)
-        self.register_paper("input")
-        self.hooks("catalog", "add", "--id", "logical", "--kind", "theory", "--title", "Logical")
-        self.hooks("catalog", "link", "logical", "uses", "input")
-        self.end(previous)
-        (self.root / "resources/source/paper.pdf").unlink()
-        current = "20260930_blocked_001"
-        self.start(current, "--kind", "docs", "--depends-on", "catalog:logical")
-        failed = self.end(current, check=False)
-        self.assertNotEqual(failed.returncode, 0)
-        self.assertIn("直接依赖缺失", failed.stderr)
-        self.assertTrue(json.loads(self.hooks("status").stdout)["active"])
-        result = json.loads(self.hooks("end", "--result", "blocked", "--note", "Waiting for input",
-            "--blocker", "Missing paper", "--evidence", "resources/source/paper.pdf is absent",
-            "--next", "Restore the input and restart work", "--compact").stdout)
-        self.assertEqual(result["result"], "blocked")
-        self.assertTrue(result["resource_blockers"])
-        self.assertFalse(json.loads(self.hooks("status").stdout)["active"])
-
-    def test_new_relation_to_baseline_missing_input_blocks_task_finish(self):
-        previous = "20260930_relation_seed_001"
-        self.start(previous)
-        self.register_paper("input")
-        self.hooks("catalog", "add", "--id", "logical", "--kind", "theory", "--title", "Logical")
-        self.end(previous)
-        self.commit_all("register relation input")
-        (self.root / "resources/source/paper.pdf").unlink()
-        current = "20260930_relation_001"
-        self.start(current, "--kind", "docs")
-        self.hooks("catalog", "link", "logical", "uses", "input")
-        failed = self.end(current, check=False)
-        self.assertNotEqual(failed.returncode, 0)
-        self.assertIn("直接依赖缺失", failed.stderr)
-        self.assertTrue(json.loads(self.hooks("status").stdout)["active"])
 
     def test_scan_keeps_existing_optionally_registered_spark_active(self):
         self.start("20260930_scan_spark_001")
@@ -1754,30 +1504,16 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         ).stdout)
         self.assertEqual(updated["tags"], ["core"])
 
-        linked = self.hooks(
-            "catalog", "link", paper_item["item_id"], "supports", theory_id,
-            "--note", "提供理论依据", check=False,
-        )
-        self.assertEqual(linked.returncode, 0, linked.stderr)
-        relation = json.loads(linked.stdout)
         context = self.hooks(
             "catalog", "context", "--id", theory_id, "--format", "markdown"
         ).stdout
         self.assertIn("# 科研资料上下文", context)
         self.assertIn("核心理论", context)
-        self.assertIn("supports", context)
-        related = json.loads(self.hooks(
-            "catalog", "list", "--related-to", theory_id, "--format", "json"
-        ).stdout)
-        self.assertEqual([item["item_id"] for item in related], [paper_item["item_id"]])
 
         archived = json.loads(self.hooks("catalog", "archive", data_item["item_id"]).stdout)
         self.assertEqual(archived["status"], "archived")
         restored = json.loads(self.hooks("catalog", "restore", data_item["item_id"]).stdout)
         self.assertEqual(restored["status"], "active")
-        self.assertTrue(json.loads(self.hooks(
-            "catalog", "unlink", relation["relation_id"]
-        ).stdout)["removed"])
 
         paper.unlink()
         missing = json.loads(self.hooks("catalog", "scan").stdout)
@@ -1787,20 +1523,9 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         ).stdout)["item"]
         self.assertEqual(missing_item["status"], "missing")
 
-        contradiction = json.loads(self.hooks(
-            "catalog", "link", paper_item["item_id"], "contradicts", theory_id,
-            "--note", "conflicting evidence",
-        ).stdout)
         attention_context = json.loads(self.hooks("context", "--format", "json").stdout)
-        self.assertEqual(
-            [item["code"] for item in attention_context["research_attention"][:2]],
-            ["REGISTERED_RESOURCE_MISSING", "EXPLICIT_EVIDENCE_CONTRADICTION"],
-        )
-        self.assertIn(paper_item["item_id"], attention_context["research_attention"][0]["source_ids"])
-        self.assertEqual(attention_context["research_attention"][1]["source_ids"], [contradiction["relation_id"]])
-        attention_markdown = self.hooks("context", "--format", "markdown").stdout
-        self.assertIn("[REGISTERED_RESOURCE_MISSING]", attention_markdown)
-        self.assertIn("[EXPLICIT_EVIDENCE_CONTRADICTION]", attention_markdown)
+        self.assertNotIn("research_attention", attention_context)
+        self.assertNotIn("reviews", attention_context)
 
         outside = Path(self.temp.name) / "outside.pdf"
         outside.write_bytes(b"outside")
@@ -1841,10 +1566,12 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         spark = self.root / "resources/sparks/free-idea.md"
         spark.write_text("# Unconstrained idea\n", encoding="utf-8")
 
-        failed = self.hooks("check", check=False)
-        self.assertNotEqual(failed.returncode, 0)
-        self.assertIn("未索引文件", failed.stderr)
-        self.assertNotIn("free-idea.md", failed.stderr)
+        check_result = self.hooks("check", check=False)
+        self.assertEqual(check_result.returncode, 0, check_result.stderr)
+        check_payload = json.loads(check_result.stdout)
+        warning_text = "\n".join(check_payload["warnings"])
+        self.assertIn("未索引文件", warning_text)
+        self.assertNotIn("free-idea.md", warning_text)
         scanned = json.loads(self.hooks("catalog", "scan").stdout)
         self.assertEqual(scanned["scanned_files"], 2)
         items = json.loads(self.hooks("catalog", "list", "--format", "json").stdout)
@@ -1854,7 +1581,8 @@ class ProjectHooksSqliteTests(unittest.TestCase):
             "--path", "resources/sparks/free-idea.md",
         ).stdout)
         self.assertEqual(registered_spark["kind"], "spark")
-        self.assertEqual(self.hooks("check", check=False).returncode, 0)
+        clean_check = json.loads(self.hooks("check").stdout)
+        self.assertEqual(clean_check["warnings"], [])
 
         loose = self.root / "loose.pdf"
         loose.write_bytes(b"loose")
@@ -1929,7 +1657,8 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         finally:
             connection.close()
         context = json.loads(self.hooks("context", "--format", "json").stdout)
-        self.assertEqual(context["state"]["goal"], "legacy")
+        self.assertIn("state", context)
+        self.assertTrue(any(e["event_id"] == "legacy-v1" for e in self.events()))
         connection = sqlite3.connect(database)
         try:
             self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
@@ -2076,7 +1805,7 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         self.update_state("main breakpoint")
         self.end(main_task)
         self.commit_all("main state")
-        self.start("20260722_branchstate_001", "--track", "research", "--topic", "branch-state")
+        self.start("20260722_branchstate_001", "--track", "experiment", "--topic", "branch-state")
         self.update_state("branch breakpoint")
         self.end("20260722_branchstate_001", state="active")
         self.commit_all("branch state")
@@ -2088,7 +1817,7 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         self.update_state("newer main breakpoint")
         self.end(second_main)
         self.commit_all("advance main state")
-        merged = self.git("merge", "--no-commit", "--no-ff", "research/branch-state", check=False)
+        merged = self.git("merge", "--no-commit", "--no-ff", "experiment/branch-state", check=False)
         self.assertEqual(merged.returncode, 0, merged.stderr)
         main_context = json.loads(self.hooks("context", "--format", "json").stdout)
         self.assertEqual(main_context["state"]["breakpoint"], "newer main breakpoint")
@@ -2237,7 +1966,7 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         results = [process.communicate(timeout=20) + (process.returncode,) for process in processes]
         self.assertEqual(sorted(item[2] for item in results), [0, 1])
         failure = next(item[1] for item in results if item[2] == 1)
-        self.assertIn("PID=", failure)
+        self.assertTrue("PID=" in failure or "已有活动任务" in failure, failure)
 
     def test_end_retry_does_not_duplicate_finished_event(self) -> None:
         task_id = "20260801_retry_end_001"
@@ -2268,24 +1997,6 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         finally:
             connection.close()
 
-    def test_end_requires_and_records_explicit_stage_review(self) -> None:
-        setup_task = "20260801_stage_setup_001"
-        self.start(setup_task)
-        self.hooks(
-            "stage", "start", "validation", "--title", "Validation",
-            "--goal", "Validate workflow", "--acceptance", "All tests pass",
-        )
-        self.update_state()
-        setup_result = json.loads(self.end(setup_task).stdout)
-        self.assertNotIn("warnings", setup_result)
-
-        task_id = "20260801_stage_reminder_001"
-        self.start(task_id, "--stage", "validation")
-        self.update_state()
-        result = json.loads(self.end(task_id).stdout)
-        self.assertEqual(result["stage_review"]["result"], "reviewed-no-change")
-        self.assertEqual(result["stage_review"]["stage_id"], "validation")
-
     def test_catalog_dry_run_previews_succeed_without_active_task_or_side_effects(self) -> None:
         from project_hooks.infrastructure.config_paths import resolve_installation_path
         from project_hooks.infrastructure.persistence.transaction import mutation_lock
@@ -2300,17 +2011,20 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         self.end(setup_task)
         self.assertFalse(json.loads(self.hooks("status").stdout)["active"])
 
-        # Reproduce production friction: unregistered SVGs + a moved registered file, with no active task.
+        # Reproduce production friction: unregistered markdown reports + a moved registered file, with no active task.
         for idx in range(1, 5):
-            (self.root / f"resources/reports/fig{idx}.svg").write_text(f"<svg id='{idx}'/>", encoding="utf-8")
+            (self.root / f"resources/reports/report{idx}.md").write_text(
+                f"# Report {idx}\n\nDry-run preview report content.\n", encoding="utf-8",
+            )
         (self.root / moved_source["path"]).rename(self.root / "resources/translations/moved-paper.pdf")
         outside = Path(self.temp.name) / "preview-ingest.pdf"
         outside.write_bytes(b"%PDF-preview-ingest")
 
-        # Confirm check reports the unregistered files.
-        failed_check = self.hooks("check", check=False)
-        self.assertNotEqual(failed_check.returncode, 0)
-        self.assertIn("catalog scan", failed_check.stderr)
+        # Confirm check reports the unregistered files as non-blocking warnings.
+        check_result = self.hooks("check", check=False)
+        self.assertEqual(check_result.returncode, 0, check_result.stderr)
+        check_payload = json.loads(check_result.stdout)
+        self.assertIn("catalog scan", "\n".join(check_payload["warnings"]))
 
         journal = self.root / "maintenance/events.jsonl"
         journal_before = journal.read_bytes()
@@ -2329,7 +2043,7 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         self.assertTrue(scan_preview["dry_run"])
         changes = {(c["action"], c["path"]) for c in scan_preview["changes"]}
         for idx in range(1, 5):
-            self.assertIn(("add", f"resources/reports/fig{idx}.svg"), changes)
+            self.assertIn(("add", f"resources/reports/report{idx}.md"), changes)
         self.assertIn(("reconcile", "resources/translations/moved-paper.pdf"), changes)
 
         # 2. catalog bulk-update --dry-run succeeds without an active task.
@@ -2383,3 +2097,98 @@ class ProjectHooksSqliteTests(unittest.TestCase):
         rejected_scan = self.hooks("catalog", "scan", check=False)
         self.assertNotEqual(rejected_scan.returncode, 0)
         self.assertIn("没有活动任务", rejected_scan.stderr)
+
+    def test_legacy_ledger_replay_rebuild_check_and_context(self) -> None:
+        self.hooks("install")
+        journal = self.root / "maintenance/events.jsonl"
+        runtime_dir = self.root / ".project_hooks"
+        legacy_events = [
+            new_event("stage.started", branch="main", task_id="legacy-1",
+                      payload={"stage_id": "s1", "title": "Legacy", "goal": "g", "acceptance": ["a"]},
+                      timezone="Asia/Shanghai"),
+            new_event("stage.updated", branch="main", task_id="legacy-1",
+                      payload={"stage_id": "s1", "summary": "updated"},
+                      timezone="Asia/Shanghai"),
+            new_event("stage.revised", branch="main", task_id="legacy-1",
+                      payload={"stage_id": "s1", "revision": "rev", "summary": "revised"},
+                      timezone="Asia/Shanghai"),
+            new_event("stage.state_changed", branch="main", task_id="legacy-1",
+                      payload={"stage_id": "s1", "status": "completed"},
+                      timezone="Asia/Shanghai"),
+            new_event("review.recorded", branch="main", task_id="legacy-1",
+                      payload={"object": "stage:s1", "result": "reviewed-no-change"},
+                      timezone="Asia/Shanghai"),
+            new_event("review.coverage_completed", branch="main", task_id="legacy-1",
+                      payload={"review_id": "rev-1"},
+                      timezone="Asia/Shanghai"),
+            new_event("catalog.relation_upserted", branch="main", task_id="legacy-1",
+                      payload={"relation_id": "r1", "source_id": "a", "target_id": "b", "relation_type": "uses"},
+                      timezone="Asia/Shanghai"),
+            new_event("catalog.relation_removed", branch="main", task_id="legacy-1",
+                      payload={"relation_id": "r1"},
+                      timezone="Asia/Shanghai"),
+            new_event("project.profile_updated", branch="main", task_id="legacy-1",
+                      payload={"description": "legacy project", "big_goal": "legacy goal"},
+                      timezone="Asia/Shanghai"),
+            new_event("project_state.updated", branch="main", task_id="legacy-1",
+                      payload={"status": "completed", "goal": "legacy goal", "judgment": "ok",
+                               "breakpoint": "done", "next_steps": [], "blocker": "none"},
+                      timezone="Asia/Shanghai"),
+            new_event("legacy.project_state_imported", branch="main", task_id="legacy-1",
+                      payload={"source": "legacy.md"},
+                      timezone="Asia/Shanghai"),
+            new_event("handoff.recorded", branch="main", task_id="legacy-1",
+                      payload={"task": "legacy handoff", "result": "completed"},
+                      timezone="Asia/Shanghai"),
+            new_event("exploration.recorded", branch="research/legacy-topic", task_id="legacy-r",
+                      payload={"goal": "legacy research", "result": "validated", "evidence": "notes"},
+                      timezone="Asia/Shanghai"),
+            new_event("conflict.resolved", branch="sandbox/legacy-spike", task_id="legacy-s",
+                      payload={"conflict_id": "c1", "decision": "keep main"},
+                      timezone="Asia/Shanghai"),
+            new_event("attempt.started", branch="research/legacy-topic", task_id="legacy-r",
+                      payload={"attempt_id": "att-r", "goal": "historic research", "base_commit": "0" * 40,
+                               "track": "research", "topic": "legacy-topic"},
+                      timezone="Asia/Shanghai"),
+            new_event("attempt.started", branch="sandbox/legacy-spike", task_id="legacy-s",
+                      payload={"attempt_id": "att-s", "goal": "historic sandbox", "base_commit": "0" * 40,
+                               "track": "sandbox", "topic": "legacy-spike"},
+                      timezone="Asia/Shanghai"),
+        ]
+        append_events(journal, runtime_dir, legacy_events)
+
+        rebuilt = self.hooks("db", "rebuild")
+        self.assertEqual(rebuilt.returncode, 0, rebuilt.stderr)
+
+        db_path = runtime_dir / "maintenance.sqlite3"
+        connection = sqlite3.connect(db_path)
+        try:
+            tables = {row[0] for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()}
+            dropped = {"stages", "catalog_relations", "project_profile", "project_state", "handoffs", "explorations"}
+            self.assertEqual(tables & dropped, set())
+            attempt_cols = {row[1] for row in connection.execute("PRAGMA table_info(attempts)").fetchall()}
+            self.assertNotIn("stage_id", attempt_cols)
+        finally:
+            connection.close()
+
+        checked = self.hooks("check")
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+
+        ctx_raw = self.hooks("context", "--format", "json")
+        self.assertEqual(ctx_raw.returncode, 0, ctx_raw.stderr)
+        ctx = json.loads(ctx_raw.stdout)
+        for removed in ("current_stage", "stages", "latest_stage", "stage_versions",
+                        "stage_version_conflicts", "stage_freshness_warning",
+                        "project_profile", "research_attention", "reviews", "review_summary"):
+            self.assertNotIn(removed, ctx)
+        self.assertIn("state", ctx)
+        self.assertIn("attempts", ctx)
+        self.assertIn("recent_handoffs", ctx)
+        self.assertEqual({a["branch"] for a in ctx["attempts"]},
+                         {"research/legacy-topic", "sandbox/legacy-spike"})
+
+        brief = self.hooks("context", "--view", "brief", "--format", "markdown")
+        self.assertEqual(brief.returncode, 0, brief.stderr)
+        self.assertIn("# 工作上下文", brief.stdout)

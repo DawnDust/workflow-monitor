@@ -1,9 +1,19 @@
+import json
 import os
 import tempfile
 import unittest
 from pathlib import Path
 
 from project_hooks.infrastructure.system.folder_index import folder_index, render_folder_index
+from project_hooks.infrastructure.system.resource_layout import (
+    DEFAULT_IGNORE_DIR_GLOBS,
+    DEFAULT_IGNORE_EXTENSIONS,
+    catalog_consistency_issues,
+    catalog_ignore_rules,
+    is_ignored_resource_path,
+    resource_directory_snapshot,
+)
+from project_hooks.infrastructure.system.resource_reconciliation import reconcile_plan
 
 
 class FolderIndexTests(unittest.TestCase):
@@ -93,3 +103,94 @@ class FolderIndexTests(unittest.TestCase):
         result = folder_index(linked_root, [], [])
         self.assertEqual(result["entries"], {})
         self.assertIn("error", result)
+
+    def test_asset_dirs_and_image_extensions_are_auto_ignored(self):
+        self.assertEqual(catalog_ignore_rules(), (DEFAULT_IGNORE_DIR_GLOBS, DEFAULT_IGNORE_EXTENSIONS))
+        self.assertTrue(is_ignored_resource_path("resources/theory/notes/fig_assets/plot.csv"))
+        self.assertTrue(is_ignored_resource_path("resources/theory/notes/fig_assets/"))
+        self.assertTrue(is_ignored_resource_path("resources/theory/notes/assets/readme.txt"))
+        self.assertTrue(is_ignored_resource_path("resources/theory/notes/diagram.PNG"))
+        self.assertTrue(is_ignored_resource_path("resources/theory/notes/chart.svg"))
+        self.assertFalse(is_ignored_resource_path("resources/theory/notes/my_assets_note.md"))
+        self.assertFalse(is_ignored_resource_path("resources/theory/notes/paper.md"))
+
+        notes = self.root / "resources/theory/notes"
+        (notes / "paper.md").write_text("paper", encoding="utf-8")
+        (notes / "diagram.png").write_bytes(b"png")
+        (notes / "chart.SVG").write_text("<svg/>", encoding="utf-8")
+        (notes / "fig_assets").mkdir()
+        (notes / "fig_assets/data.csv").write_text("1,2", encoding="utf-8")
+        (notes / "assets").mkdir()
+        (notes / "assets/helper.md").write_text("asset", encoding="utf-8")
+
+        result = folder_index(self.root, [], [])
+        folder_paths = {f["path"] for f in result["folders"]}
+        self.assertNotIn("resources/theory/notes/fig_assets", folder_paths)
+        self.assertNotIn("resources/theory/notes/assets", folder_paths)
+        note_names = {entry["name"] for entry in result["entries"]["resources/theory/notes"]}
+        self.assertEqual(note_names, {"paper.md"})
+
+        snapshot = {d["path"]: d for d in resource_directory_snapshot(self.root, [], [])}
+        self.assertNotIn("resources/theory/notes/fig_assets", snapshot)
+        self.assertEqual(snapshot["resources/theory/notes"]["unindexed_files"], ["resources/theory/notes/paper.md"])
+
+        issues = catalog_consistency_issues(self.root, [], [])
+        unindexed = [i["path"] for i in issues if i["code"] == "RESOURCE_UNINDEXED"]
+        self.assertEqual(unindexed, ["resources/theory/notes/paper.md"])
+
+    def test_custom_catalog_ignore_config_override(self):
+        notes = self.root / "resources/theory/notes"
+        (notes / "fig_assets").mkdir()
+        (notes / "fig_assets/data.csv").write_text("1,2", encoding="utf-8")
+        (notes / "diagram.png").write_bytes(b"png")
+        (notes / "scratch_tmp").mkdir()
+        (notes / "scratch_tmp/draft.md").write_text("tmp", encoding="utf-8")
+        (notes / "old.bak").write_text("bak", encoding="utf-8")
+
+        custom_cfg = {"catalog": {"ignore_dir_globs": ["scratch_*"], "ignore_extensions": [".bak"]}}
+        self.assertEqual(catalog_ignore_rules(custom_cfg), (("scratch_*",), (".bak",)))
+        self.assertTrue(is_ignored_resource_path("resources/theory/notes/scratch_tmp/draft.md", custom_cfg))
+        self.assertTrue(is_ignored_resource_path("resources/theory/notes/old.bak", custom_cfg))
+        self.assertFalse(is_ignored_resource_path("resources/theory/notes/diagram.png", custom_cfg))
+        self.assertFalse(is_ignored_resource_path("resources/theory/notes/fig_assets/data.csv", custom_cfg))
+
+        # Write workflow.json and verify automatic loading when config=None.
+        cfg_path = self.root / ".workflow-monitor/workflow.json"
+        cfg_path.parent.mkdir(parents=True)
+        cfg_path.write_text(json.dumps(custom_cfg), encoding="utf-8")
+
+        issues = catalog_consistency_issues(self.root, [], [])
+        unindexed = sorted(i["path"] for i in issues if i["code"] == "RESOURCE_UNINDEXED")
+        self.assertEqual(
+            unindexed,
+            ["resources/theory/notes/diagram.png", "resources/theory/notes/fig_assets/data.csv"],
+        )
+        index = folder_index(self.root, [], [])
+        folder_paths = {f["path"] for f in index["folders"]}
+        self.assertIn("resources/theory/notes/fig_assets", folder_paths)
+        self.assertNotIn("resources/theory/notes/scratch_tmp", folder_paths)
+
+    def test_reconcile_plan_skips_ignored_assets_and_acknowledged_missing(self):
+        notes = self.root / "resources/theory/notes"
+        (notes / "fig_assets").mkdir()
+        (notes / "fig_assets/doc.md").write_text("same", encoding="utf-8")
+        (notes / "doc.png").write_bytes(b"png")
+        items = [
+            {
+                "item_id": "ack-missing",
+                "kind": "theory",
+                "path": "resources/theory/notes/gone.md",
+                "status": "active",
+                "metadata": {"missing_acknowledged": True, "missing_ack_reason": "external archive"},
+            },
+            {
+                "item_id": "active-missing",
+                "kind": "theory",
+                "path": "resources/theory/notes/doc.md",
+                "status": "active",
+                "metadata": {},
+            },
+        ]
+        plan = reconcile_plan(self.root, items)
+        self.assertEqual([entry["item_id"] for entry in plan["items"]], ["active-missing"])
+        self.assertEqual(plan["items"][0]["candidates"], [])

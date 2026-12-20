@@ -23,6 +23,9 @@ class ProjectDatabase:
     def integrity(self) -> str:
         return str(self._connection.execute("PRAGMA integrity_check").fetchone()[0])
 
+    def user_version(self) -> int:
+        return int(self._connection.execute("PRAGMA user_version").fetchone()[0])
+
     def active_task_ids(self) -> list[str]:
         rows = self._connection.execute(
             "SELECT task_id FROM active_tasks ORDER BY started_at, task_id"
@@ -85,65 +88,15 @@ class ProjectDatabase:
             "SELECT * FROM catalog_folders ORDER BY path, folder_id"
         ).fetchall()]
 
-    def catalog_relations(self) -> list[dict]:
-        return [dict(row) for row in self._connection.execute(
-            "SELECT * FROM catalog_relations ORDER BY updated_at DESC, relation_id"
-        ).fetchall()]
-
     def catalog_item_exists(self, item_id: str) -> bool:
         return self._connection.execute(
             "SELECT 1 FROM catalog_items WHERE item_id=?", (item_id,),
         ).fetchone() is not None
 
-    def catalog_relation_exists(self, relation_id: str) -> bool:
-        return self._connection.execute(
-            "SELECT 1 FROM catalog_relations WHERE relation_id=?", (relation_id,),
-        ).fetchone() is not None
-
-    def project_profile(self, branch: str) -> dict | None:
-        row = self._connection.execute(
-            "SELECT * FROM project_profile WHERE branch=?", (branch,),
-        ).fetchone()
-        return dict(row) if row else None
-
-    def stages(self, limit: int | None = None) -> list[dict]:
-        rows = self._connection.execute(
-            "SELECT * FROM stages ORDER BY sequence DESC"
-        ).fetchall()
-        values = [dict(row) for row in rows]
-        return values if limit is None else values[:limit]
-
-    def stage(self, stage_id: str) -> dict | None:
-        row = self._connection.execute(
-            "SELECT * FROM stages WHERE stage_id=?", (stage_id,),
-        ).fetchone()
-        return dict(row) if row else None
-
-    def active_stage(self) -> dict | None:
-        row = self._connection.execute(
-            "SELECT * FROM stages WHERE status='active' ORDER BY sequence DESC LIMIT 1"
-        ).fetchone()
-        return dict(row) if row else None
-
-    def next_stage_sequence(self) -> int:
-        return int(self._connection.execute(
-            "SELECT COALESCE(MAX(sequence), 0) + 1 FROM stages"
-        ).fetchone()[0])
-
     def attempt_states(self) -> list[dict]:
         return [dict(row) for row in self._connection.execute(
-            "SELECT stage_id, branch, state FROM attempts"
+            "SELECT branch, state FROM attempts"
         ).fetchall()]
-
-    def project_state(self, branch: str, *, fallback_to_main: bool = False) -> dict | None:
-        row = self._connection.execute(
-            "SELECT * FROM project_state WHERE branch=?", (branch,),
-        ).fetchone()
-        if row is None and fallback_to_main and branch != "main":
-            row = self._connection.execute(
-                "SELECT * FROM project_state WHERE branch='main'"
-            ).fetchone()
-        return dict(row) if row else None
 
     def has_finished_receipt(self, branch: str, attempt_state: str) -> bool:
         return self._connection.execute(
@@ -184,26 +137,49 @@ def integrity_check(connection: sqlite3.Connection) -> str:
     return ProjectDatabase(connection).integrity()
 
 
+def open_readonly(path: Path, *, timeout: float = 2.0) -> sqlite3.Connection:
+    """Open an existing SQLite database strictly read-only (?mode=ro with immutable fallback)."""
+    base_uri = path.resolve().as_uri()
+    busy_ms = max(0, int(timeout * 1000))
+    last_error: sqlite3.OperationalError | None = None
+    for uri in (f"{base_uri}?mode=ro", f"{base_uri}?mode=ro&immutable=1"):
+        connection = None
+        try:
+            connection = sqlite3.connect(uri, uri=True, timeout=timeout)
+            connection.row_factory = sqlite3.Row
+            if "immutable=1" not in uri:
+                connection.execute(f"PRAGMA busy_timeout={busy_ms}")
+            return connection
+        except sqlite3.OperationalError as exc:
+            if connection is not None:
+                connection.close()
+            last_error = exc
+    if last_error is not None:
+        raise last_error
+    raise sqlite3.OperationalError(f"无法以只读模式打开数据库: {path}")
+
+
 def latest_active_task_id(path: Path) -> str | None:
     if not path.is_file():
         return None
-    connection = sqlite3.connect(path, timeout=5)
+    connection = None
     try:
+        connection = open_readonly(path, timeout=5)
         row = connection.execute(
             "SELECT task_id FROM active_tasks ORDER BY started_at DESC LIMIT 1"
         ).fetchone()
         return str(row[0]) if row else None
-    except sqlite3.DatabaseError:
+    except (OSError, sqlite3.DatabaseError):
         return None
     finally:
-        connection.close()
+        if connection is not None:
+            connection.close()
 
 
 def verification_snapshot(path: Path, expected_journal_hash: str) -> dict:
     connection = None
     try:
-        uri = path.resolve().as_uri() + "?mode=ro"
-        connection = sqlite3.connect(uri, uri=True, timeout=2)
+        connection = open_readonly(path, timeout=2)
         integrity = connection.execute("PRAGMA integrity_check").fetchone()[0]
         event_count = connection.execute("SELECT COUNT(*) FROM events").fetchone()[0]
         stored = connection.execute("SELECT value FROM meta WHERE key='journal_hash'").fetchone()

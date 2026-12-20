@@ -1,31 +1,31 @@
-# 稳定维护与科研探索
+# 稳定维护与并行实验
 
-Workflow Monitor 将行为明确的稳定维护与存在不确定性的科研探索分开。
+Workflow Monitor 通过两条轨道将行为明确的稳定维护与存在不确定性的并行实验分开：`stable` 与 `experiment`。
 
 ## 稳定维护
 
-文档、已知缺陷修复、常规重构和行为明确的改动使用 `stable` 轨道并留在 `main`。任务记录目标、验收条件、进展、证据、最终判决和交接。
+文档、已知缺陷修复、常规重构和行为明确的改动使用 `stable` 轨道并留在 `main`。
 
-## 科研与实验
+## 并行实验
 
-新理论、算法、架构或不确定行为使用 `research`、`experiment` 或 `sandbox`，并指定主题。每次探索包含分支、假设、证据、结论和处置状态。验证通过后可以准备 Squash PR，但合并必须等待用户明确批准。
+新理论、算法、架构或不确定行为使用 `experiment` 轨道并指定 `--topic <slug>`，在 `.worktrees/` 下的独立关联工作树中开展。每次实验记录分支、可选的假设/证据/结论以及处置状态。验证通过后可以准备 Squash PR，但合并必须等待用户明确批准。
 
 ## 典型生命周期
 
-1. 读取动态上下文和相关仓库规范。
-2. 以范围和验收条件开始任务。
-3. 在正确的稳定或探索轨道工作。
-4. 更新结构化进度；新证据改变判断时，在研究篇章内追加修订记录。
-5. 运行规定测试和完整性检查。
-6. 以证据、判决和准确下一步结束任务。
+单次闭环（默认）：
 
-程序崩溃不代表可以删除状态。应使用恢复命令继续，或在说明原因后明确放弃任务。
+1. 启动任务：`.\workflow-monitor.exe start --track stable --scope "..." --compact`（或 `--track experiment --topic <slug>`）。
+2. 执行修改（在 `.worktrees/<name>` 目录内运行时会自动识别当前工作树，显式 `--project <路径>` 仍可覆盖）。
+3. 一步收尾：`.\workflow-monitor.exe end --compact`。`pre-commit` 不再要求先执行 `report`。
 
-## 研究篇章、灵感与资料
+较长的多批任务可在关键节点按需运行 `report --verify fast --compact`。若在 `.workflow-monitor/workflow.json` 配置了 `verification_commands`（及可选 `verification_inputs`），验证将按配置自动执行；`verification_commands` 为空时干净跳过。
 
-大目标通过非线性的研究篇章组织。一个篇章可以反复推进、包含多轮探索、暂停后让另一篇章插入，并在之后恢复。`paused` 明确区分“暂时中断”和“暂时收束”；暂时收束仍可重启，只有 `completed` 才永久封存。新证据推翻旧判断时，修订记录以追加事件保存原因、最新篇章概况和证据，它属于篇章内部的判断演化，不是独立决策系统。
+程序崩溃不代表可以删除状态。应使用 `task recover` 恢复，或在说明原因后执行 `task abandon --reason "..."`。
 
-科研资料进入 `resources/` 的标准子目录并通过 catalog 登记；`resources/sparks/` 保存自由 Markdown 灵感，登记是可选的。`check` 验证已登记文件和索引一致，但不会因未登记灵感失败。
-任务开始时保存既有资料问题。`start/report/end` 的 `--depends-on catalog:<ID>` 或 `--depends-on path:<相对路径>` 登记直接依赖，`--deliverable` 使用同样格式声明交付物，均可重复提供或通过结构化输入填报。无关且未恶化的既有资料问题不阻止 completed，在回执中保留待处理；新问题、交付物和直接依赖缺失仍阻止完成。全局 check 继续报告全部问题，事件和数据库完整性门禁不关闭。
+## 灵感与资料
 
-确实受阻时，使用 `end --result blocked --note <说明> --blocker <原因> --evidence <证据> --next <恢复条件>`；未完成的验证如实保存。命令失败保留活动任务，只在用户明确放弃时使用 task abandon。修复均通过命令或结构化服务追加事件，历史 abandoned 及既有日志行不改写。
+科研资料放在精简预设目录（`resources/plans/`、`resources/notes/`、`resources/sparks/`）或已登记自定义目录；程序代码与运行输出放在根目录 `program/`，不登记为资料。
+
+Catalog 采用文档级索引，默认自动忽略 `*_assets`、`assets`、`__pycache__` 及常见图片扩展名（可通过 `workflow.json` 的 `catalog.ignore_dir_globs` 与 `catalog.ignore_extensions` 自定义）。`check` 实行分层检查：历史既有的缺失与未索引文档仅作非阻塞警告，已知缺失项可通过 `catalog acknowledge-missing <id> [--reason ...] [--clear]` 确认。
+
+确实受阻时，使用 `end --result blocked --note <说明> --blocker <原因> --evidence <证据> --next <恢复条件>`；未完成的验证如实保存。修复通过命令追加事件，历史日志行不改写。

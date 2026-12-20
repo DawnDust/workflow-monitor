@@ -17,24 +17,8 @@ def project_markdown(data):
     for item in data["tasks"]:
         values = [item["task_id"], item["status"], item["worktree"], item["branch"], item["current_step"], item["updated_at"], item["workspace"], "；".join(item["issues"]) or "正常"]
         lines.append("|" + "|".join(str(value).replace("|", "\\|").replace("\n", " ") for value in values) + "|")
-    lines.extend(["", f"待同步事件：{data['pending_events']}；重叠对象：{len(data['conflicts'])}；迁移冲突：{len(data['migration_conflicts'])}", ""])
-    for conflict in data["conflicts"]:
-        lines.append(f"- {conflict['object']}：{conflict['kind']} / {conflict['status']}；来源=" + ", ".join(source["task_id"] + " @ " + source["branch"] for source in conflict["sources"]))
+    lines.extend(["", f"待同步事件：{data['pending_events']}", ""])
     return "\n".join(lines) + "\n"
-
-
-def _compact_conflict(item: dict) -> dict:
-    return {
-        "conflict_id": item.get("conflict_id"),
-        "object": item.get("object"),
-        "kind": item.get("kind"),
-        "status": item.get("status"),
-        "requires_user_decision": bool(item.get("requires_user_decision")),
-        "sources": [
-            {"task_id": src.get("task_id"), "branch": src.get("branch"), "workflow_id": src.get("workflow_id")}
-            for src in (item.get("sources") or [])
-        ],
-    }
 
 
 def _compact_workflow_item(item: dict) -> dict:
@@ -52,6 +36,12 @@ def _compact_workflow_item(item: dict) -> dict:
             "current_step": active.get("current_step"),
         } if active else None,
     }
+    if item.get("managed") is False:
+        entry["managed"] = False
+    if item.get("stale_worktree_dir"):
+        entry["stale_worktree_dir"] = True
+        if item.get("remediation_command"):
+            entry["remediation_command"] = item["remediation_command"]
     return {k: v for k, v in entry.items() if k == "current_task" or v is not None}
 
 
@@ -69,7 +59,6 @@ def _compact_workflow_show(data: dict) -> dict:
     ]
     changes = data.get("changes") or []
     state = (data.get("action_matrix") or {}).get("state") or {}
-    pending_conflicts = [_compact_conflict(c) for c in (data.get("conflicts") or []) if c.get("status") == "pending"]
     result = {
         "workflow": wf,
         "workspace_available": bool(data.get("workspace_available")),
@@ -78,7 +67,6 @@ def _compact_workflow_show(data: dict) -> dict:
         "recent_history": history,
         "changes_count": len(changes),
         "changes": changes[:20],
-        "pending_conflicts": pending_conflicts,
     }
     if state.get("lifecycle_step"):
         result["lifecycle_step"] = state["lifecycle_step"]
@@ -102,14 +90,20 @@ def dispatch(runtime, args):
         if args.workflow_command == "show":
             detail = workflow_snapshot(root, args.workflow_id)
             return True, detail if getattr(args, "full", False) else _compact_workflow_show(detail)
-        return True, close_workflow(root, args.workflow_id, cleanup=args.cleanup, confirmed=args.confirmed)
+        return True, close_workflow(
+            root,
+            args.workflow_id,
+            cleanup=args.cleanup,
+            confirmed=args.confirmed,
+            force=getattr(args, "force", False),
+        )
     if args.command == "worktree" and args.worktree_command == "list":
         registry = registry_for(root)
         if not registry:
             return True, [{"worktree_id": "main", "branch": runtime.current_branch(), "path": str(root)}]
         return True, service.list_worktrees(root)
     registry = registry_for(root)
-    relevant = args.command in {"worktree", "events", "conflict"} or (args.command in {"status", "context"} and args.all) or (args.command == "task" and (registry or args.task_command in {"pause", "resume", "heartbeat"} or getattr(args, "task_id", None)))
+    relevant = args.command in {"worktree", "events"} or (args.command in {"status", "context"} and args.all) or (args.command == "task" and (registry or args.task_command in {"pause", "resume", "heartbeat"} or getattr(args, "task_id", None)))
     if not relevant:
         return False, None
     if not registry:
@@ -122,7 +116,12 @@ def dispatch(runtime, args):
             task = registry.task(args.task_id)
             if not task:
                 raise RegistryError("任务不存在")
-            return True, close_workflow(root, task["workflow_id"], cleanup=True, confirmed=args.confirmed)
+            closed = close_workflow(root, task["workflow_id"], cleanup=True, confirmed=args.confirmed)
+            return True, {
+                **closed,
+                "deprecated_alias": "worktree remove",
+                "replacement": f"workflow close {task['workflow_id']} --cleanup --confirmed",
+            }
         return True, service.remove(root, args.task_id, confirmed=args.confirmed)
     if args.command == "task":
         task = registry.task(args.task_id) if args.task_id else registry.active(root)
@@ -157,27 +156,6 @@ def dispatch(runtime, args):
             return True, runtime.task_recover(args)
         return True, runtime.task_abandon(args)
     data = service.snapshot(root)
-    if args.command == "conflict":
-        if args.conflict_command == "list":
-            if getattr(args, "full", False):
-                return True, data["conflicts"]
-            return True, [_compact_conflict(item) for item in data["conflicts"] if item.get("status") == "pending"]
-        conflict = next((item for item in data["conflicts"] if item["conflict_id"] == args.conflict_id), None)
-        if not conflict:
-            raise RegistryError("冲突已经变化或不存在，请重新查询")
-        if args.conflict_command == "show":
-            return True, conflict
-        if not args.confirmed:
-            raise RegistryError("内容取舍必须先由用户确认，再提交 --confirmed")
-        if conflict["fingerprint"] != args.fingerprint:
-            raise RegistryError("来源版本已变化，请重新比较并确认")
-        decision = {"decision": args.decision, "reason": args.reason, "evidence": args.evidence, "confirmed_by": "user", "confirmed_at": service.now(), "fingerprint": args.fingerprint}
-        # Durable audit is written before marking the conflict resolved.
-        event = new_event("conflict.resolved", branch=runtime.current_branch(), task_id=(registry.active(root) or {}).get("task_id"), payload={"conflict_id": args.conflict_id, **decision}, timezone=runtime.config()["timezone"])
-        registry.record_events(root, [event])
-        registry.resolve(args.conflict_id, args.fingerprint, decision)
-        sync_registry_events(registry)
-        return True, {"conflict_id": args.conflict_id, "status": "resolved", "decision": decision, "next": "按确认方案通过 report/stage/catalog 追加内容修订；Git 合并另行确认"}
     if args.command == "status" and not getattr(args, "full", False):
         occupied = [
             {
@@ -188,21 +166,22 @@ def dispatch(runtime, args):
             for t in (data.get("tasks") or [])
             if t.get("status") in service.OCCUPIED
         ]
-        pending_conflicts = [
-            _compact_conflict(item) for item in (data.get("conflicts") or [])
-            if item.get("status") == "pending"
-        ]
         compact = {
             "enabled": data.get("enabled"),
             "tasks": occupied,
             "worktree_count": len(data.get("worktrees") or []),
-            "pending_conflicts_count": len(pending_conflicts),
             "pending_events": data.get("pending_events", 0),
         }
-        if pending_conflicts:
-            compact["pending_conflicts"] = pending_conflicts[:5]
-        if data.get("migration_conflicts"):
-            compact["migration_conflicts"] = data["migration_conflicts"]
+        if data.get("external_worktrees"):
+            compact["external_worktrees"] = [
+                {
+                    "path": item.get("path"),
+                    "branch": item.get("branch"),
+                    "status": item.get("status", "external"),
+                    "managed": False,
+                }
+                for item in data["external_worktrees"]
+            ]
         if data.get("sync_failures"):
             compact["sync_failures"] = data["sync_failures"]
         return True, compact

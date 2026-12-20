@@ -1,19 +1,32 @@
 # Advanced usage
 
-All commands run through the executable in the repository root.
+All commands run through the executable in the repository root. When invoked from inside `.worktrees/<name>`, the CLI auto-detects that linked worktree; pass `--project <path>` to override explicitly.
 
 ## Daily commands
 
 ```powershell
-.\workflow-monitor.exe context --format markdown
+.\workflow-monitor.exe context --view brief --format markdown
 .\workflow-monitor.exe start --help
 .\workflow-monitor.exe end --help
 .\workflow-monitor.exe check
+.\workflow-monitor.exe catalog acknowledge-missing <id> --reason "Moved externally"
+.\workflow-monitor.exe workflow close <workflow-ID> --cleanup
 .\workflow-monitor.exe diagnostics status
 .\workflow-monitor.exe diagnostics export
 ```
 
-Run `./workflow-monitor.exe --help-all` for the complete command tree and `<command> --help` for exact arguments.
+Run `.\workflow-monitor.exe --help-all` for the complete command tree and `<command> --help` for exact arguments.
+
+## Configurable verification and catalog ignores
+
+In `.workflow-monitor/workflow.json`:
+
+- `verification_commands`: mapping of suite names (e.g. `fast`, `full`, `release`) to commands; skipped cleanly when empty.
+- `verification_inputs`: optional `{ "prefixes": [...], "files": [...] }` scoping the verification input fingerprint.
+- `catalog.ignore_dir_globs`: directory globs ignored by catalog indexing (default `["*_assets", "assets", "__pycache__"]`).
+- `catalog.ignore_extensions`: file extensions ignored by catalog indexing (default `[".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".bmp", ".ico"]`).
+
+Setting either ignore list to `[]` disables that default ignore rule.
 
 ## Recovery
 
@@ -40,8 +53,8 @@ Use `--from-exe <path>` with `--check` to preview changes before applying a loca
 - `maintenance/events.jsonl` is the Git-tracked append-only event source.
 - `.project_hooks/maintenance.sqlite3` is a local rebuildable query projection.
 - `.project_hooks/active-task.json` is recoverable active-task state.
-- `resources/` stores registered project evidence and outputs.
-- `resources/sparks/` stores free-form Markdown ideas; catalog registration is optional.
+- `resources/` stores lean presets (`plans/`, `notes/`, `sparks/`) and registered custom folders.
+- `program/` stores code, dependencies, notebooks, and runtime outputs (never registered in the catalog).
 
 Do not manually rewrite historical event lines or edit SQLite.
 
@@ -57,4 +70,4 @@ gh attestation verify .\workflow-monitor.spdx.json --repo DawnDust/workflow-moni
 
 Compare the SHA-256 value with `release-manifest.json`. The manifest also states whether the executable was Authenticode-signed; unsigned builds remain supported and are disclosed explicitly.
 
-See [resource paths and folders](workbench.md#resource-paths-and-folders) for reconciliation, folder commands, dependencies and blocked completion.
+See [resource paths and folders](workbench.md#resource-paths-and-folders) for reconciliation, asset ignores, and blocked completion.

@@ -4,20 +4,28 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .resource_layout import (
-    RESOURCE_KIND_LABELS, bundle_contains, is_legacy_program_resource, is_simulation_bundle,
+    RESOURCE_KIND_LABELS, _effective_config, bundle_contains, is_legacy_program_resource, is_simulation_bundle,
     resource_directory_snapshot, resource_for_path,
 )
 from .resource_reconciliation import project_inventory
 
 
-def folder_index(root: Path, items: list[dict], folders: list[dict], *, include_entries: bool = True) -> dict:
+def folder_index(
+    root: Path,
+    items: list[dict],
+    folders: list[dict],
+    *,
+    include_entries: bool = True,
+    config: dict | None = None,
+) -> dict:
     root = root.resolve()
+    cfg = _effective_config(root, config)
     resource_root = root / "resources"
     try:
         resource_root.resolve().relative_to(root)
     except ValueError:
         return {"folders": [], "entries": {}, "error": "resources 指向项目外，请先修复目录位置"}
-    directories = resource_directory_snapshot(root, items, folders)
+    directories = resource_directory_snapshot(root, items, folders, config=cfg)
     active = [item for item in items if item.get("path") and item.get("status") != "archived"
               and not is_legacy_program_resource(item["path"])]
     bundles = [item for item in active if is_simulation_bundle(item)]
@@ -54,7 +62,7 @@ def folder_index(root: Path, items: list[dict], folders: list[dict], *, include_
                 directory.update(label=bundle["title"], description=bundle.get("summary") or "模拟资料包整体登记", registration="bundle")
         return {"folders": sorted(by_directory.values(), key=lambda d: d["path"].casefold()), "entries": {}}
     entries = {path: [] for path in by_directory}
-    files, physical_directories = project_inventory(resource_root) if resource_root.is_dir() else ([], [])
+    files, physical_directories = project_inventory(resource_root, config=cfg) if resource_root.is_dir() else ([], [])
     file_paths = {path.relative_to(root).as_posix(): path for path in files}
     for item in active:
         if (not is_simulation_bundle(item) and item["path"].startswith("resources/")

@@ -1,5 +1,7 @@
-"""Read only the data used by the selected Dashboard page."""
+"""Read only the data used by the selected 4-page Dashboard view (strictly read-only)."""
 
+import json
+import os
 from pathlib import Path
 import subprocess
 
@@ -7,10 +9,11 @@ from ..config_paths import resolve_config_path
 from ..git import client as git
 from ..git.worktrees import repository_context
 from ..persistence.project_registry import registry_for
-from .workflow_views import _branch_ref_exists, primary_root, project_snapshot
+from .resource_layout import IGNORED_DIRECTORY_NAMES, catalog_ignore_rules, _matches_dir_glob
+from .workflow_views import _branch_ref_exists, branch_events, history_entry, primary_root, project_snapshot
 
 
-DASHBOARD_VIEWS = frozenset({"overview", "workspaces", "search", "resources", "settings"})
+DASHBOARD_VIEWS = frozenset({"overview", "workspaces", "resources", "settings"})
 
 
 def file_revision(path):
@@ -45,23 +48,95 @@ def _workflow_lifecycle_step(active, dirty, issues):
 
 
 class DashboardViews:
-    def __init__(self, root, model, search, diagnostics):
+    def __init__(self, root, model, search=None, diagnostics=None):
         self.root = root
         self.model = model
         self.search = search
-        self.diagnostics = diagnostics
+        self.diagnostics = diagnostics or (lambda: {})
         self.overview_revision = None
         self.overview = None
+        self.workspaces_revision = None
+        self._workspaces_cache = None
+        self.resources_revision = None
+        self._resources_cache = None
         self._building_overview = None
 
     def revision(self):
-        paths = [self.model.journal_path, resolve_config_path(self.root)]
+        paths = [
+            self.model.journal_path,
+            self.model.database_path,
+            resolve_config_path(self.root),
+            self.root / ".project_hooks" / "active_task.json",
+        ]
         marker = self.root / ".git"
         if marker.exists():
             git_context = repository_context(self.root)
             registry = git_context.shared_dir / "registry.sqlite3"
-            paths.extend((git_context.git_dir / "HEAD", registry, registry.with_name(registry.name + "-wal")))
+            paths.extend((
+                git_context.git_dir / "HEAD",
+                git_context.git_dir / "index",
+                registry,
+                registry.with_name(registry.name + "-wal"),
+            ))
         return tuple(file_revision(path) for path in paths)
+
+    def _workspaces_revision(self):
+        parts = [self.revision()]
+        worktrees_dir = self.root / ".worktrees"
+        parts.append(file_revision(worktrees_dir))
+        if worktrees_dir.is_dir():
+            try:
+                for entry in sorted(worktrees_dir.iterdir(), key=lambda p: p.name.casefold()):
+                    if not entry.is_dir():
+                        continue
+                    parts.append((entry.name, file_revision(entry)))
+                    if (entry / ".git").exists():
+                        try:
+                            ctx = repository_context(entry)
+                            parts.append((
+                                file_revision(ctx.git_dir / "HEAD"),
+                                file_revision(ctx.git_dir / "index"),
+                            ))
+                        except (OSError, RuntimeError, ValueError):
+                            pass
+            except OSError:
+                pass
+        return tuple(parts)
+
+    def _resources_revision(self):
+        cfg = self.model._effective_config() if hasattr(self.model, "_effective_config") else {}
+        dir_globs, extensions = catalog_ignore_rules(cfg)
+        base = self.root / "resources"
+        entries = []
+        if base.is_dir():
+            for current, dirs, files in os.walk(base, followlinks=False):
+                current_path = Path(current)
+                dirs[:] = sorted(
+                    name for name in dirs
+                    if name.casefold() not in IGNORED_DIRECTORY_NAMES
+                    and not (dir_globs and _matches_dir_glob(name, dir_globs))
+                    and not (current_path == base and name.casefold() == "analysis")
+                    and not (current_path / name).is_symlink()
+                    and not (current_path / name).is_junction()
+                )
+                for name in sorted(files):
+                    if extensions and Path(name).suffix.casefold() in extensions:
+                        continue
+                    file_path = current_path / name
+                    try:
+                        stat = file_path.stat()
+                        rel = file_path.relative_to(base).as_posix()
+                        entries.append((rel, stat.st_mtime_ns, stat.st_size))
+                    except OSError:
+                        continue
+        return (
+            file_revision(self.model.journal_path),
+            file_revision(self.model.database_path),
+            file_revision(resolve_config_path(self.root)),
+            dir_globs,
+            extensions,
+            tuple(entries),
+        )
 
     def overview_branch(self):
         try:
@@ -87,9 +162,13 @@ class DashboardViews:
                 self.overview_revision = self.revision()
             return dict(self.overview)
         if view == "workspaces":
-            return {"branch": self.overview_branch(), "project_monitor": self.workspaces()}
-        if view == "search":
-            return self.search.load(force=force)
+            return {"branch": self.overview_branch(), "project_monitor": self.workspaces(force=force)}
+        if view == "resources":
+            revision = self._resources_revision()
+            if force or self._resources_cache is None or revision != self.resources_revision:
+                self._resources_cache = self.model.dashboard_snapshot(view="resources")
+                self.resources_revision = revision
+            return dict(self._resources_cache)
         result = self.model.dashboard_snapshot(view=view)
         if view == "settings":
             result["diagnostics"] = self.diagnostics()
@@ -130,54 +209,8 @@ class DashboardViews:
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
             return {}
 
-    def _integrity_signals(self, context):
-        issues = []
-        for review in context.pop("reviews", None) or []:
-            if "integrity_issue" not in (review.get("reason_codes") or []):
-                continue
-            reasons = list(review.get("issues") or review.get("reasons") or [])
-            issues.append({
-                "kind": "integrity",
-                "title": review.get("title") or review.get("path") or review.get("object") or "",
-                "reasons": reasons,
-                "target": "resources",
-                "object": review.get("object"),
-            })
-        return issues
-
-    @staticmethod
-    def _conflict_reasons(conflict):
-        reasons = list(conflict.get("reasons") or [])
-        if reasons:
-            return reasons
-        if conflict.get("kind"):
-            reasons.append(str(conflict["kind"]))
-        branches = [str(src["branch"]) for src in (conflict.get("sources") or []) if src.get("branch")]
-        if branches:
-            reasons.append(" · ".join(branches))
-        return reasons or ["pending"]
-
     def _workspace_hard_issues(self, monitor):
         hard_issues = []
-        for conflict in monitor.get("conflicts") or []:
-            if conflict.get("status") != "pending":
-                continue
-            hard_issues.append({
-                "kind": "conflict",
-                "title": conflict.get("object") or conflict.get("title") or conflict.get("conflict_id") or "",
-                "reasons": self._conflict_reasons(conflict),
-                "target": "workspaces",
-            })
-        for item in monitor.get("migration_conflicts") or []:
-            reasons = [str(v) for v in (item.get("reason"), item.get("error"), item.get("kind")) if v]
-            title = (item.get("path") or " · ".join(item.get("paths") or [])
-                     or item.get("task_id") or item.get("event_id") or item.get("kind") or "migration_conflict")
-            hard_issues.append({
-                "kind": "migration_conflict",
-                "title": title,
-                "reasons": list(dict.fromkeys(reasons)) or ["migration_conflict"],
-                "target": "workspaces",
-            })
         for item in monitor.get("sync_failures") or []:
             reasons = [str(v) for v in (item.get("error"), item.get("reason")) if v]
             hard_issues.append({
@@ -293,32 +326,120 @@ class DashboardViews:
     def _overview_signals(self, overview):
         """Build fast overview hard-issue and pending-decision signals without git log scans."""
         context = overview.get("context") or {}
-        precomputed = overview.pop("integrity_signals", None)
-        hard_issues = list(precomputed) if precomputed is not None else self._integrity_signals(context)
+        hard_issues = []
         monitor = self._safe_workspaces()
         monitor_active = bool(monitor and monitor.get("enabled") is not False)
         workflows = (monitor.get("workflows") or []) if monitor_active else []
         if monitor_active:
             hard_issues.extend(self._workspace_hard_issues(monitor))
-            open_wfs = [wf for wf in workflows if wf.get("status") != "archived"]
+            managed_wfs = [wf for wf in workflows if wf.get("managed", True) and wf.get("status") != "external"]
+            external_wfs = list(monitor.get("external_worktrees") or [
+                wf for wf in workflows if wf.get("status") == "external" or wf.get("managed") is False
+            ])
+            open_wfs = [wf for wf in managed_wfs if wf.get("status") != "archived"]
             overview["workspace_summary"] = {
+                "managed_count": len(managed_wfs),
+                "external_count": len(external_wfs),
                 "open_count": len(open_wfs),
                 "active_task_count": sum(
                     1 for wf in open_wfs
                     if wf.get("current_status") in {"starting", "active", "finishing", "paused", "blocked"}
                 ),
+                "blocked_count": sum(
+                    1 for wf in open_wfs
+                    if wf.get("current_status") in {"blocked", "paused"} or wf.get("issues")
+                ),
+                "stale_count": sum(
+                    1 for wf in managed_wfs
+                    if wf.get("stale_worktree_dir")
+                ),
             }
         else:
+            active_task = overview.get("active_task") or context.get("active_task")
+            is_blocked = bool(active_task and (active_task.get("status") in {"blocked", "paused"} or active_task.get("lifecycle_phase") in {"blocked", "paused"}))
             overview["workspace_summary"] = {
+                "managed_count": 1,
+                "external_count": 0,
                 "open_count": 1,
-                "active_task_count": 1 if context.get("active_task") else 0,
+                "active_task_count": 1 if active_task else 0,
+                "blocked_count": 1 if is_blocked else 0,
+                "stale_count": 0,
             }
         return {
             "hard_issues": hard_issues,
             "pending_decisions": self._pending_decisions(overview, workflows, monitor_active),
         }
 
-    def workspaces(self):
+    def _workspace_changes(self, workspace: Path, base_commit: str | None = None) -> list[dict]:
+        """Read live modified/added/deleted/untracked paths using read-only Git commands."""
+        changes: list[dict] = []
+        seen: set[str] = set()
+        if base_commit:
+            diff = git.run(
+                workspace,
+                ["diff", "--name-status", "-z", "--no-renames", base_commit, "--"],
+                check=False,
+            )
+            if diff.returncode == 0 and diff.stdout:
+                fields = diff.stdout.rstrip("\0").split("\0")
+                for kind, rel in zip(fields[::2], fields[1::2]):
+                    if not rel or rel == "maintenance/events.jsonl":
+                        continue
+                    changes.append({"kind": kind, "path": rel})
+                    seen.add(rel)
+            untracked = git.run(
+                workspace,
+                ["ls-files", "--others", "--exclude-standard", "-z"],
+                check=False,
+            )
+            if untracked.returncode == 0 and untracked.stdout:
+                for rel in untracked.stdout.split("\0"):
+                    if rel and rel not in seen:
+                        changes.append({"kind": "?", "path": rel})
+                        seen.add(rel)
+            return changes
+        status = git.run(workspace, ["status", "--porcelain", "-z", "--untracked-files=normal"], check=False)
+        if status.returncode == 0 and status.stdout:
+            for entry in status.stdout.split("\0"):
+                if len(entry) < 4:
+                    continue
+                code = entry[:2].strip() or "?"
+                rel = entry[3:]
+                if rel and rel != "maintenance/events.jsonl" and rel not in seen:
+                    changes.append({"kind": code, "path": rel})
+                    seen.add(rel)
+        return changes
+
+    def _workspace_history(self, workflow: dict, registry_tasks_by_wf: dict, registry_events_by_branch: dict, *, limit: int = 10) -> list[dict]:
+        """Build read-only recent task history for one workspace without touching SQLite."""
+        wf_id = workflow["workflow_id"]
+        branch = workflow.get("archive_branch") or workflow["branch"]
+        origin_branch = workflow["branch"]
+        events: dict[str, dict] = {}
+        try:
+            for event in branch_events(self.root, workflow):
+                events[event["event_id"]] = event
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            pass
+        for b in {origin_branch, branch}:
+            for event in registry_events_by_branch.get(b, []):
+                events.setdefault(event["event_id"], event)
+        by_task: dict[str, list[dict]] = {}
+        for event in sorted(events.values(), key=lambda item: item["occurred_at"]):
+            if event.get("branch") not in {origin_branch, branch} or not event.get("task_id"):
+                continue
+            by_task.setdefault(event["task_id"], []).append(event)
+        rows_by_id = registry_tasks_by_wf.get(wf_id, {})
+        history = []
+        for task_id in list(dict.fromkeys([*by_task, *rows_by_id])):
+            history.append(history_entry(task_id, rows_by_id.get(task_id), by_task.get(task_id, [])))
+        history.sort(key=lambda task: (task.get("started_at") or "", task.get("task_id") or ""), reverse=True)
+        return history[:limit]
+
+    def workspaces(self, *, force: bool = False):
+        rev = self._workspaces_revision()
+        if not force and self._workspaces_cache is not None and rev == self.workspaces_revision:
+            return dict(self._workspaces_cache)
         monitor = project_snapshot(self.root, known_primary=True)
         if not monitor["enabled"]:
             overview = self._building_overview if self._building_overview is not None else self.load("overview")
@@ -328,12 +449,63 @@ class DashboardViews:
             main["branch"] = context["branch"]
             main["current_task"] = {**active, "status": active["lifecycle_phase"],
                                     "updated_at": active["started_at"]} if active else None
+        registry_tasks_by_wf: dict[str, dict] = {}
+        registry_events_by_branch: dict[str, list[dict]] = {}
+        if monitor["enabled"] and (self.root / ".git").exists():
+            try:
+                registry = registry_for(self.root)
+                if registry:
+                    for task in registry.tasks():
+                        wf_key = task.get("workflow_id") or ("main" if task.get("branch") == "main" else task.get("branch"))
+                        if wf_key:
+                            registry_tasks_by_wf.setdefault(wf_key, {})[task["task_id"]] = task
+                    for event in registry.events():
+                        registry_events_by_branch.setdefault(event.get("branch"), []).append(event)
+            except (OSError, RuntimeError, ValueError):
+                pass
         physical = {Path(tree["path"]): tree for tree in monitor["worktrees"]}
         summaries = []
         for item in monitor["workflows"]:
+            managed = bool(item.get("managed", True))
+            stale_dir = bool(item.get("stale_worktree_dir", False))
+            stale_path = item.get("stale_worktree_path")
+            remediation_command = item.get("remediation_command")
+            raw_path = item.get("path")
+            path = Path(raw_path) if raw_path else None
+            open_path = None
+            if stale_path and Path(stale_path).is_dir():
+                open_path = stale_path
+            elif path and path.is_dir():
+                open_path = str(path)
+
+            if not managed or item.get("status") == "external":
+                summaries.append({
+                    "workflow_id": item["workflow_id"],
+                    "topic": item.get("topic"),
+                    "track": None,
+                    "branch": item.get("branch") or "",
+                    "path": raw_path,
+                    "open_path": open_path,
+                    "managed": False,
+                    "status": "external",
+                    "current_status": None,
+                    "task_id": None,
+                    "current_step": None,
+                    "has_completed": False,
+                    "lifecycle_step": None,
+                    "dirty": None,
+                    "issues": [],
+                    "updated_at": None,
+                    "stale_worktree_dir": False,
+                    "stale_worktree_path": None,
+                    "remediation_command": None,
+                    "changes": [],
+                    "history": [],
+                })
+                continue
+
             active = item.get("current_task")
             last = active or item.get("last_task") or {}
-            path = Path(item["path"]) if item.get("path") else None
             branch = item.get("archive_branch") or item["branch"]
             archived = item["status"] == "archived"
             if (
@@ -348,16 +520,22 @@ class DashboardViews:
             status = "archived" if archived else item["status"]
             issues = [] if archived else list(last.get("issues", []))
             dirty = None if archived else last.get("dirty")
-            if not archived and path and not last.get("workspace"):
+            changes: list[dict] = []
+            if not archived and path:
                 tree = physical.get(path)
                 if monitor["enabled"] and tree is None:
                     issues.append("路径失效" if not path.is_dir() else "Git 已移除或工作树已移动")
-                else:
-                    changes = git.run(path, ["status", "--porcelain", "-z", "--untracked-files=normal"], check=False)
-                    if changes.returncode:
-                        issues.append("无法读取工作区状态")
-                    else:
-                        dirty = bool(changes.stdout)
+                elif path.is_dir():
+                    changes = self._workspace_changes(path, item.get("base_commit"))
+                    if dirty is None:
+                        dirty = bool(changes)
+                    if not last.get("workspace") and not changes:
+                        status_check = git.run(path, ["status", "--porcelain", "-z", "--untracked-files=normal"], check=False)
+                        if status_check.returncode:
+                            issues.append("无法读取工作区状态")
+                        else:
+                            dirty = bool(status_check.stdout)
+            history = self._workspace_history(item, registry_tasks_by_wf, registry_events_by_branch, limit=10)
             current_step = (
                 None if archived else (
                     (active or {}).get("current_step")
@@ -369,14 +547,33 @@ class DashboardViews:
             has_completed = False if archived else bool(last and last.get("status") == "completed")
             step = None if archived else _workflow_lifecycle_step(active, dirty, issues)
             summaries.append({
-                "workflow_id": item["workflow_id"], "topic": item.get("topic"), "track": item["track"],
-                "branch": branch, "path": item.get("path"),
-                "status": status, "current_status": active["status"] if active else None,
+                "workflow_id": item["workflow_id"],
+                "topic": item.get("topic"),
+                "track": item["track"],
+                "branch": branch,
+                "path": raw_path,
+                "open_path": open_path,
+                "managed": True,
+                "status": status,
+                "current_status": active["status"] if active else None,
                 "task_id": active["task_id"] if active else None,
                 "current_step": current_step,
                 "has_completed": has_completed,
                 "lifecycle_step": step,
-                "dirty": dirty, "issues": issues, "updated_at": last.get("updated_at"),
+                "dirty": dirty,
+                "issues": issues,
+                "updated_at": last.get("updated_at"),
+                "stale_worktree_dir": stale_dir,
+                "stale_worktree_path": stale_path,
+                "remediation_command": remediation_command,
+                "changes": changes,
+                "history": history,
             })
-        return {**{key: monitor.get(key) for key in ("enabled", "unified", "pending_events", "conflicts",
-                  "migration_conflicts", "sync_failures")}, "workflows": summaries}
+        result = {
+            **{key: monitor.get(key) for key in ("enabled", "unified", "pending_events", "sync_failures")},
+            "workflows": summaries,
+            "external_worktrees": list(monitor.get("external_worktrees") or []),
+        }
+        self._workspaces_cache = result
+        self.workspaces_revision = rev
+        return dict(result)

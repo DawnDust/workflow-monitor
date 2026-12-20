@@ -26,8 +26,6 @@ MODULES = (
     "tests.unit.test_project_templates",
     "tests.unit.test_privacy",
     "tests.unit.test_transaction",
-    "tests.unit.test_reviews",
-    "tests.integration.persistence.test_reviews",
     "tests.unit.test_automation",
     "tests.integration.persistence.test_reporting",
     "tests.unit.test_agent_output",
@@ -39,7 +37,6 @@ MODULES = (
     "tests.distribution.test_public_release",
     "tests.integration.web.test_dashboard",
     "tests.unit.test_architecture",
-    "tests.unit.test_research_attention",
     "tests.unit.test_config_paths",
     "tests.unit.test_agent_hooks",
     "tests.unit.test_cli_read_only",
@@ -52,7 +49,6 @@ FAST_CLASSES = (
     "tests.unit.test_project_templates.ProjectTemplateTests",
     "tests.unit.test_privacy.PrivacyTests",
     "tests.unit.test_transaction.MutationLockTests",
-    "tests.unit.test_reviews.ReviewTests",
     "tests.unit.test_automation.AutomationTests",
     "tests.unit.test_agent_output.AgentOutputTests",
     "tests.integration.system.test_diagnostics.DiagnosticsTests",
@@ -75,6 +71,7 @@ CORE_SMOKE = (
     "tests.integration.persistence.test_workflow.ProjectHooksSqliteTests.test_failed_exploration_start_restores_branch_active_state_and_journal",
     "tests.integration.persistence.test_workflow.ProjectHooksSqliteTests.test_end_can_update_final_state_in_one_step_with_auto_commit",
     "tests.integration.persistence.test_workflow.ProjectHooksSqliteTests.test_catalog_cli_scan_relations_context_and_rebuild",
+    "tests.integration.persistence.test_workflow.ProjectHooksSqliteTests.test_legacy_ledger_replay_rebuild_check_and_context",
 )
 DISTRIBUTION_CLASS = "tests.distribution.test_distribution.DistributionTests"
 PUBLIC_RELEASE_CLASS = "tests.distribution.test_public_release.PublicReleaseSurfaceTests"

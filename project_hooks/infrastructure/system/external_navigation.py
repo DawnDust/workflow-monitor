@@ -28,3 +28,18 @@ def open_file_default(path: Path) -> None:
         subprocess.Popen(["open", value])
     else:
         subprocess.Popen(["xdg-open", value])
+
+
+def open_folder(path: Path) -> None:
+    """Open one already validated directory with the operating system's file manager."""
+    value = str(path)
+    if os.name == "nt":
+        opener = getattr(os, "startfile", None)
+        if opener is not None:
+            opener(value)
+        else:
+            subprocess.Popen(["explorer.exe", value])
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", value])
+    else:
+        subprocess.Popen(["xdg-open", value])

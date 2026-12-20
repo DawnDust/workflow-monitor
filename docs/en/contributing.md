@@ -4,7 +4,7 @@ Read the root [contribution guide](https://github.com/DawnDust/workflow-monitor/
 
 ## Architecture
 
-The Python application follows four layers: core, application, infrastructure, and UI. Dependencies point inward; UI code does not own persistence or system processes. Public CLI behavior, the WebView2 bridge, event Schema 3, and existing project data must remain compatible unless a separately approved migration says otherwise.
+The Python application follows four layers: core, application, infrastructure, and UI. Dependencies point inward; UI code does not own persistence or system processes. Public CLI behavior, the WebView2 bridge, event Schema 6, and existing project data must remain compatible unless a separately approved migration says otherwise. Legacy historical event types remain accepted as no-ops during ledger replay.
 
 ## Documentation
 

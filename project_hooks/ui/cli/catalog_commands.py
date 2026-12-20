@@ -22,8 +22,10 @@ from ...infrastructure.system.resource_layout import (
     PROGRAM_DIRECTORY,
     RESOURCE_BY_KIND,
     RESOURCE_KINDS,
+    _effective_config,
     bundle_contains,
     files_under,
+    is_ignored_resource_path,
     is_simulation_bundle,
     is_legacy_program_resource,
     is_indexable_resource_file,
@@ -34,6 +36,7 @@ from ...infrastructure.system.resource_layout import (
 from ...core.catalog import (
     context_payload,
     decode_item,
+    is_missing_acknowledged,
     render_context_markdown,
 )
 
@@ -53,7 +56,6 @@ CATALOG_KIND_PREFIXES = {
 }
 CATALOG_STATUSES = ("active", "missing", "archived")
 IDENTIFIER_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$", re.IGNORECASE)
-RELATION_TYPE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$", re.IGNORECASE)
 
 
 class CatalogError(RuntimeError):
@@ -109,13 +111,6 @@ def validate_identifier(value: str, *, label: str = "条目 ID") -> str:
     return text
 
 
-def validate_relation_type(value: str) -> str:
-    text = value.strip().casefold()
-    if not RELATION_TYPE_RE.fullmatch(text):
-        raise CatalogError("关系类型只能包含小写字母、数字、点、下划线和连字符")
-    return text
-
-
 def parse_tags(values: list[str] | None) -> list[str]:
     tags: list[str] = []
     for raw in values or []:
@@ -147,11 +142,6 @@ def generated_item_id(kind: str, path: str | None = None) -> str:
         digest = hashlib.sha256(path.casefold().encode("utf-8")).hexdigest()[:12]
         return f"{prefix}-{digest}"
     return f"{prefix}-{uuid.uuid4().hex[:12]}"
-
-
-def generated_relation_id(source_id: str, relation_type: str, target_id: str) -> str:
-    raw = f"{source_id}\0{relation_type}\0{target_id}"
-    return f"rel-{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:16]}"
 
 
 def file_metadata(path: Path) -> dict[str, str | int]:
@@ -214,10 +204,6 @@ def catalog_item(connection: ProjectDatabase, item_id: str) -> dict:
     return decode_item(row)
 
 
-def catalog_relations(connection: ProjectDatabase) -> list[dict]:
-    return connection.catalog_relations()
-
-
 def catalog_item_payload(item: dict) -> dict:
     return {
         "item_id": item["item_id"],
@@ -241,19 +227,10 @@ def selected_items(
     status: str | None = None,
     tags: list[str] | None = None,
     query: str | None = None,
-    related_to: str | None = None,
 ) -> list[dict]:
     values = [decode_item(row) for row in connection.catalog_items()]
     id_filter = set(ids) if ids else None
     tag_set = set(tags or [])
-    if related_to:
-        related_ids: set[str] = set()
-        for relation in catalog_relations(connection):
-            if relation["source_id"] == related_to:
-                related_ids.add(relation["target_id"])
-            if relation["target_id"] == related_to:
-                related_ids.add(relation["source_id"])
-        id_filter = related_ids if id_filter is None else id_filter & related_ids
     needle = (query or "").strip().casefold()
     return [
         item for item in values
@@ -421,49 +398,35 @@ def change_archive(args: argparse.Namespace, runtime: CatalogRuntime, *, restore
     return {"item_id": item_id, "status": target}
 
 
-def link_items(args: argparse.Namespace, runtime: CatalogRuntime) -> dict:
+def acknowledge_missing(args: argparse.Namespace, runtime: CatalogRuntime) -> dict:
     record, branch = runtime.write_context()
-    source_id = validate_identifier(args.source_id, label="来源条目 ID")
-    target_id = validate_identifier(args.target_id, label="目标条目 ID")
-    if source_id == target_id:
-        raise CatalogError("科研资料不能关联到自身")
-    relation_type = validate_relation_type(args.relation_type)
+    item_id = validate_identifier(args.item_id)
     connection = runtime.database()
     try:
-        catalog_item(connection, source_id)
-        catalog_item(connection, target_id)
+        item = catalog_item(connection, item_id)
     finally:
         connection.close()
-    relation_id = generated_relation_id(source_id, relation_type, target_id)
-    payload = {
-        "relation_id": relation_id,
-        "source_id": source_id,
-        "target_id": target_id,
-        "relation_type": relation_type,
-        "note": args.note or "",
-        "created_at": runtime.timestamp(),
-    }
+    if item.get("status") == "archived":
+        raise CatalogError("归档条目无需确认缺失")
+    metadata = dict(item.get("metadata") or {})
+    if getattr(args, "clear", False):
+        metadata.pop("missing_acknowledged", None)
+        metadata.pop("missing_ack_reason", None)
+    else:
+        metadata["missing_acknowledged"] = True
+        reason = getattr(args, "reason", None)
+        if reason is not None:
+            cleaned = reason.strip()
+            if cleaned:
+                metadata["missing_ack_reason"] = cleaned
+            else:
+                metadata.pop("missing_ack_reason", None)
+    item["metadata"] = metadata
+    payload = catalog_item_payload(item)
     runtime.persist([runtime.emit(
-        "catalog.relation_upserted", branch=branch, task_id=record["task_id"], payload=payload
+        "catalog.item_upserted", branch=branch, task_id=record["task_id"], payload=payload
     )])
     return payload
-
-
-def unlink_items(args: argparse.Namespace, runtime: CatalogRuntime) -> dict:
-    record, branch = runtime.write_context()
-    relation_id = validate_identifier(args.relation_id, label="关系 ID")
-    connection = runtime.database()
-    try:
-        exists = connection.catalog_relation_exists(relation_id)
-    finally:
-        connection.close()
-    if not exists:
-        raise CatalogError(f"找不到科研资料关系: {relation_id}")
-    runtime.persist([runtime.emit(
-        "catalog.relation_removed", branch=branch, task_id=record["task_id"],
-        payload={"relation_id": relation_id},
-    )])
-    return {"relation_id": relation_id, "removed": True}
 
 
 def _read_folders(runtime):
@@ -487,7 +450,8 @@ def reconcile_items(args: argparse.Namespace, runtime: CatalogRuntime, *, persis
         raise CatalogError(f"找不到科研资料条目: {selected_id}")
     if selected_path and (not selected_id or not apply):
         raise CatalogError("确认新路径必须同时提供 --item-id 和 --apply")
-    plan = reconcile_plan(runtime.root, items, item_id=selected_id)
+    cfg = _effective_config(runtime.root, None)
+    plan = reconcile_plan(runtime.root, items, item_id=selected_id, config=cfg)
     if selected_path:
         relative, absolute = _existing_catalog_path(runtime.root, selected_path)
         item = next(i for i in items if i["item_id"] == selected_id)
@@ -519,6 +483,8 @@ def reconcile_items(args: argparse.Namespace, runtime: CatalogRuntime, *, persis
                 raise CatalogError("候选内容在核对期间变化，请重新核对")
         item["path"], item["status"] = relative, "active"
         item["metadata"] = dict(item.get("metadata") or {})
+        item["metadata"].pop("missing_acknowledged", None)
+        item["metadata"].pop("missing_ack_reason", None)
         item["metadata"].update(refreshed_metadata)
         if item["path"] == candidate["old_path"]:
             continue
@@ -618,18 +584,19 @@ def scan_items(args: argparse.Namespace, runtime: CatalogRuntime) -> dict:
         item for item in existing.values()
         if is_simulation_bundle(item) and item.get("status") != "archived"
     ]
+    cfg = _effective_config(runtime.root, None)
     for scan_root, kind in roots:
         scanned_prefixes.append(scan_root.relative_to(runtime.root).as_posix().rstrip("/") + "/")
         if not scan_root.exists():
             continue
-        for path in files_under(runtime.root, scan_root.relative_to(runtime.root).as_posix()):
-            if is_indexable_resource_file(path, base=scan_root):
+        for path in files_under(runtime.root, scan_root.relative_to(runtime.root).as_posix(), config=cfg):
+            if is_indexable_resource_file(path, base=scan_root, config=cfg):
                 try:
                     path.resolve().relative_to(runtime.root.resolve())
                 except ValueError:
                     continue
                 relative = path.relative_to(runtime.root).as_posix()
-                if is_legacy_program_resource(relative):
+                if is_legacy_program_resource(relative) or is_ignored_resource_path(relative, cfg):
                     continue
                 if relative.casefold() in reserved:
                     continue
@@ -668,7 +635,7 @@ def scan_items(args: argparse.Namespace, runtime: CatalogRuntime) -> dict:
                 refreshed["status"] = "active"
                 actions.append({"action": "update", "item_id": item["item_id"], "path": relative})
                 _emit_upsert(catalog_item_payload(refreshed))
-        elif item.get("status") != "missing":
+        elif item.get("status") != "missing" and not is_missing_acknowledged(item):
             missing = dict(item)
             missing["status"] = "missing"
             actions.append({"action": "missing", "item_id": item["item_id"], "path": relative})
@@ -706,6 +673,7 @@ def scan_items(args: argparse.Namespace, runtime: CatalogRuntime) -> dict:
             continue
         in_scope = any(relative.startswith(prefix) for prefix in scanned_prefixes)
         if (in_scope and relative not in discovered_paths and not (runtime.root / relative).exists()
+                and not is_missing_acknowledged(item)
                 and item.get("status") not in {"missing", "archived"}):
             item["status"] = "missing"
             payload = catalog_item_payload(item)
@@ -716,7 +684,7 @@ def scan_items(args: argparse.Namespace, runtime: CatalogRuntime) -> dict:
     return {
         "dry_run": args.dry_run,
         "reconciliation": [{k: v for k, v in r.items() if k != "expected_hash"} for r in reconciliation["items"]],
-        "unregistered_folders": [f["path"] for f in resource_directory_snapshot(runtime.root, list(existing.values()), _read_folders(runtime)) if f["registration"] == "unregistered"],
+        "unregistered_folders": [f["path"] for f in resource_directory_snapshot(runtime.root, list(existing.values()), _read_folders(runtime), config=cfg) if f["registration"] == "unregistered"],
         "scanned_files": physical_file_count,
         "scanned_items": len(discovered) + sum(
             any(str(item["path"]) == prefix.rstrip("/") or str(item["path"]).startswith(prefix)
@@ -732,12 +700,8 @@ def read_catalog(args: argparse.Namespace, runtime: CatalogRuntime) -> str | dic
     try:
         if args.catalog_command == "show":
             item = catalog_item(connection, validate_identifier(args.item_id))
-            relations = [
-                relation for relation in catalog_relations(connection)
-                if relation["source_id"] == item["item_id"] or relation["target_id"] == item["item_id"]
-            ]
-            output = {"item": item, "relations": relations}
-            return output if args.format == "json" else render_context_markdown([item], relations)
+            output = {"item": item}
+            return output if args.format == "json" else render_context_markdown([item])
         items = selected_items(
             connection,
             ids=getattr(args, "id", None),
@@ -745,25 +709,12 @@ def read_catalog(args: argparse.Namespace, runtime: CatalogRuntime) -> str | dic
             status=getattr(args, "status", None),
             tags=parse_tags(getattr(args, "tag", None)),
             query=getattr(args, "query", None),
-            related_to=getattr(args, "related_to", None),
         )
-        relations = catalog_relations(connection)
         if args.catalog_command == "context":
-            selected_ids = {item["item_id"] for item in items}
-            related_ids: set[str] = set()
-            for relation in relations:
-                if relation["source_id"] in selected_ids:
-                    related_ids.add(relation["target_id"])
-                if relation["target_id"] in selected_ids:
-                    related_ids.add(relation["source_id"])
-            if related_ids:
-                expanded = selected_items(connection, ids=sorted(related_ids))
-                by_id = {item["item_id"]: item for item in [*items, *expanded]}
-                items = sorted(by_id.values(), key=lambda item: (item["kind"], item["title"], item["item_id"]))
             return (
-                context_payload(items, relations)
+                context_payload(items)
                 if args.format == "json"
-                else render_context_markdown(items, relations)
+                else render_context_markdown(items)
             )
         return items if args.format == "json" else render_catalog_list(items)
     finally:
@@ -931,7 +882,7 @@ def ingest_item(args: argparse.Namespace, runtime: CatalogRuntime) -> dict:
 
 def bulk_update(args: argparse.Namespace, runtime: CatalogRuntime) -> dict:
     selectors = any((
-        args.id, args.kind, args.status, args.tag, args.query, args.related_to,
+        args.id, args.kind, args.status, args.tag, args.query,
     ))
     if args.all and selectors:
         raise CatalogError("--all 不能与筛选条件同时使用")
@@ -961,7 +912,6 @@ def bulk_update(args: argparse.Namespace, runtime: CatalogRuntime) -> dict:
             status=args.status,
             tags=parse_tags(args.tag),
             query=args.query,
-            related_to=args.related_to,
         )
     finally:
         connection.close()
@@ -1015,7 +965,6 @@ def add_catalog_filters(parser: argparse.ArgumentParser, *, include_ids: bool = 
     parser.add_argument("--status", choices=CATALOG_STATUSES)
     parser.add_argument("--tag", action="append")
     parser.add_argument("--query")
-    parser.add_argument("--related-to")
     parser.add_argument("--format", choices=("markdown", "json"), default="markdown")
 
 
@@ -1071,13 +1020,10 @@ def configure_catalog_parser(subparsers) -> None:
     update_parser.add_argument("--clear-metadata", action="store_true")
     for name in ("archive", "restore"):
         catalog_sub.add_parser(name).add_argument("item_id")
-    link_parser = catalog_sub.add_parser("link")
-    link_parser.add_argument("source_id")
-    link_parser.add_argument("relation_type")
-    link_parser.add_argument("target_id")
-    link_parser.add_argument("--note")
-    unlink_parser = catalog_sub.add_parser("unlink")
-    unlink_parser.add_argument("relation_id")
+    ack_parser = catalog_sub.add_parser("acknowledge-missing", help="确认已知缺失的资料文件（不再产生缺失告警）")
+    ack_parser.add_argument("item_id")
+    ack_parser.add_argument("--reason", help="缺失原因说明")
+    ack_parser.add_argument("--clear", action="store_true", help="取消已确认标记")
     scan_parser = catalog_sub.add_parser("scan")
     scan_parser.add_argument("--root")
     scan_parser.add_argument("--kind", choices=RESOURCE_KINDS)
@@ -1106,7 +1052,6 @@ def configure_catalog_parser(subparsers) -> None:
     bulk_parser.add_argument("--status", choices=CATALOG_STATUSES)
     bulk_parser.add_argument("--tag", action="append")
     bulk_parser.add_argument("--query")
-    bulk_parser.add_argument("--related-to")
     bulk_parser.add_argument("--all", action="store_true")
     bulk_parser.add_argument("--add-tag", action="append")
     bulk_parser.add_argument("--remove-tag", action="append")
@@ -1131,10 +1076,8 @@ def catalog_command(args: argparse.Namespace, runtime: CatalogRuntime) -> str | 
         return change_archive(args, runtime, restore=False)
     if args.catalog_command == "restore":
         return change_archive(args, runtime, restore=True)
-    if args.catalog_command == "link":
-        return link_items(args, runtime)
-    if args.catalog_command == "unlink":
-        return unlink_items(args, runtime)
+    if args.catalog_command == "acknowledge-missing":
+        return acknowledge_missing(args, runtime)
     if args.catalog_command == "scan":
         return scan_items(args, runtime)
     if args.catalog_command == "ingest":

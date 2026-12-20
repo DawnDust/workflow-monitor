@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import Callable
 
 from ..core.lifecycle import active_task_warning
-from ..core.stage_versions import annotate_parallel_conflicts
 
 
 class WorkbenchQueryService:
@@ -39,5 +38,4 @@ class WorkbenchQueryService:
                 project["workflows"][0].update(current_task=task, last_task=task, task_count=1)
                 project["tasks"] = [task]
             snapshot["project_monitor"] = project
-            annotate_parallel_conflicts(snapshot.get("context", {}), project)
         return snapshot

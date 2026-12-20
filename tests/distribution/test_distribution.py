@@ -70,26 +70,12 @@ class DistributionTests(unittest.TestCase):
             with self.assertRaises(WorkflowError):
                 build_parser().parse_args(retired)
 
-    def test_understanding_guide_install_update_and_customization(self):
-        self.init()
-        guide = self.root / "maintenance/RESEARCH_UNDERSTANDING_GUIDE.md"
-        original = guide.read_text(encoding="utf-8")
-        self.assertIn("不设置必经阶段", original)
-        self.commit()
-        self.assertEqual(apply_project_update(self.root, CURRENT_VERSION)["conflicts"], [])
-        guide.write_text(original + "\n我的学习方法\n", encoding="utf-8")
-        self.commit("custom guide")
-        result = apply_project_update(self.root, CURRENT_VERSION)
-        self.assertEqual(result["status"], "needs-attention")
-        self.assertIn("maintenance/RESEARCH_UNDERSTANDING_GUIDE.md", result["conflicts"])
-        self.assertIn("我的学习方法", guide.read_text(encoding="utf-8"))
-
     def test_packaged_guides_and_notes_change_fingerprint(self):
         self.init()
         self.commit()
         identity = repository_source_identity(self.root)
         guide = self.root / "maintenance/RESEARCH_UNDERSTANDING_GUIDE.md"
-        guide.write_text(guide.read_text(encoding="utf-8") + "\nnew guidance\n", encoding="utf-8")
+        guide.write_text("# optional guide\nnew guidance\n", encoding="utf-8")
         self.assertNotEqual(identity["build_input_fingerprint"], repository_source_identity(self.root)["build_input_fingerprint"])
         notes = self.root / "TEST_BUILD_NOTES.md"
         before = repository_source_identity(self.root)
@@ -354,10 +340,10 @@ class DistributionTests(unittest.TestCase):
         self.assertTrue((self.root / ".agents/plugins/workflow-monitor/hooks.json").is_file())
         config = json.loads((self.root / ".workflow-monitor/workflow.json").read_text(encoding="utf-8"))
         self.assertEqual(config["core_read_order"], ["maintenance/CORE.md"])
-        for name in ("README.md", "CORE.md", "RESEARCH.md", "PHYSICS_RESEARCH_ROADMAP.md", "OPERATIONS.md"):
+        for name in ("README.md", "CORE.md", "RESEARCH.md", "OPERATIONS.md"):
             self.assertTrue((self.root / "maintenance" / name).is_file())
         self.assertIn("workflow.initialized", (self.root / "maintenance/events.jsonl").read_text(encoding="utf-8"))
-        for name in ("source", "data", "theory", "others", "reports", "sparks", "tutorials", "translations", "plans"):
+        for name in ("plans", "notes", "sparks"):
             self.assertTrue((self.root / "resources" / name / ".gitkeep").is_file())
         self.assertTrue((self.root / "program" / ".gitkeep").is_file())
         self.assertTrue(
@@ -372,7 +358,7 @@ class DistributionTests(unittest.TestCase):
         self.init()
         readme = (self.root / "maintenance/README.md").read_text(encoding="utf-8")
         self.assertNotIn("ARCHITECTURE.md", readme)
-        for name in ("CORE.md", "RESEARCH.md", "PHYSICS_RESEARCH_ROADMAP.md", "OPERATIONS.md"):
+        for name in ("CORE.md", "RESEARCH.md", "OPERATIONS.md"):
             self.assertTrue((self.root / "maintenance" / name).is_file())
 
     def test_release_manifest_contains_only_executable_asset(self) -> None:
@@ -804,38 +790,6 @@ class DistributionTests(unittest.TestCase):
         self.assertTrue(installation["build_identity"]["build_id"])
         self.assertTrue((self.root / ".project_hooks/maintenance.sqlite3").is_file())
 
-    def test_project_update_promotes_legacy_main_goal_version_once(self) -> None:
-        self.init("1.6.1")
-        journal = self.root / "maintenance/events.jsonl"
-        profile = new_event(
-            "project.profile_updated", branch="main", task_id="legacy-profile",
-            payload={"description": "legacy project", "big_goal": "legacy goal"},
-            timezone="Asia/Shanghai",
-        )
-        profile["schema_version"] = 3
-        legacy = new_event(
-            "project_state.updated", branch="main", task_id="legacy-state",
-            payload={
-                "status": "completed", "main_goal_version": "v19", "goal": "legacy goal",
-                "judgment": "done", "breakpoint": "done", "next_steps": [], "blocker": "none",
-            },
-            timezone="Asia/Shanghai",
-        )
-        legacy["schema_version"] = 3
-        append_events(journal, self.root / ".project_hooks", [profile, legacy])
-        self.commit()
-        apply_project_update(self.root, CURRENT_VERSION)
-        events = load_events(journal)
-        promoted = [
-            event for event in events
-            if event["event_type"] == "project.profile_updated"
-            and event["payload"].get("migration_source_event_id") == legacy["event_id"]
-        ]
-        self.assertEqual(len(promoted), 1)
-        self.assertEqual(promoted[0]["payload"]["main_goal_version"], "v19")
-        self.assertEqual(promoted[0]["payload"]["description"], "legacy project")
-        self.assertEqual(promoted[0]["payload"]["big_goal"], "legacy goal")
-
     def test_project_update_leaves_retired_workbench_events_untouched(self) -> None:
         self.init("1.3.0")
         journal = self.root / "maintenance/events.jsonl"
@@ -882,48 +836,17 @@ class DistributionTests(unittest.TestCase):
         readme = self.root / "maintenance/README.md"
         readme.write_text(readme.read_text(encoding="utf-8") + "\n项目自定义内容。\n", encoding="utf-8")
         customized = readme.read_bytes()
-        roadmap = self.root / "maintenance/PHYSICS_RESEARCH_ROADMAP.md"
-        roadmap.write_text(roadmap.read_text(encoding="utf-8") + "\n项目自定义路线图说明。\n", encoding="utf-8")
-        customized_roadmap = roadmap.read_bytes()
         self.commit()
         result = apply_project_update(self.root, CURRENT_VERSION)
         self.assertEqual(readme.read_bytes(), customized)
-        self.assertEqual(roadmap.read_bytes(), customized_roadmap)
         self.assertIn("maintenance/README.md", result["conflicts"])
-        self.assertIn("maintenance/PHYSICS_RESEARCH_ROADMAP.md", result["conflicts"])
         self.assertTrue(
             (self.root / f".project_hooks/update-conflicts/{CURRENT_VERSION}/maintenance/README.md").is_file()
-        )
-        self.assertTrue(
-            (self.root / f".project_hooks/update-conflicts/{CURRENT_VERSION}/maintenance/PHYSICS_RESEARCH_ROADMAP.md").is_file()
         )
         self.commit("record customized template")
         repeated = apply_project_update(self.root, CURRENT_VERSION)
         self.assertEqual(readme.read_bytes(), customized)
-        self.assertEqual(roadmap.read_bytes(), customized_roadmap)
         self.assertIn("maintenance/README.md", repeated["conflicts"])
-        self.assertIn("maintenance/PHYSICS_RESEARCH_ROADMAP.md", repeated["conflicts"])
-
-    def test_update_installs_and_records_new_physics_roadmap_template(self) -> None:
-        self.init("2.0.0")
-        roadmap = self.root / "maintenance/PHYSICS_RESEARCH_ROADMAP.md"
-        roadmap.unlink()
-        installation_path = self.root / ".workflow-monitor/installation.json"
-        installation = json.loads(installation_path.read_text(encoding="utf-8"))
-        installation["template_version"] = 13
-        installation["managed_files"].pop("maintenance/PHYSICS_RESEARCH_ROADMAP.md")
-        installation_path.write_text(json.dumps(installation, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        self.commit()
-
-        result = apply_project_update(self.root, CURRENT_VERSION)
-
-        installation = json.loads((self.root / ".workflow-monitor/installation.json").read_text(encoding="utf-8"))
-        self.assertIn("maintenance/PHYSICS_RESEARCH_ROADMAP.md", result["changed"])
-        self.assertTrue(roadmap.is_file())
-        self.assertEqual(
-            installation["managed_files"]["maintenance/PHYSICS_RESEARCH_ROADMAP.md"]["hash"],
-            hashlib.sha256(roadmap.read_bytes()).hexdigest(),
-        )
 
     def test_update_removes_source_only_architecture_entry_from_default_index(self) -> None:
         self.init("2.0.0")
