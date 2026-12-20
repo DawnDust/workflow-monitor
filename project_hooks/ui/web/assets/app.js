@@ -339,13 +339,17 @@ function productLink(key, label) {
   return `<a class="about-link" href="${productLinks[key]}" target="_blank" rel="noopener noreferrer">${esc(label)} <span aria-hidden="true">↗</span></a>`;
 }
 function briefContextSnippet(s) {
-  const health = s?.catalog_health || {};
-  const ws = s?.workspace_summary || {};
+  const overviewSnap = snapshots.get("overview")?.snapshot || {};
+  const health = s?.catalog_health || overviewSnap.catalog_health || {};
+  const ws = s?.workspace_summary || overviewSnap.workspace_summary || {};
+  const branch = s?.branch || overviewSnap.branch || "—";
+  const needsRebuild = Boolean(s?.db_needs_rebuild ?? overviewSnap.db_needs_rebuild);
+  const rebuildCmd = s?.remediation_command || overviewSnap.remediation_command || "workflow-monitor db rebuild";
   return [
-    `Branch: ${s?.branch || "—"}`,
+    `Branch: ${branch}`,
     `Catalog: ${health.registered_count ?? 0} registered, ${(health.unregistered_files || []).length} unregistered, ${(health.missing_files || []).length} missing`,
     `Workspaces: ${ws.open_count ?? 0} open, ${ws.active_task_count ?? 0} active, ${ws.blocked_count ?? 0} blocked, ${ws.stale_count ?? 0} stale`,
-    s?.db_needs_rebuild ? `DB: needs rebuild (${s.remediation_command || "workflow-monitor db rebuild"})` : "DB: read-only ok",
+    needsRebuild ? `DB: needs rebuild (${rebuildCmd})` : "DB: read-only ok",
   ].join("\n");
 }
 function aboutSettings(s) {
@@ -355,7 +359,7 @@ function aboutSettings(s) {
   const build = identity.build_id || l("未知", "Unknown");
   const aboutPanel = panel(
     l("关于 Workflow Monitor", "About Workflow Monitor"),
-    `<div class="about-hero"><img src="workflow-monitor-mark.svg" alt=""><div><h3>Workflow Monitor</h3><p>${esc(l("面向 Windows 科研与开发 Git 项目的本地优先工作流工具。", "A local-first workflow tool for Git projects on Windows."))}</p></div></div><div class="about-links">${productLink("repository", l("打开 GitHub 仓库", "Open GitHub repository"))}${productLink("manual", l("查看用户手册", "Read the user manual"))}${productLink("license", l("查看 MIT License", "View MIT License"))}${productLink("security", l("私密报告安全漏洞", "Privately report a vulnerability"))}<button id="about-report-bug">${esc(l("报告问题", "Report an issue"))}</button></div><div class="button-row about-copy-row"><button id="show-build-notes">${esc(l("查看测试版说明", "View test build notes"))}</button>${renderCopyButton(briefContextSnippet(s), l("复制当前状态摘要", "Copy status brief"), l)}</div><dl class="details about-details"><dt>${esc(l("作者", "Author"))}</dt><dd>DawnDust</dd><dt>${esc(l("版本", "Version"))}</dt><dd><code>v${esc(version)}</code></dd><dt>${esc(l("构建提交", "Build commit"))}</dt><dd><code>${esc(commit)}</code></dd><dt>${esc(l("构建标识", "Build ID"))}</dt><dd><code>${esc(build)}</code></dd><dt>${esc(l("许可证", "License"))}</dt><dd>MIT</dd><dt>${esc(l("项目仓库", "Repository"))}</dt><dd><code>${esc(productLinks.repository)}</code></dd></dl><p class="muted">${esc(l("外部链接仅在你点击后打开；程序不会自动上传项目内容或诊断数据。", "External links open only after you click them. The application never uploads project content or diagnostic data automatically."))}</p>`,
+    `<div class="about-hero"><img src="workflow-monitor-mark.svg" alt=""><div><h3>Workflow Monitor</h3><p>${esc(l("面向 Windows 科研与开发 Git 项目的本地优先工作流工具。", "A local-first workflow tool for Git projects on Windows."))}</p></div></div><div class="about-links">${productLink("repository", l("打开 GitHub 仓库", "Open GitHub repository"))}${productLink("manual", l("查看用户手册", "Read the user manual"))}${productLink("license", l("查看 MIT License", "View MIT License"))}${productLink("security", l("私密报告安全漏洞", "Privately report a vulnerability"))}<button id="about-report-bug">${esc(l("报告问题", "Report an issue"))}</button></div><div class="button-row about-copy-row"><button id="show-build-notes" class="copy-btn">${esc(l("查看测试版说明", "View test build notes"))}</button>${renderCopyButton(briefContextSnippet(s), l("复制当前状态摘要", "Copy status brief"), l)}</div><dl class="details about-details"><dt>${esc(l("作者", "Author"))}</dt><dd>DawnDust</dd><dt>${esc(l("版本", "Version"))}</dt><dd><code>v${esc(version)}</code></dd><dt>${esc(l("构建提交", "Build commit"))}</dt><dd><code>${esc(commit)}</code></dd><dt>${esc(l("构建标识", "Build ID"))}</dt><dd><code>${esc(build)}</code></dd><dt>${esc(l("许可证", "License"))}</dt><dd>MIT</dd><dt>${esc(l("项目仓库", "Repository"))}</dt><dd><code>${esc(productLinks.repository)}</code></dd></dl><p class="muted">${esc(l("外部链接仅在你点击后打开；程序不会自动上传项目内容或诊断数据。", "External links open only after you click them. The application never uploads project content or diagnostic data automatically."))}</p>`,
     "OPEN SOURCE · LOCAL FIRST",
   );
   const safetyPanel = panel(

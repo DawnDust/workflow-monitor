@@ -826,6 +826,10 @@ class WebDashboardIntegrationTests(unittest.TestCase):
         self.assertNotIn("Search this workspace", workspace)
         self.assertNotIn("搜索此工作区", workspace)
         self.assertNotIn("get_workflow_snapshot", workspace)
+        self.assertNotIn('"state update"', workspace)
+        self.assertIn("report --current-step ...", workspace)
+        self.assertIn('id="show-build-notes" class="copy-btn"', script)
+        self.assertIn('snapshots.get("overview")?.snapshot', script)
         self.assertIn("open_folder", script)
         self.assertIn("data-open-folder", workspace)
         self.assertIn("refresh_view", script)
@@ -989,6 +993,7 @@ class WebDashboardIntegrationTests(unittest.TestCase):
           assert.ok(!html.includes('stage-card'));
           assert.ok(!html.includes('stage-list'));
           assert.ok(html.includes('外部工作树'));
+          assert.equal((html.match(/<span class="badge[^>]*>外部工作树<\/span>/g) || []).length, 1);
           assert.ok(html.includes('工作树目录已失效'));
           assert.ok(html.includes('feat/external-work'));
           assert.ok(!html.includes('搜索此工作区'));

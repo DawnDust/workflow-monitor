@@ -128,7 +128,7 @@ function renderWorkflowLifecycle(item, actionMatrix, l, lang) {
   const warning = step.warning
     ? '<div class="notice warn lifecycle-warning"><b>' + esc(l("进展记录需要更新", "Progress checkpoint needs updating")) +
       "</b><br>" + esc(l("Checkpoint 已过期，请重新记录进展。", "Checkpoint is stale. Record progress again.")) +
-      " <code>" + esc(step.warning.next_action || "state update") + "</code></div>"
+      " <code>" + esc(step.warning.next_action || "report --current-step ...") + "</code></div>"
     : "";
   const metaParts = [];
   if (activeTaskId) metaParts.push("<span>" + esc(l("任务", "Task")) + ": <code>" + esc(activeTaskId) + "</code></span>");
@@ -168,7 +168,7 @@ function workspaceRow(item, open, body, actionMatrix, l, language) {
       '<span class="workspace-row-meta"><span class="workspace-tags">' +
       (external ? '<span class="badge external-label">' + esc(l("外部工作树", "External")) + "</span>" : "") +
       (item.stale_worktree_dir ? '<span class="badge stale-label">' + esc(l("工作树目录已失效", "Stale worktree dir")) + "</span>" : "") +
-      statusBadge(status, l) +
+      (external && status === "external" ? "" : statusBadge(status, l)) +
       (changesCount ? '<span class="badge warn-label">' + esc(l(`${changesCount} 个改动`, `${changesCount} changed`)) + "</span>" : (dirty === true ? '<span class="badge warn-label">' + esc(l("有未提交改动", "Uncommitted changes")) + "</span>" : "")) +
       (issues.length ? '<span class="badge warn-label">' + esc(l("状态待核实", "Needs verification")) + "</span>" : "") +
       "</span>" +
