@@ -66,5 +66,22 @@
   "review_interval_days": 14,
   "multi_worktree": {
     "minimum_event_schema": 6
+  },
+  "catalog": {
+    "ignore_dir_globs": [
+      "*_assets",
+      "assets",
+      "__pycache__"
+    ],
+    "ignore_extensions": [
+      ".png",
+      ".jpg",
+      ".jpeg",
+      ".gif",
+      ".svg",
+      ".webp",
+      ".bmp",
+      ".ico"
+    ]
   }
 }
