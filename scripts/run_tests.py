@@ -400,7 +400,7 @@ def release_smoke() -> int:
             [str(copied), "context", "--format", "markdown"], cwd=portable,
             check=True, capture_output=True,
         ).stdout.decode("utf-8", "strict")
-        if "项目" not in chinese:
+        if "# 动态维护上下文" not in chinese:
             raise RuntimeError("frozen UTF-8 Chinese output smoke failed")
         if os.name == "nt":
             bridge_marker = portable / ".bridge-ready"
